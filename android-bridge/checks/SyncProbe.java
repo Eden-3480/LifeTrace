@@ -1,0 +1,60 @@
+package local.lifetrace;
+
+import java.io.*;
+import java.time.*;
+import java.util.UUID;
+import java.util.regex.*;
+
+public class SyncProbe {
+    static void check(boolean ok) { if (!ok) throw new AssertionError(); }
+    static void rejected(String text) {
+        try { Transport.parse(text,true); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) {}
+    }
+    public static void main(String[] args) throws Exception {
+        String base = "LT12|127.0.0.1|1234|"+"a".repeat(64)+"|"+"b".repeat(32);
+        Transport.parse(base,true);
+        rejected(base.replace("127","256"));
+        rejected(base.replace("1234|","65536|"));
+        rejected(base.replace("127","user@127"));
+        rejected(base.replace("aa","A"));
+        rejected(base+"|foo");
+        check(Transport.digest(new byte[0]).equals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        if (args.length>0 && args[0].equals("--check")) { System.out.println("parse and SHA-256 OK"); return; }
+        if (args.length>0 && args[0].equals("--discover")) { System.out.println(Transport.discover()); return; }
+        String line = new BufferedReader(new InputStreamReader(System.in)).readLine().trim();
+        String code = Transport.parse(line,true)[4];
+        String endpoint = line.substring(0,line.lastIndexOf('|'));
+        String device = "android-"+UUID.randomUUID();
+        String pair = "{\"code\":\""+code+"\",\"device\":\""+device+"\",\"name\":\"Synthetic Android\"}";
+        try {
+            new Transport(endpoint.substring(0,endpoint.length()-1)+(endpoint.endsWith("a")?"b":"a"))
+                .post("devices/pair",null,"{}");
+            throw new AssertionError();
+        } catch (javax.net.ssl.SSLException expected) { System.out.println("wrong pin rejected"); }
+        Transport t = new Transport(endpoint);
+        String response = t.post("devices/pair",null,pair);
+        Matcher m = Pattern.compile("\"token\"\\s*:\\s*\"([A-Za-z0-9_.=-]+)\"").matcher(response);
+        check(m.find() && response.contains(device));
+        String token = m.group(1);
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        String body = """
+            {"device":"%1$s","events":[
+            {"v":1,"kind":"phone","device":"%1$s","source":"android_usage","id":"demo-1","start":"%2$s","end":"%3$s","data":{"app":"demo.local"}},
+            {"v":1,"kind":"health","device":"%1$s","source":"health_connect","id":"demo-2","start":"%2$s","end":"%3$s","data":{"metric":"steps","unit":"count","value":42,"origin":"demo.local"}}]}
+            """.formatted(device,now.minusSeconds(60),now);
+        try {
+            check(t.status(token).contains(device));
+            for (String key : new String[]{"inserted","duplicates"}) {
+                String result = t.post("sync/events",token,body).replaceAll("\\s","");
+                check(result.contains("\"ok\":true") && result.contains("\""+key+"\":2"));
+                System.out.println(key+" 2");
+            }
+        } finally { t.post("devices/unpair",token,"{}"); }
+        try { t.status(token); throw new AssertionError(); }
+        catch (Transport.Failure expected) { check(expected.status==401); }
+        try { t.post("sync/events",token,body); throw new AssertionError(); }
+        catch (Transport.Failure expected) { check(expected.status==401); }
+        System.out.println("revoked 401");
+    }
+}

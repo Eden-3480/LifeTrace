@@ -1,0 +1,49 @@
+name: Windows CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run unit and integration tests
+        run: python -m unittest -v
+      - name: Build Windows executable
+        run: .\build.ps1
+      - name: Check packaged application
+        timeout-minutes: 5
+        run: |
+          $process = Start-Process -FilePath ".\dist\LifeTrace.exe" -ArgumentList "--self-test" -WindowStyle Hidden -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "LifeTrace self-test failed with exit code $($process.ExitCode)" }
+      - name: Upload tested executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: LifeTrace-Windows-x64
+          path: dist/LifeTrace.exe
+          if-no-files-found: error
+          retention-days: 14

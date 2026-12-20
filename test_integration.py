@@ -17,6 +17,35 @@ class Integration(unittest.TestCase):
     def setUpClass(cls):
         cls.app=QApplication.instance() or QApplication([])
 
+    def test_sync_lifecycle(self):
+        with tempfile.TemporaryDirectory() as name:
+            w=Window(Vault(Path(name)))
+            self.addCleanup(w.close)
+            p=w.sync_page
+            self.assertIsNone(p.listener)
+            p.start("127.0.0.1",0,None)
+            p.issue()
+            self.assertTrue(p.copy.isEnabled())
+            self.assertFalse(p.image.pixmap().isNull())
+            code=p.core.code
+            p.core.deadline=time.monotonic()-1
+            p.tick()
+            self.assertFalse(p.core.code)
+            p.issue()
+            self.assertNotEqual(code,p.core.code)
+            p.core.pair(dict(code=p.core.code,device="test",name="Demo"))
+            p.tick()
+            self.assertEqual(p.devices.rowCount(),1)
+            self.assertFalse(p.copy.isEnabled())
+            p.issue()
+            w.lock_tools()
+            self.assertIsNone(p.listener)
+            self.assertFalse(p.core.code)
+            p.devices.selectRow(0)
+            with patch.object(w,"confirm",return_value=True):
+                p.revoke()
+            self.assertFalse(p.core.devices)
+
     def test_auto_archive(self):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)

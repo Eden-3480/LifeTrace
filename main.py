@@ -19,6 +19,7 @@ import windows
 import workspace
 import memory
 from hub_page import HubPage
+from sync_page import SyncPage
 from vault import Vault
 from archive_page import ArchivePage
 from assistant_page import AssistantPage
@@ -37,6 +38,7 @@ QPushButton:hover {border-color:#128373;background:#ebf8f5}
 QPushButton#primary {background:#11695e;color:white;font-weight:600;padding:8px 20px}
 QPushButton#primary:hover {background:#0e8071}
 QPushButton#danger {color:#af3c40}
+QPushButton:disabled,QPushButton#primary:disabled,QPushButton#danger:disabled {color:#71859b;background:#edf1f6;border-color:#e2e9f1}
 QTabWidget::pane,QScrollArea {border:none}
 QTabBar::tab {background:transparent;color:#526781;padding:12px 14px}
 QTabBar::tab:selected {color:#096859;border-bottom:3px solid #128373;font-weight:700}
@@ -125,7 +127,7 @@ class Window(QWidget):
         self.tracker = Tracker(store)
         self.recording = self.blocked = self.ready = False
         self.day = date.today()
-        self.setWindowTitle("LifeTrace   /   个人数据中心   1.1")
+        self.setWindowTitle("LifeTrace   /   个人数据中心   1.2")
         self.resize(1060,760)
         self.setMinimumSize(900,640)
         outer = QVBoxLayout(self)
@@ -134,7 +136,7 @@ class Window(QWidget):
         self.status = label("")
         self.toggle = button("", self.switch, "primary")
         self.icon_off, self.icon_on, self.icon_error = [icon(c) for c in ("#59718c","#0a987b","#bd3746")]
-        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.1"),None,self.status,self.toggle))
+        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.2"),None,self.status,self.toggle))
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs,1)
         page = QWidget()
@@ -178,6 +180,8 @@ class Window(QWidget):
         self.archive_page = ArchivePage(self)
         self.hub = HubPage(self)
         self.tabs.addTab(self.hub,"数据中心")
+        self.sync_page = SyncPage(self,button,label,row,table,fill)
+        self.tabs.addTab(self.sync_page,"设备同步")
         self.tabs.addTab(self.capture_page,"窗口识别")
         self.tabs.addTab(self.assistant_page,"AI 助理")
         self.tabs.addTab(self.archive_page,"加密归档")
@@ -223,6 +227,7 @@ class Window(QWidget):
             self.fail(exc)
 
     def lock_tools(self):
+        self.sync_page.stop()
         self.capture_page.lock()
         self.assistant_page.lock()
         self.archive_page.lock()
@@ -259,6 +264,8 @@ class Window(QWidget):
             db.db.close()
 
     def change_page(self,*args):
+        if self.tabs.currentWidget()==self.sync_page and not self.sync_page.listener:
+            self.sync_page.scan_hosts()
         if self.tabs.currentWidget()==self.hub:
             self.hub.reload()
         if self.tabs.currentIndex()==0:
@@ -568,6 +575,12 @@ def main():
             window.save_config()
             for i in range(window.tabs.count()):
                 window.tabs.setCurrentIndex(i)
+            sync = window.sync_page
+            sync.start("127.0.0.1", 0, None)
+            assert sync.listener
+            sync.issue()
+            assert sync.core.code and not sync.image.pixmap().isNull()
+            sync.stop()
             memory.note(window.store.db,"synthetic","test-only")
             import hub
             import hub_audio, wave

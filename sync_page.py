@@ -1,0 +1,221 @@
+"""LifeTrace device management. The listener runs only for this unlocked session."""
+from datetime import datetime
+import sqlite3
+import time
+
+import qrcode
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame,
+                               QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget)
+from sync_server import SyncCore, Listener, addresses
+
+
+def qr_image(value):
+    qr = qrcode.QRCode(border=4)
+    qr.add_data(value)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    size = len(matrix)
+    scale = max(1, 210//size)
+    image = QPixmap(size*scale, size*scale)
+    image.fill(Qt.white)
+    with QPainter(image) as painter:
+        for y, line in enumerate(matrix):
+            for x, block in enumerate(line):
+                if block:
+                    painter.fillRect(x*scale, y*scale, scale, scale, Qt.black)
+    return image
+
+
+class SyncPage(QWidget):
+    def __init__(self, window, button, label, row, table, fill):
+        super().__init__()
+        self.window = window
+        self.core = SyncCore(window.store)
+        self.listener = None
+        self.fill = fill
+        self.ids = []
+        self.copied = None
+        self.version = -1
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        self.address = QComboBox()
+        self.address.setMinimumWidth(170)
+        self.scan = button("刷新地址", self.scan_hosts)
+        self.toggle = button("开启接收", self.toggle_service, "primary")
+        self.status = label("接收已关闭", "metric")
+        layout.addLayout(row(self.status, None, self.address, self.scan, self.toggle))
+        self.notice = label("只在可信的专用网络开启。锁屏、睡眠或退出将停止接收，已配对设备会保留。")
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+        card = QFrame()
+        card.setObjectName("card")
+        content = QHBoxLayout(card)
+        content.setContentsMargins(16, 10, 16, 10)
+        self.image = QLabel("暂无配对码")
+        self.image.setAlignment(Qt.AlignCenter)
+        self.image.setFixedSize(210, 210)
+        content.addWidget(self.image)
+        right = QVBoxLayout()
+        content.addLayout(right, 1)
+        self.title = label("连接 Android 手机", "metric")
+        right.addWidget(self.title)
+        help_text = label("手机与电脑接入同一局域网。用系统扫码复制配对串，在手机端粘贴并确认。也可点「发现电脑」，核对证书指纹后手动补上一次性码。")
+        help_text.setWordWrap(True)
+        right.addWidget(help_text)
+        self.pin = QLineEdit()
+        self.pin.setReadOnly(True)
+        self.pin.setPlaceholderText("开启后显示证书指纹")
+        self.pin.setStyleSheet("font: 12px Consolas; background:#f4f7fb; padding:5px; border:none")
+        right.addWidget(self.pin)
+        self.secret = label("配对码有效期 5 分钟，仅可使用一次。")
+        self.secret.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        right.addWidget(self.secret)
+        self.generate = button("生成配对码", self.issue, "primary")
+        self.copy = button("复制配对串", self.copy_pair)
+        self.clear = button("取消配对码", self.cancel)
+        right.addLayout(row(self.generate, self.copy, self.clear, None))
+        layout.addWidget(card)
+        self.count = label("")
+        self.remove = button("撤销选中设备", self.revoke, "danger")
+        layout.addLayout(row(self.count, None, self.remove))
+        self.devices = table(["设备名称", "设备编号", "最近上报", "累计新增", "重复跳过", "过期跳过"])
+        self.devices.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.devices.itemSelectionChanged.connect(self.selection)
+        layout.addWidget(self.devices, 1)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.generate.setEnabled(False)
+        self.cancel()
+        self.refresh()
+
+    def scan_hosts(self):
+        self.address.clear()
+        self.address.addItems(addresses())
+        self.toggle.setEnabled(bool(self.address.count()))
+        if not self.address.count():
+            self.address.setPlaceholderText("未找到局域网")
+            self.notice.setText("请先连接专用网络，再刷新地址。仅支持 10、172.16–31、192.168 私有 IPv4 地址。")
+        else:
+            self.notice.setText("只在可信的专用网络开启。锁屏、睡眠或退出将停止接收，已配对设备会保留。")
+
+    def toggle_service(self):
+        if self.listener:
+            self.stop()
+            return
+        self.start(self.address.currentText())
+
+    def start(self, host, port=47831, discovery=47832):
+        if self.listener:
+            return
+        try:
+            self.listener = Listener(self.core, host, port, discovery)
+        except (OSError, ValueError, sqlite3.Error):
+            self.notice.setText("开启失败，请刷新地址，检查端口是否被占用及本地库是否可写。")
+            return
+        self.toggle.setText("停止接收")
+        self.status.setText("正在接收")
+        self.pin.setText(self.listener.endpoint.split("|")[3])
+        self.pin.setCursorPosition(0)
+        self.scan.setEnabled(False)
+        self.address.setEnabled(False)
+        self.generate.setEnabled(True)
+        mode = "已开启设备发现" if self.listener.udp else "设备发现不可用，可用配对串连接"
+        self.notice.setText(f"HTTPS   {host}:{self.listener.server.server_port}   ·   {mode}   ·   请仅在专用网络使用，锁屏即停止。")
+        self.timer.start(80)
+
+    def issue(self):
+        self.cancel()
+        code = self.core.issue()
+        self.image.setPixmap(qr_image(self.listener.endpoint+"|"+code))
+        self.secret.setText("一次性码   "+code)
+        self.copy.setEnabled(True)
+        self.clear.setEnabled(True)
+        self.generate.setText("重新生成")
+        self.tick()
+
+    def copy_pair(self):
+        if not self.core.code or self.core.deadline <= time.monotonic():
+            self.cancel()
+            return
+        self.copied = self.listener.endpoint+"|"+self.core.code
+        QApplication.clipboard().setText(self.copied)
+        self.copy.setText("已复制")
+
+    def cancel(self):
+        self.core.cancel()
+        if self.copied and QApplication.clipboard().text() == self.copied:
+            QApplication.clipboard().clear()
+        self.copied = None
+        self.copy.setText("复制配对串")
+        self.copy.setEnabled(False)
+        self.clear.setEnabled(False)
+        self.generate.setText("生成配对码")
+        self.secret.setText("配对码有效期 5 分钟，仅可使用一次。请勿转发或截图。")
+        self.image.setText("暂无配对码")
+        self.title.setText("连接 Android 手机")
+
+    def tick(self):
+        listener = self.listener
+        if not listener:
+            return
+        listener.pump()
+        if self.clear.isEnabled():
+            left = int(self.core.deadline-time.monotonic())+1
+            if not self.core.code or left <= 0:
+                self.cancel()
+            else:
+                self.title.setText(f"等待配对   {left//60:02}:{left%60:02}")
+        if self.version != self.core.version:
+            self.refresh()
+            if self.window.tabs.currentWidget() == self.window.hub and not self.window.hub.busy():
+                self.window.hub.reload()
+
+    def selection(self):
+        self.remove.setEnabled(bool(self.devices.selectedItems()))
+
+    def refresh(self):
+        self.version = self.core.version
+        self.ids = list(self.core.devices)
+        cells = []
+        for key in self.ids:
+            d = self.core.devices[key]
+            last = datetime.fromisoformat(d["last"]).astimezone().strftime("%m-%d %H:%M:%S") if d["last"] else "等待同步"
+            cells.append((d["name"], key, last, d["inserted"], d["duplicates"], d["expired"]))
+        self.fill(self.devices, cells)
+        for i, key in enumerate(self.ids):
+            self.devices.item(i, 1).setToolTip(key)
+        self.count.setText(f"已配对 {len(cells)} 台   ·   撤销会立即阻止后续上传，保留已导入的记录。")
+        self.selection()
+
+    def revoke(self):
+        index = self.devices.currentRow()
+        if index < 0 or not self.devices.selectedItems():
+            return
+        key = self.ids[index]
+        owner = self.core.devices[key]["owner"]
+        if not self.window.confirm("撤销设备", f"确定停止接收这台设备的数据？\n{key}"):
+            return
+        if self.core.devices.get(key, {}).get("owner") != owner:
+            return
+        try:
+            self.core.revoke(key)
+        except (sqlite3.Error, OSError):
+            self.stop()
+            self.notice.setText("撤销未能保存，已暂停接收。请检查本地库可写后再次确认设备状态。")
+        self.refresh()
+
+    def stop(self):
+        self.timer.stop()
+        self.cancel()
+        if self.listener:
+            self.listener.close()
+            self.listener = None
+        self.pin.clear()
+        self.address.setEnabled(True)
+        self.scan.setEnabled(True)
+        self.generate.setEnabled(False)
+        self.toggle.setText("开启接收")
+        self.status.setText("接收已关闭")
+        self.notice.setText("只在可信的专用网络开启。锁屏、睡眠或退出将停止接收，已配对设备会保留。")

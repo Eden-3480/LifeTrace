@@ -29,6 +29,7 @@ public class Main extends Activity {
     private String device;
     private volatile boolean visible;
     private int health, phone;
+    private SyncPanel sync;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -40,7 +41,7 @@ public class Main extends Activity {
         setContentView(scroll);
         TextView info = new TextView(this);
         info.setTextSize(18);
-        info.setText("LifeTrace  ·  隐私与导出\n\n仅在手动导出时读取过去 7 天已授权的步数、活动热量、睡眠、运动、心率、血氧及应用前台时间和包名。用于个人 Windows 时间线。无联网权限。明文文件含敏感信息，请选择本机目录并妥善保存或删除。可在系统设置中随时撤销授权。\n");
+        info.setText("LifeTrace  ·  隐私与同步\n\n读取过去 7 天已授权的步数、活动热量、睡眠、运动、心率、血氧及应用前台时间和包名。手动导出全部授权项目为敏感明文，请妥善保存。配对后仅同步勾选项至个人电脑，离线加密排队。可在系统设置撤销授权。\n");
         box.addView(info);
         if ("android.intent.action.VIEW_PERMISSION_USAGE".equals(getIntent().getAction())) return;
         SharedPreferences prefs = getPreferences(0);
@@ -69,6 +70,7 @@ public class Main extends Activity {
         box.addView(save);
         status = new TextView(this);
         box.addView(status);
+        sync = new SyncPanel(this,box,device);
     }
 
     private boolean usageAllowed() {
@@ -83,8 +85,13 @@ public class Main extends Activity {
         if (save != null && save.isEnabled()) status.setText("健康权限 "+
             TYPES.values().stream().filter(this::allowed).count()+"/6，应用使用记录"+
             (usageAllowed() ? "已授权" : "未授权"));
+        if (sync!=null) sync.resume();
     }
-    @Override protected void onPause() { visible = false; super.onPause(); }
+    @Override protected void onPause() {
+        visible = false;
+        if (sync!=null) sync.pause();
+        super.onPause();
+    }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
         if (request!=2 || result!=RESULT_OK || data==null || data.getData()==null) return;
@@ -100,9 +107,9 @@ public class Main extends Activity {
         health = phone = 0;
         try (Writer out = new BufferedWriter(new OutputStreamWriter(
                 getContentResolver().openOutputStream(uri,"wt"),"UTF-8"))) {
-            if (usageAllowed()) usage(out,begin,end);
+            if (usageAllowed()) usage(line -> { out.write(line+"\n"); phone++; },begin,end);
             for (var entry : TYPES.entrySet())
-                if (allowed(entry.getValue())) read(out,entry.getKey(),begin,end);
+                if (allowed(entry.getValue())) read(line -> { out.write(line+"\n"); health++; },entry.getKey(),begin,end);
         } catch (Exception e) {
             show("导出中断，请删除不完整文件并重试。"+e.getClass().getSimpleName());
             return;
@@ -113,16 +120,24 @@ public class Main extends Activity {
     private static String iso(Instant time) {
         return DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(time.atZone(ZoneId.systemDefault()).withNano(0));
     }
-    private void write(Writer out, boolean hc, String id, Instant a, Instant b, JSONObject data)
+    interface Sink { void add(String event) throws Exception; }
+    boolean granted(String category) {
+        return category.equals("USAGE") ? usageAllowed() : allowed(category);
+    }
+    void collect(String category,Sink out) throws Exception {
+        Instant end = Instant.now(), begin = end.minus(Duration.ofDays(7));
+        if (category.equals("USAGE")) usage(out,begin,end);
+        else for (var entry : TYPES.entrySet())
+            if (entry.getValue().equals(category)) read(out,entry.getKey(),begin,end);
+    }
+    private void write(Sink out, boolean hc, String id, Instant a, Instant b, JSONObject data)
             throws Exception {
         if (!visible) throw new InterruptedException();
-        out.write(new JSONObject().put("v",1).put("kind",hc?"health":"phone")
+        out.add(new JSONObject().put("v",1).put("kind",hc?"health":"phone")
             .put("source",hc?"health_connect":"android_usage").put("device",device)
             .put("id",id).put("start",iso(a)).put("end",iso(b)).put("data",data).toString());
-        out.write('\n');
-        if (hc) health++; else phone++;
     }
-    private void usage(Writer out, Instant begin, Instant end) throws Exception {
+    private void usage(Sink out, Instant begin, Instant end) throws Exception {
         UsageEvents events = getSystemService(UsageStatsManager.class)
             .queryEvents(begin.toEpochMilli(),end.toEpochMilli());
         Sessions sessions = new Sessions((app,a,b) -> write(out,false,app+"-"+a+"-"+b,
@@ -140,7 +155,7 @@ public class Main extends Activity {
         }
     }
 
-    private <T extends Record> void read(Writer out, Class<T> type, Instant begin, Instant end)
+    private <T extends Record> void read(Sink out, Class<T> type, Instant begin, Instant end)
             throws Exception {
         HealthConnectManager manager = getSystemService(HealthConnectManager.class);
         long token = -1;
@@ -161,7 +176,7 @@ public class Main extends Activity {
         } while (token != -1);
     }
 
-    private void convert(Writer out, Record record) throws Exception {
+    private void convert(Sink out, Record record) throws Exception {
         String id = record.getMetadata().getId();
         JSONObject data = new JSONObject().put("origin",
             record.getMetadata().getDataOrigin().getPackageName());

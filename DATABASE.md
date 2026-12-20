@@ -1,0 +1,37 @@
+# LifeTrace 1.2 数据库
+
+## 本地存储
+
+程序用 `%LOCALAPPDATA%\LifeTrace\activity.ltdata` 保存 Windows 当前用户 DPAPI 保护的 SQLite 快照。运行时 `vault.Vault` 在内存中打开数据库，检查完整性并初始化表。每约 10 秒检查变更，正常退出前也会保存。保存先写同目录临时文件，再原子替换。断电可能丢失尚未写盘的变更。
+
+若新库不存在且发现旧版 `activity.sqlite3`，以只读方式复制旧库，保留原文件。新库损坏时先保留现场，不直接覆盖。跨账户迁移使用独立口令归档。
+
+## 表与约束
+
+| 表 | 主键 | 其他字段与用途 |
+| --- | --- | --- |
+| `settings` | `k` | `v` 为 JSON 文本，存本机标识、允许列表、空闲阈值、保留天数与服务端配对认证状态 |
+| `activity_intervals` | `id` | 本机前台记录，`day, app, start, end, offset`，要求 `end > start` |
+| `tags` | `id` | 本机活动的 `category, project`。删除活动后由 `clean_tags` 触发器清理 |
+| `notes` | `id` | `day, stamp, title, body`，日期与时间为本地文本 |
+| `archive` | `device, id` | 其他电脑导入的 Windows v1 活动，`day, app, start, end, offset` |
+| `hub_events` | `uid` | 中心事件，`day, kind, start, end, payload`，`payload` 为完整中心 v1 JSON |
+| `sync_receipts` | `uid` | `owner` 为本次配对的随机标识，记录新写入事件的读取归属。删除中心事件后由 `sync_cleanup` 触发器清理对应行 |
+
+- `start/end` 采用 Unix 秒，区间左闭右开，`offset` 为相对 UTC 的分钟数。`day` 为 `YYYY-MM-DD`，按事件原本当地日期归档。睡眠归到醒来日，其余取开始日。本机前台片段跨午夜拆分。
+- 日期索引有 `by_day(day,start)`、`hub_day(day,start)`、`notes_day(day)`、`archive_day(day)`。
+- `hub_events.uid` 为 `hub.dump([kind, source, device, id])` 的 UTF-8 字节做 SHA-256 后的十六进制文本。比较规范化的完整载荷，相同则跳过，不同则拒绝整批。重复上传不转移 `owner`。
+- `settings.sync_tls` 保存服务证书与私钥材料，`settings.sync_devices` 保存设备信息、令牌摘要、配对归属和同步计数。一次性码仅在内存中保留。
+- 设备 ID 是事件身份的一部分。读取范围另由令牌对应的配对和 `sync_receipts` 限定，按 `sync_owner(owner)` 索引查询。撤销时清除该配对的归属行。历史文件导入和恢复的记录不会因设备同名而共享给新配对。
+
+## Android 待发队列
+
+`SyncStore.java` 在应用私有的 `sync.db` 中维护三张表。令牌 `pair.secret` 与待发批次 `pending.body` 使用 Android Keystore 中的密钥加密。地址、类别和 `seen` 中的事件摘要用于查询。批次成功确认后删除待发内容，将对应摘要标记为已发送，后续组批时清理超过 8 天的已发送摘要。解除配对清空这三张表。
+
+## 删除、备份与演进
+
+默认保留今天及此前 29 天。到期清理和按日删除作用于活动、外部 Windows 记录、笔记及中心事件，关联标签和归属记录随触发器清理。外部录音、明文导出与用户另存的历史归档独立保管。
+
+`LifeTrace.lta` 是独立的加密快照，包含活动、标签、笔记、外部 Windows 记录与中心事件。可包含音频路径和转写，不含音频原件、`settings` 或 `sync_receipts`。归档同步最新状态及删除。恢复后沿用目标电脑保留期，需要重新配对才能建立新的同步关系。
+
+改表时核对 `activity.Store`、`memory.initialize`、`hub.init` 和 `vault.Vault` 的初始化顺序。归档按列顺序保存行，主键列数由 `archive_page.TABLES` 指定。调整列序或主键要兼容旧归档，用临时目录验证旧库升级、重复打开、清理和恢复。

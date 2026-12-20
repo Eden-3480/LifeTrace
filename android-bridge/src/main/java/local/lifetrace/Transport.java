@@ -1,0 +1,133 @@
+package local.lifetrace;
+
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.cert.*;
+import java.util.*;
+import javax.net.ssl.*;
+
+final class Transport {
+    static final String DISCOVER = "LIFETRACE_DISCOVER_12";
+    final String address, pin;
+    private final SSLSocketFactory factory;
+
+    static String[] parse(String text, boolean withCode) {
+        String[] parts = text.trim().split("\\|", -1);
+        if (parts.length != (withCode ? 5 : 4) || !"LT12".equals(parts[0])
+                || !parts[1].matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}")
+                || !parts[2].matches("[1-9][0-9]{0,4}") || Integer.parseInt(parts[2]) > 65535
+                || !parts[3].matches("[a-f0-9]{64}")
+                || withCode && !parts[4].matches("[A-Za-z0-9_-]{32}"))
+            throw new IllegalArgumentException();
+        for (String octet : parts[1].split("\\.")) {
+            int n = Integer.parseInt(octet);
+            if (n > 255 || !Integer.toString(n).equals(octet)) throw new IllegalArgumentException();
+        }
+        return parts;
+    }
+
+    static String discover() throws IOException {
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setBroadcast(true);
+            byte[] request = DISCOVER.getBytes(StandardCharsets.US_ASCII);
+            socket.send(new DatagramPacket(request,request.length,InetAddress.getByName("255.255.255.255"),47832));
+            long start = System.nanoTime();
+            while (System.nanoTime()-start < 3000000000L) {
+                socket.setSoTimeout(1000);
+                DatagramPacket answer = new DatagramPacket(new byte[256],256);
+                try {
+                    socket.receive(answer);
+                    String reply = new String(answer.getData(),0,answer.getLength(),StandardCharsets.US_ASCII).trim();
+                    if (parse(reply,false)[1].equals(answer.getAddress().getHostAddress())) return reply;
+                } catch (SocketTimeoutException | IllegalArgumentException ignored) {}
+            }
+            throw new SocketTimeoutException();
+        }
+    }
+
+    static String digest(byte[] bytes) {
+        try {
+            StringBuilder out = new StringBuilder();
+            for (byte b : MessageDigest.getInstance("SHA-256").digest(bytes))
+                out.append(Integer.toHexString(256+(b&255)),1,3);
+            return out.toString();
+        } catch (java.security.NoSuchAlgorithmException e) { throw new AssertionError(e); }
+    }
+
+    private void verify(X509Certificate cert) throws CertificateException {
+        cert.checkValidity();
+        if (!pin.equals(digest(cert.getEncoded()))) throw new CertificateException("pin");
+    }
+
+    Transport(String endpoint) throws Exception {
+        String[] parts = parse(endpoint,false);
+        address = parts[1]+":"+parts[2];
+        pin = parts[3];
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null,new TrustManager[]{new X509TrustManager() {
+            public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+            public void checkClientTrusted(X509Certificate[] chain,String auth) throws CertificateException {
+                throw new CertificateException();
+            }
+            public void checkServerTrusted(X509Certificate[] chain,String auth) throws CertificateException {
+                if (chain==null || chain.length==0) throw new CertificateException();
+                verify(chain[0]);
+            }
+        }},null);
+        factory = context.getSocketFactory();
+    }
+
+    static final class Failure extends IOException {
+        final int status;
+        Failure(int status) { super("HTTP "+status); this.status = status; }
+    }
+
+    String post(String path,String token,String body) throws IOException {
+        return request(path,token,body.getBytes(StandardCharsets.UTF_8));
+    }
+
+    String status(String token) throws IOException {
+        return request("sync/status",token,null);
+    }
+
+    private String request(String path,String token,byte[] bytes) throws IOException {
+        if (bytes!=null && bytes.length > 1048576) throw new IOException("size");
+        HttpsURLConnection c = (HttpsURLConnection)new URL("https://"+address+"/api/v1/"+path)
+            .openConnection(Proxy.NO_PROXY);
+        try {
+            c.setSSLSocketFactory(factory);
+            // The out-of-band certificate identifies the desktop even on a new DHCP address.
+            c.setHostnameVerifier((host,session) -> {
+                try {
+                    verify((X509Certificate)session.getPeerCertificates()[0]);
+                    return true;
+                } catch (Exception e) { return false; }
+            });
+            c.setInstanceFollowRedirects(false);
+            c.setUseCaches(false);
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(15000);
+            if (token!=null) c.setRequestProperty("Authorization","Bearer "+token);
+            if (bytes!=null) {
+                c.setRequestMethod("POST");
+                c.setRequestProperty("Content-Type","application/json");
+                c.setDoOutput(true);
+                c.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
+            } else c.setRequestMethod("GET");
+            int status = c.getResponseCode();
+            if (status<200 || status>=300) throw new Failure(status);
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[1024];
+                for (int n; (n=in.read(buf))!=-1;) {
+                    if (out.size()+n>65536) throw new IOException("response");
+                    out.write(buf,0,n);
+                }
+                return out.toString("UTF-8");
+            }
+        } finally { c.disconnect(); }
+    }
+}

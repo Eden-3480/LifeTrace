@@ -1,0 +1,303 @@
+"""Opt-in LAN transport. Only the owner thread dispatches requests to SQLite."""
+from concurrent.futures import Future, TimeoutError
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+from pathlib import Path
+import queue
+import re
+import secrets
+import socket
+import sqlite3
+import ssl
+import tempfile
+import threading
+import time
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+import hub
+
+MAX_BYTES = 1024 * 1024
+NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
+ROUTES = {"sync/events": ("phone", "health", "audio"), "sync/usage": ("phone",),
+          "sync/health": ("health",), "sync/audio": ("audio",)}
+
+
+def local_ip(ip):
+    return any(ipaddress.IPv4Address(ip) in network for network in NETWORKS)
+
+
+def addresses():
+    try:
+        hosts = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        return []
+    return sorted({addr[0] for *_, addr in hosts if local_ip(addr[0]) and not addr[0].startswith("127.")})
+
+
+def identity(store):
+    """Persist one pin across restarts and DHCP changes. Never write an unwrapped key."""
+    pair = store.get("sync_tls", None)
+    if not pair:
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "LifeTrace")])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .serial_number(x509.random_serial_number()).public_key(key.public_key())
+                .not_valid_before(now-timedelta(days=1)).not_valid_after(now+timedelta(days=1825))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), False)
+                .sign(key, hashes.SHA256()))
+        password = secrets.token_urlsafe(32)
+        pem = serialization.Encoding.PEM
+        pair = dict(cert=cert.public_bytes(pem).decode(), password=password,
+                    key=key.private_bytes(pem, serialization.PrivateFormat.PKCS8,
+                                          serialization.BestAvailableEncryption(password.encode())).decode())
+        store.set(sync_tls=pair)
+    store.flush()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    with tempfile.TemporaryDirectory() as folder:
+        bundle = Path(folder)/"server.pem"
+        bundle.write_bytes((pair["cert"]+pair["key"]).encode())
+        context.load_cert_chain(bundle, password=pair["password"])
+    pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pair["cert"])).hexdigest()
+    return context, pin
+
+
+def error(status, reason):
+    return status, {"ok": False, "error": reason}
+
+
+class SyncCore:
+    def __init__(self, store):
+        self.store = store
+        self.devices = store.get("sync_devices", {})
+        self.cancel()
+        self.version = 0
+
+    def issue(self):
+        self.code = secrets.token_urlsafe(24)
+        self.deadline = time.monotonic()+300
+        return self.code
+
+    def cancel(self):
+        self.code = ""
+        self.deadline = 0
+
+    def save(self):
+        self.store.set(sync_devices=self.devices)
+        self.store.flush()
+        self.version += 1
+
+    def revoke(self, device):
+        entry = self.devices.pop(device)
+        with self.store.db as db:
+            db.execute("DELETE FROM sync_receipts WHERE owner=?", (entry["owner"],))
+        self.save()
+
+    def pair(self, data):
+        code = data.get("code")
+        if (time.monotonic() >= self.deadline or not isinstance(code, str) or not code.isascii()
+                or not self.code or not hmac.compare_digest(self.code, code)):
+            return error(401, "invalid_pairing_code")
+        device = hub.text(data.get("device"), 64)
+        name = hub.text(data.get("name"), 64).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", device) or not name.isprintable():
+            return error(400, "invalid_device")
+        if device in self.devices or len(self.devices) >= 32:
+            return error(409, "device_exists_or_limit")
+        self.cancel()
+        token = secrets.token_urlsafe(32)
+        self.devices[device] = dict(name=name, device=device, owner=secrets.token_hex(16),
+                                    digest=hashlib.sha256(token.encode()).hexdigest(),
+                                    inserted=0, duplicates=0, expired=0, last="")
+        try:
+            self.save()
+        except (OSError, sqlite3.Error):
+            self.devices.pop(device)
+            self.store.set(sync_devices=self.devices)
+            raise
+        return 200, {"token": token, "device": device}
+
+    def dispatch(self, method, path, auth, data):
+        try:
+            return self.route(method, path, auth, data)
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            return error(400, "invalid_request")
+        except (OSError, sqlite3.Error):
+            return error(503, "storage_error")
+
+    def route(self, method, path, auth, data):
+        if not path.startswith("/api/v1/") or not isinstance(data, dict):
+            return error(400, "invalid_request")
+        route = path[8:]
+        if method == "POST" and route == "devices/pair":
+            return self.pair(data)
+        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", auth)
+        digest = hashlib.sha256(match[1].encode()).hexdigest() if match else ""
+        d = next((d for d in self.devices.values() if hmac.compare_digest(d["digest"], digest)), None)
+        if not d:
+            return error(401, "unauthorized")
+        if method == "GET" and route == "sync/status":
+            return 200, {k: d[k] for k in ("device", "name", "last", "inserted", "duplicates", "expired")}
+        if method == "GET" and route == "timeline":
+            records = self.store.db.execute(
+                "SELECT payload FROM hub_events JOIN sync_receipts USING(uid) "
+                "WHERE owner=? ORDER BY start DESC LIMIT 50", (d["owner"],))
+            events, size = [], 20
+            for (payload,) in records:
+                size += len(payload.encode())+1
+                if size > MAX_BYTES:
+                    break
+                events.append(json.loads(payload))
+            return 200, {"events": events}
+        if method == "POST" and route == "devices/unpair":
+            self.revoke(d["device"])
+            return 200, {"ok": True}
+        if method != "POST" or route not in ROUTES:
+            return error(404, "unknown_route")
+        events = data.get("events")
+        if data.get("device") != d["device"] or not isinstance(events, list) or not 1 <= len(events) <= 200:
+            return error(400, "invalid_batch")
+        if any(not isinstance(e, dict) or e.get("device") != d["device"]
+               or e.get("kind") not in ROUTES[route] for e in events):
+            return error(400, "wrong_device_or_kind")
+        today = date.today()
+        first = today-timedelta(days=self.store.get("days", 30)-1)
+        rows, expired = hub.stage(events, first.isoformat(), today.isoformat())
+        try:
+            inserted = hub.commit(self.store.db, rows, owner=d["owner"])
+        except ValueError:
+            return error(409, "event_conflict")
+        counts = dict(inserted=inserted, duplicates=len(events)-expired-inserted, expired=expired)
+        for key, n in counts.items():
+            d[key] += n
+        d["last"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.save()
+        return 200, dict(ok=True, **counts)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # Never log URLs, tokens or personal data.
+
+    def request_json(self):
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Authorization", [])) > 1:
+            return error(400, "bad_headers")
+        data = {}
+        if self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                return error(415, "expected_json")
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not re.fullmatch("[0-9]{1,10}", lengths[0]):
+                return error(400, "invalid_length")
+            n = int(lengths[0])
+            if n > MAX_BYTES:
+                return error(413, "batch_too_large")
+            try:
+                data = json.loads(self.rfile.read(n).decode("utf-8"))
+            except (ValueError, RecursionError):
+                return error(400, "invalid_json")
+        return self.server.listener.submit(self.command, self.path, self.headers.get("Authorization", ""), data)
+
+    def do_POST(self):
+        status, obj = self.request_json()
+        body = hub.dump(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def verify_request(self, request, addr):
+        return local_ip(addr[0]) and self.slots.acquire(blocking=False)
+
+    def process_request_thread(self, request, addr):
+        try:
+            request.settimeout(8)
+            with self.context.wrap_socket(request, server_side=True) as tls:
+                self.finish_request(tls, addr)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+            self.slots.release()
+
+
+class Listener:
+    """Network workers enqueue bounded requests. The owning thread must call pump()."""
+    def __init__(self, core, host, port=47831, discovery=47832):
+        if not local_ip(host):
+            raise ValueError("private IPv4 required")
+        self.core = core
+        self.pending = queue.Queue(maxsize=12)
+        self.closed = threading.Event()
+        context, pin = identity(core.store)
+        server = self.server = Server((host, port), Handler)
+        server.listener, server.context, server.slots = self, context, threading.BoundedSemaphore(12)
+        self.endpoint = f"LT12|{host}|{server.server_port}|{pin}"
+        self.udp = None
+        if discovery is not None:
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                udp.bind((host if host.startswith("127.") else "0.0.0.0", discovery))
+                udp.settimeout(.25)
+                self.udp = udp
+                threading.Thread(target=self.discover, daemon=True).start()
+            except OSError:
+                udp.close()
+        threading.Thread(target=server.serve_forever, args=(.08,), daemon=True).start()
+
+    def discover(self):
+        while not self.closed.is_set():
+            try:
+                data, addr = self.udp.recvfrom(128)
+                if data == b"LIFETRACE_DISCOVER_12" and local_ip(addr[0]):
+                    self.udp.sendto(self.endpoint.encode(), addr)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def submit(self, *args):
+        result = Future()
+        try:
+            self.pending.put_nowait((result, args))
+            if not self.closed.is_set():
+                return result.result(timeout=12)
+        except (queue.Full, TimeoutError):
+            result.cancel()
+        return error(503, "unavailable")
+
+    def pump(self):
+        for _ in range(3):
+            try:
+                result, args = self.pending.get_nowait()
+            except queue.Empty:
+                break
+            if result.set_running_or_notify_cancel():
+                response = error(503, "unavailable") if self.closed.is_set() else self.core.dispatch(*args)
+                result.set_result(response)
+
+    def close(self):
+        self.closed.set()
+        self.core.cancel()
+        if self.udp:
+            self.udp.close()
+        self.server.shutdown()
+        self.server.server_close()
+        while not self.pending.empty():
+            self.pump()

@@ -1,0 +1,39 @@
+# LifeTrace 1.2 架构
+
+Windows 桌面应用管理个人数据。手机仅在用户授权、启用接收和完成配对后，向选定电脑提交数据。离线使用时，采集、文件导入、查询与归档均可独立运行。
+
+## 数据流
+
+```mermaid
+flowchart LR
+    Win[Windows 前台] --> Tracker[Tracker] --> Store[(内存 SQLite)]
+    File[文件与本地录音] --> Adapter[导入适配器] --> Hub[中心 v1 校验与写入]
+    Android[Android 授权数据] --> Queue[手机待发队列] -->|HTTPS| Sync[同步服务]
+    Sync --> Hub --> Store
+    Store --> Views[时间线、趋势和质量检查]
+    Store --> Vault[DPAPI 本机快照]
+    Store --> Backup[口令归档]
+    Backup -->|合并恢复| Store
+```
+
+| 入口 | 实现与职责 |
+| --- | --- |
+| 桌面与采集 | `main.py` 管理 PySide6 界面、计时器与生命周期，`windows.py` 查询会话和前台程序，`activity.Tracker` 按允许列表合并片段 |
+| 文字与复盘 | `capture_page.py`、`ocr.py` 处理窗口识别，`workspace.py`、`memory.py` 负责笔记、Windows v1 交换和本地统计。模型请求由 `assistant_page.py` 单独预览和确认 |
+| 数据中心 | `hub_adapters.py`、`hub_audio.py` 处理表格、健康 XML、音频及转写。文件和网络共用 `hub.py` 的校验、分批去重与事务写入。Windows v1 通过 `memory.py` 单独导入 |
+| 分析 | `hub_page.py` 展示统一时间线，`quality.py` 按来源检查覆盖、时间超前和疑似重复。质量检查只读，趋势按指标汇总，健康来源分开统计 |
+| 存储 | `vault.py` 负责当前账户保护的本机快照。`archive_page.py` 将选定表的行快照交给工作线程，便携归档不包含配对凭据和音频原件 |
+
+## 同步过程
+
+1. Windows 端在 `sync_page.py` 中管理接收开关、配对二维码和撤销操作。UDP 发现只提供地址和证书指纹。手机使用 Windows 显示的指纹校验证书，再用一次性码换取设备令牌。
+2. 手机端 `android-bridge` 的 `SyncPanel` 在前台按勾选项检查权限。开启自动模式后，回到前台及约每 5 分钟触发同步。离开前台停止调度，已发出的请求可能仍会完成。`SyncStore` 跳过已知内容并保存待发批次，`Transport` 执行 HTTPS 请求。
+3. Windows 的 `sync_server.Listener` 在网络线程读取请求，按容量限制排队。数据库所属线程通过 `pump()` 调用 `SyncCore`，验证令牌、设备、事件类型和保留期。网络线程不直接访问 SQLite。
+4. 服务端将新增事件与配对归属写入同一事务。手机核对成功响应及数量后移除待发批次。断线后用原事件重发，同键相同内容只记一次，同键内容冲突取消整批。
+5. 撤销配对会收回读取权，已导入事件继续由 Windows 管理。停止接收会关闭监听和取消当前配对码，保留已配对设备。
+
+## 接口边界
+
+- [局域网 API](API.md) 接收手机、健康和录音元数据。账单保留文件导入。`watch-recorder` 独立前台录音，原件通过文件传输到电脑。
+- [数据库](DATABASE.md) 说明事件键、归属和清理逻辑。统计提示的疑似重复可能来自不同设备或不同来源，由用户核对。
+- [协作指南](AGENTS.md) 包含测试与打包步骤。[路线图](ROADMAP.md) 单列计划中的音频文件传输。

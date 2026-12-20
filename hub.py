@@ -20,6 +20,12 @@ def init(db):
         uid TEXT PRIMARY KEY, day TEXT NOT NULL, kind TEXT NOT NULL,
         start INTEGER NOT NULL, end INTEGER NOT NULL, payload TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS hub_day ON hub_events(day,start);
+    CREATE TABLE IF NOT EXISTS sync_receipts(uid TEXT PRIMARY KEY, owner TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS sync_owner ON sync_receipts(owner);
+    CREATE TRIGGER IF NOT EXISTS sync_cleanup AFTER DELETE ON hub_events
+    BEGIN
+        DELETE FROM sync_receipts WHERE uid=OLD.uid;
+    END;
     """)
 
 
@@ -109,7 +115,7 @@ def stage(events,first,last,local_audio=False):
     return list(rows.values()),expired
 
 
-def commit(db,rows):
+def commit(db,rows,owner=None):
     count=0
     with db:
         for r in rows:
@@ -119,6 +125,8 @@ def commit(db,rows):
                     raise ValueError("同一来源、设备和编号已有不同内容。整批已取消，请先核查原记录。")
                 continue
             db.execute("INSERT INTO hub_events VALUES(?,?,?,?,?,?)",r)
+            if owner is not None:
+                db.execute("INSERT INTO sync_receipts VALUES(?,?)",(r[0],owner))
             count+=1
     return count
 
