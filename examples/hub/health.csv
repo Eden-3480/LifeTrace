@@ -1,0 +1,3 @@
+start,end,device,metric,value,unit,origin
+2026-03-01 08:00:00,2026-03-01 08:05:00,watch1,steps,420,count,watch
+2026-03-01 08:02:00,,watch1,heart_rate,76,bpm,watch

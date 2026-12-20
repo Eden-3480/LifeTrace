@@ -1,0 +1,3 @@
+{"schema_version":1,"source":"windows.foreground","device_id":"demo-pc-01","event_id":"a16d189d-38d6-45ad-8660-ff83b3336f19","start_utc":"2026-12-14T01:00:00Z","end_utc":"2026-12-14T01:20:00Z","utc_offset_min":480,"app_id":"code.exe"}
+{"schema_version":1,"source":"windows.foreground","device_id":"demo-pc-01","event_id":"99759cea-86b2-49c5-874f-8ef410a78741","start_utc":"2026-12-14T01:20:00Z","end_utc":"2026-12-14T01:32:00Z","utc_offset_min":480,"app_id":"msedge.exe"}
+{"schema_version":1,"source":"windows.foreground","device_id":"demo-pc-01","event_id":"df1cfb38-3b4b-44d1-bb19-cc14353c14d4","start_utc":"2026-12-14T01:39:00Z","end_utc":"2026-12-14T01:44:00Z","utc_offset_min":480,"app_id":"msedge.exe"}
