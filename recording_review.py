@@ -13,8 +13,26 @@ import memory
 
 # Static child program. -I isolates the external interpreter from the checkout and .deps.
 # Data arrives through stdin, never through argv. The only model accepted is local Whisper tiny.
+DECODER = r"""
+import sys,io,av
+raw=sys.stdin.buffer.read()
+samples=bytearray()
+resampler=av.AudioResampler(format="s16",layout="mono",rate=16000)
+def append(frame):
+    for part in resampler.resample(frame):
+        samples.extend(bytes(part.planes[0])[:part.samples*2])
+        if len(samples)>1800*32000:
+            sys.exit(4)
+with av.open(io.BytesIO(raw),format="mov" if raw[4:8]==b"ftyp" else "wav",
+             options={"protocol_whitelist":"pipe","enable_drefs":"0"}) as source:
+    for frame in source.decode(audio=0):
+        append(frame)
+    append(None)
+if not samples:
+    sys.exit(4)
+"""
 WORKER = r"""
-import hashlib,sys,subprocess,os
+import hashlib,sys,os
 from pathlib import Path
 model=Path(sys.argv[1])
 with model.open("rb") as stream:
@@ -23,12 +41,7 @@ with model.open("rb") as stream:
 import numpy as np
 import whisper,torch
 torch.set_num_threads(min(4,os.cpu_count() or 1))
-cmd=[sys.argv[2],"-v","error","-nostdin","-protocol_whitelist","pipe","-i","pipe:0",
-     "-t","1801","-vn","-ac","1","-ar","16000","-f","s16le","pipe:1"]
-samples=subprocess.run(cmd,input=sys.stdin.buffer.read(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                       timeout=90,check=True,creationflags=subprocess.CREATE_NO_WINDOW).stdout
-if not samples or len(samples)>1800*32000:
-    sys.exit(4)
+""" + DECODER + r"""
 audio=np.frombuffer(samples,np.int16).astype(np.float32)/32768
 net=whisper.load_model(str(model),device="cpu")
 out=net.transcribe(audio,fp16=False,verbose=None,temperature=0,condition_on_previous_text=False)
@@ -118,9 +131,8 @@ class Review(QDialog):
             return next((str(Path(p)/name) for p in os.get_exec_path()
                          if os.path.isabs(p) and (Path(p)/name).is_file()),None)
         python=tool("python.exe")
-        ffmpeg=tool("ffmpeg.exe")
-        if not python or not ffmpeg:
-            self.state.setText("请安装 Python 3.12、openai-whisper 和 FFmpeg，或直接粘贴文字。")
+        if not python:
+            self.state.setText("请安装 Python 3.12、openai-whisper 和 PyAV，或直接粘贴文字。")
             return
         root=Path(sys.executable).parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent
         model=root/"tiny.pt"
@@ -129,7 +141,7 @@ class Review(QDialog):
             if not name:
                 return
             model=Path(name)
-        if not self.host.confirm("本地转写",f"将解密这一段录音，交给本机程序识别。请确认程序可信。\n{python}\n{ffmpeg}\n不会请求云端模型。继续？"):
+        if not self.host.confirm("本地转写",f"将解密这一段录音，交给本机 Python、PyAV 和 Whisper 识别。请确认程序可信。\n{python}\n不会请求云端模型。继续？"):
             return
         try:
             raw=self.media.read(self.digest)
@@ -138,7 +150,7 @@ class Review(QDialog):
             return
         self.running(True)
         self.state.setText("正在本机识别，请稍候。关闭窗口将停止转写。")
-        self.process.start(python,["-I","-c",WORKER,str(model),ffmpeg])
+        self.process.start(python,["-I","-c",WORKER,str(model)])
         self.process.write(raw)
         self.process.closeWriteChannel()
         self.limit.start(900000)
@@ -166,7 +178,7 @@ class Review(QDialog):
         elif code==3:
             self.state.setText("模型校验不通过，请使用官方多语言 tiny.pt。")
         else:
-            self.state.setText("未识别出文字。请检查音频、Whisper 或 FFmpeg，也可粘贴转写。")
+            self.state.setText("未识别出文字。请检查音频、Whisper 或 PyAV，也可粘贴转写。")
 
     def commit(self,ask):
         body=self.text.toPlainText().strip()

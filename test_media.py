@@ -172,3 +172,18 @@ class RecordingTransfer(unittest.TestCase):
         record=json.loads(self.store.db.execute("SELECT payload FROM hub_events").fetchone()[0])
         self.assertAlmostEqual(record["data"]["duration_ms"],2000,delta=150)
         self.assertEqual(self.core.media.read(self.sha),path.read_bytes())
+
+    @unittest.skipUnless(shutil.which("ffmpeg"),"optional ffmpeg for M4A generation")
+    def test_tail_indexed_m4a_decoder(self):
+        import sys
+        import recording_review
+        if subprocess.run([sys.executable,"-I","-c","import av"],stderr=subprocess.DEVNULL).returncode:
+            self.skipTest("external PyAV unavailable")
+        path=self.root/"long.m4a"
+        subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","sine=frequency=440:duration=18",
+                        "-c:a","aac","-b:a","64k",str(path)],check=True,timeout=20)
+        raw=path.read_bytes()
+        self.assertGreater(raw.index(b"moov"),raw.index(b"mdat"))
+        result=subprocess.run([sys.executable,"-I","-c",recording_review.DECODER+"\nprint(len(samples))"],
+                              input=raw,capture_output=True,timeout=30,check=True)
+        self.assertAlmostEqual(int(result.stdout)/32000,18,delta=.15)

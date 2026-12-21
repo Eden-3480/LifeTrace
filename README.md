@@ -12,7 +12,7 @@
 
 ### 可选的离线识别环境
 
-录音传输、播放、粘贴文字与复盘无需语音模型。要运行本地转写，需自行准备 PATH 内的 Python 3.12 和 FFmpeg，给该 Python 安装 `openai-whisper`（本机测试版本 20250625）。使用 [多语言 tiny.pt](https://openaipublic.blob.core.windows.net/main/whisper/models/65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9/tiny.pt)，放在 EXE 同目录或在弹窗选择。软件会核对模型摘要，不自动下载。仅支持 30 分钟以内，解码不支持的文件可自行转为 WAV。短句、多人或噪音环境可能识别错误。
+录音传输、播放、粘贴文字与复盘无需语音模型。要运行本地转写，需自行准备 PATH 内的 Python 3.12，给该 Python 安装 `python -m pip install openai-whisper==20250625 av==19.0.2`。使用 [多语言 tiny.pt](https://openaipublic.blob.core.windows.net/main/whisper/models/65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9/tiny.pt)，放在 EXE 同目录或在弹窗选择。软件会核对模型摘要，不自动下载。仅支持 30 分钟以内，解码不支持的文件可自行转为 WAV。短句、多人或噪音环境可能识别错误。
 
 ## 手机同步快速体验
 
