@@ -143,11 +143,17 @@ class SyncTests(unittest.TestCase):
     def test_android_transport(self):
         base = Path(__file__).resolve().parent/"android-bridge"
         with tempfile.TemporaryDirectory() as output:
+            from test_media import synthetic
+            wav = Path(output)/"probe.wav"
+            wav.write_bytes(synthetic())
             subprocess.run(["javac","-encoding","UTF-8","--release","17","-d",output,
+                            "src/main/java/local/lifetrace/MediaUpload.java",
                             "src/main/java/local/lifetrace/Transport.java","checks/SyncProbe.java"],
                            cwd=base, check=True, timeout=45)
+            self.core.media.root=Path(output)/"recordings"
+            self.core.media.allow(True)
             listener = self.listen()
-            with subprocess.Popen(["java","-cp",output,"local.lifetrace.SyncProbe"],
+            with subprocess.Popen(["java","-cp",output,"local.lifetrace.SyncProbe","--media",str(wav)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
                 proc.stdin.write(listener.endpoint+"|"+self.core.issue()+"\n")
                 proc.stdin.close()
@@ -161,5 +167,8 @@ class SyncTests(unittest.TestCase):
                 result = proc.stdout.read()
                 self.assertEqual(proc.returncode, 0, result)
                 self.assertIn("revoked 401", result)
+                self.assertIn("media resumed and deduplicated",result)
             self.assertFalse(self.core.devices)
-            self.assertEqual(self.store.db.execute("SELECT count(*) FROM hub_events").fetchone()[0], 2)
+            self.assertEqual(self.store.db.execute("SELECT count(*) FROM hub_events").fetchone()[0], 3)
+            digest=self.store.db.execute("SELECT digest FROM media_links").fetchone()[0]
+            self.assertEqual(self.core.media.read(digest),wav.read_bytes())

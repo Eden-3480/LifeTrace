@@ -14,6 +14,8 @@ from activity import Store
 import hub
 import hub_audio
 import quality
+from vault import atomic_write
+from recording_review import Review, launch_assistant
 
 
 def button(title,fn,primary=False):
@@ -161,6 +163,7 @@ class HubPage(QWidget):
         super().__init__()
         self.w=w
         self.job=None
+        self.review=None
         self.rows=[]
         self.offset=0
         self.demo=None
@@ -499,6 +502,37 @@ class HubPage(QWidget):
         text.setReadOnly(True)
         text.setPlainText(body)
         layout.addWidget(text)
+        if event and event["kind"]=="audio" and not self.demo and hasattr(self.w,"sync_page"):
+            media=self.w.sync_page.core.media
+            link=media.link(hub.validate(event,True)[0])
+            if link:
+                digest,ext=link
+                layout.addWidget(QLabel("本机加密原件不随归档备份。另存的副本为明文，请妥善保管。"))
+                def export(play):
+                    name,_=QFileDialog.getSaveFileName(dlg,"另存明文录音副本","LifeTrace-"+digest[:10]+ext,"录音 (*"+ext+")")
+                    if not name:
+                        return
+                    path=Path(name)
+                    try:
+                        if path.suffix.lower()!=ext or ext not in (".wav",".m4a"):
+                            raise ValueError("extension")
+                        atomic_write(path,media.read(digest))
+                        if play:
+                            hub_audio.play(dlg,path)
+                    except (ValueError,OSError):
+                        QMessageBox.warning(dlg,"录音操作失败","请检查原件、保存路径、文件扩展名和默认播放器。")
+                layout.addLayout(bar(button("另存录音副本",lambda:export(False)),button("另存并播放",lambda:export(True))))
+                def review():
+                    draft=Review(self.w,event,media,digest)
+                    self.review=draft
+                    try:
+                        if draft.exec() and draft.sending:
+                            dlg.accept()
+                            launch_assistant(self.w,event)
+                    finally:
+                        self.review=None
+                        draft.deleteLater()
+                layout.addWidget(button("本地转写与同时段复盘",review))
         if event and event["kind"]=="audio" and event["data"]["path"]:
             def listen():
                 try:
@@ -508,7 +542,7 @@ class HubPage(QWidget):
             layout.addWidget(button("用默认播放器打开上述本机路径",listen))
         if event and event["kind"]!="windows" and not self.demo:
             def delete():
-                if self.w.confirm("删除这条事件","仅删除数据中心记录，不删除原文件。归档镜像会同步这次变更。继续？"):
+                if self.w.confirm("删除这条事件","仅删除数据中心记录，不删除原文件。归档镜像会同步这次变更。已接收的加密原件可在停止接收后到「设备同步」清理。继续？"):
                     with self.w.store.db as db:
                         db.execute("DELETE FROM hub_events WHERE uid=?",(hub.validate(event,True)[0],))
                     self.w.store.flush()

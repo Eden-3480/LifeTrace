@@ -21,6 +21,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 import hub
+from media_sync import Media
 
 MAX_BYTES = 1024 * 1024
 NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
@@ -78,17 +79,21 @@ class SyncCore:
     def __init__(self, store):
         self.store = store
         self.devices = store.get("sync_devices", {})
+        self.media = Media(store)
         self.cancel()
         self.version = 0
 
-    def issue(self):
-        self.code = secrets.token_urlsafe(24)
-        self.deadline = time.monotonic()+300
+    def issue(self, watch=False):
+        self.watch = watch
+        self.attempts = 5
+        self.code = f"{secrets.randbelow(10**10):010}" if watch else secrets.token_urlsafe(24)
+        self.deadline = time.monotonic()+(120 if watch else 300)
         return self.code
 
     def cancel(self):
         self.code = ""
         self.deadline = 0
+        self.watch = False
 
     def save(self):
         self.store.set(sync_devices=self.devices)
@@ -100,11 +105,16 @@ class SyncCore:
         with self.store.db as db:
             db.execute("DELETE FROM sync_receipts WHERE owner=?", (entry["owner"],))
         self.save()
+        self.media.discard(entry["owner"])
 
     def pair(self, data):
         code = data.get("code")
         if (time.monotonic() >= self.deadline or not isinstance(code, str) or not code.isascii()
                 or not self.code or not hmac.compare_digest(self.code, code)):
+            if self.watch:
+                self.attempts -= 1
+                if self.attempts <= 0:
+                    self.cancel()
             return error(401, "invalid_pairing_code")
         device = hub.text(data.get("device"), 64)
         name = hub.text(data.get("name"), 64).strip()
@@ -112,9 +122,10 @@ class SyncCore:
             return error(400, "invalid_device")
         if device in self.devices or len(self.devices) >= 32:
             return error(409, "device_exists_or_limit")
+        watch = self.watch
         self.cancel()
         token = secrets.token_urlsafe(32)
-        self.devices[device] = dict(name=name, device=device, owner=secrets.token_hex(16),
+        self.devices[device] = dict(name=name, device=device, owner=secrets.token_hex(16), watch=watch,
                                     digest=hashlib.sha256(token.encode()).hexdigest(),
                                     inserted=0, duplicates=0, expired=0, last="")
         try:
@@ -144,6 +155,13 @@ class SyncCore:
         d = next((d for d in self.devices.values() if hmac.compare_digest(d["digest"], digest)), None)
         if not d:
             return error(401, "unauthorized")
+        if method == "POST" and route.startswith("media/"):
+            status, answer = self.media.request(route[6:], d, data)
+            if status == 200 and answer.get("done"):
+                self.save()
+            return status, answer
+        if d.get("watch") and route not in ("devices/unpair", "sync/status"):
+            return error(403, "recordings_only")
         if method == "GET" and route == "sync/status":
             return 200, {k: d[k] for k in ("device", "name", "last", "inserted", "duplicates", "expired")}
         if method == "GET" and route == "timeline":
@@ -294,6 +312,7 @@ class Listener:
 
     def close(self):
         self.closed.set()
+        self.core.media.allow(False)
         self.core.cancel()
         if self.udp:
             self.udp.close()

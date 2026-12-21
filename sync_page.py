@@ -6,7 +6,7 @@ import time
 import qrcode
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame, QCheckBox, QMessageBox,
                                QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget)
 from sync_server import SyncCore, Listener, addresses
 
@@ -49,6 +49,12 @@ class SyncPage(QWidget):
         self.notice = label("只在可信的专用网络开启。锁屏、睡眠或退出将停止接收，已配对设备会保留。")
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
+        self.audio = QCheckBox("本次允许已配对设备发送录音原件")
+        self.audio.setEnabled(False)
+        self.audio.toggled.connect(self.allow_audio)
+        self.media_state = label("")
+        self.clean = button("清理未关联录音", self.cleanup)
+        layout.addLayout(row(self.audio, self.media_state, None, self.clean))
         card = QFrame()
         card.setObjectName("card")
         content = QHBoxLayout(card)
@@ -73,9 +79,11 @@ class SyncPage(QWidget):
         self.secret.setTextInteractionFlags(Qt.TextSelectableByMouse)
         right.addWidget(self.secret)
         self.generate = button("生成配对码", self.issue, "primary")
+        self.watch = button("手表数字码",lambda:self.issue(True))
+        self.watch.setEnabled(False)
         self.copy = button("复制配对串", self.copy_pair)
         self.clear = button("取消配对码", self.cancel)
-        right.addLayout(row(self.generate, self.copy, self.clear, None))
+        right.addLayout(row(self.generate, self.watch, self.copy, self.clear, None))
         layout.addWidget(card)
         self.count = label("")
         self.remove = button("撤销选中设备", self.revoke, "danger")
@@ -89,6 +97,31 @@ class SyncPage(QWidget):
         self.generate.setEnabled(False)
         self.cancel()
         self.refresh()
+
+    def allow_audio(self, enabled):
+        try:
+            self.core.media.allow(enabled and self.listener is not None)
+        except (OSError, ValueError):
+            self.audio.setChecked(False)
+            QMessageBox.warning(self,"无法接收录音","请检查本机加密库目录及可用空间。")
+        self.media_state.setText("仅限 WAV / M4A，单个 32 MiB" if self.core.media.enabled else "")
+
+    def cleanup(self):
+        media = self.core.media
+        try:
+            files = set(media.unused()+media.parts())
+            if not files:
+                QMessageBox.information(self,"录音清理","没有未关联原件或未完成的传输。")
+                return
+            size = sum(p.stat().st_size for p in files)
+            if not self.window.confirm("清理录音文件", f"永久清理 {len(files)} 个未关联原件及传输分片，共 {size/1048576:.2f} MiB？清理后无法续传。已关联录音、手机和手表原件不受影响。"):
+                return
+            self.allow_audio(False)
+            for p in files.intersection(media.unused()+media.parts()):
+                p.unlink(missing_ok=True)
+            self.media_state.setText("清理完成")
+        except OSError:
+            QMessageBox.warning(self,"清理未完成","请检查录音文件是否被占用。")
 
     def scan_hosts(self):
         self.address.clear()
@@ -121,16 +154,24 @@ class SyncPage(QWidget):
         self.scan.setEnabled(False)
         self.address.setEnabled(False)
         self.generate.setEnabled(True)
+        self.watch.setEnabled(True)
+        self.audio.setEnabled(self.core.media.root is not None)
+        self.clean.setEnabled(False)
         mode = "已开启设备发现" if self.listener.udp else "设备发现不可用，可用配对串连接"
         self.notice.setText(f"HTTPS   {host}:{self.listener.server.server_port}   ·   {mode}   ·   请仅在专用网络使用，锁屏即停止。")
         self.timer.start(80)
 
-    def issue(self):
+    def issue(self, watch=False):
         self.cancel()
-        code = self.core.issue()
-        self.image.setPixmap(qr_image(self.listener.endpoint+"|"+code))
-        self.secret.setText("一次性码   "+code)
-        self.copy.setEnabled(True)
+        code = self.core.issue(watch)
+        if watch:
+            self.image.setObjectName("metric")
+            self.image.setText(code[:5]+" "+code[5:])
+            self.secret.setText("请在手表点「发现并配对电脑」，逐字核对指纹后输入左侧数字。限 5 次。")
+        else:
+            self.image.setPixmap(qr_image(self.listener.endpoint+"|"+code))
+            self.secret.setText("一次性码   "+code)
+            self.copy.setEnabled(True)
         self.clear.setEnabled(True)
         self.generate.setText("重新生成")
         self.tick()
@@ -154,6 +195,7 @@ class SyncPage(QWidget):
         self.generate.setText("生成配对码")
         self.secret.setText("配对码有效期 5 分钟，仅可使用一次。请勿转发或截图。")
         self.image.setText("暂无配对码")
+        self.image.setObjectName("")
         self.title.setText("连接 Android 手机")
 
     def tick(self):
@@ -161,12 +203,15 @@ class SyncPage(QWidget):
         if not listener:
             return
         listener.pump()
+        if self.core.media.progress:
+            self.media_state.setText(self.core.media.progress)
         if self.clear.isEnabled():
             left = int(self.core.deadline-time.monotonic())+1
             if not self.core.code or left <= 0:
                 self.cancel()
             else:
-                self.title.setText(f"等待配对   {left//60:02}:{left%60:02}")
+                mode = "等待手表配对" if self.core.watch else "等待手机配对"
+                self.title.setText(f"{mode}   {left//60:02}:{left%60:02}")
         if self.version != self.core.version:
             self.refresh()
             if self.window.tabs.currentWidget() == self.window.hub and not self.window.hub.busy():
@@ -208,6 +253,10 @@ class SyncPage(QWidget):
 
     def stop(self):
         self.timer.stop()
+        self.audio.setChecked(False)
+        self.watch.setEnabled(False)
+        self.audio.setEnabled(False)
+        self.clean.setEnabled(True)
         self.cancel()
         if self.listener:
             self.listener.close()

@@ -37,6 +37,9 @@ local.properties
 
 # 个人库、备份、明文导出和录音
 *.ltdata
+*.ltpart
+*.ltclip
+*.pt
 *.lta*
 *.sqlite*
 *.db

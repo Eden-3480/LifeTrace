@@ -22,6 +22,11 @@ def init(db):
     CREATE INDEX IF NOT EXISTS hub_day ON hub_events(day,start);
     CREATE TABLE IF NOT EXISTS sync_receipts(uid TEXT PRIMARY KEY, owner TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS sync_owner ON sync_receipts(owner);
+    CREATE TABLE IF NOT EXISTS media_links(uid TEXT PRIMARY KEY, digest TEXT NOT NULL, ext TEXT NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS media_cleanup AFTER DELETE ON hub_events
+    BEGIN
+        DELETE FROM media_links WHERE uid=OLD.uid;
+    END;
     CREATE TRIGGER IF NOT EXISTS sync_cleanup AFTER DELETE ON hub_events
     BEGIN
         DELETE FROM sync_receipts WHERE uid=OLD.uid;

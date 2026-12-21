@@ -5,8 +5,12 @@ android {
     defaultConfig {
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode 3
+        versionName '1.3'
+    }
+    sourceSets.main.java {
+        srcDir '../android-bridge/src/main/java'
+        include 'local/lifetrace/watch/**', 'local/lifetrace/Transport.java', 'local/lifetrace/MediaUpload.java', 'local/lifetrace/SyncStore.java', 'local/lifetrace/AudioPanel.java'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

@@ -16,11 +16,14 @@ if(!(Test-Path "$tools\aapt2.exe")){
     Push-Location $tools
     try {Invoke-BuildTool jar @("xf","aapt2.jar","aapt2.exe")} finally {Pop-Location}
 }
-$version=if($Watch){'android:versionCode="1" android:versionName="1.0"'}else{'android:versionCode="2" android:versionName="1.2"'}
+$version='android:versionCode="3" android:versionName="1.3"'
 $manifest=(Get-Content "$project\src\main\AndroidManifest.xml" -Raw -Encoding UTF8).Replace('<manifest ',('<manifest package="'+$pkg+'" '+$version+' '))
 [IO.File]::WriteAllText("$target\AndroidManifest.xml",$manifest)
 Invoke-BuildTool "$tools\aapt2.exe" @("link","-I","$tools\android.jar","--manifest","$target\AndroidManifest.xml","--min-sdk-version","$min","--target-sdk-version","34","-o","$target\unsigned.apk")
 $src=(Get-ChildItem "$project\src\main\java" -Recurse -Filter "*.java").FullName
+if($Watch){
+    $src=@($src)+@("Transport","MediaUpload","SyncStore","AudioPanel" | ForEach-Object {"src\main\java\local\lifetrace\$_.java"})
+}
 Invoke-BuildTool javac (@("-encoding","UTF-8","--release","17","-cp","$tools\android.jar","-d","$target\classes") + @($src))
 Invoke-BuildTool jar @("cf","$target\classes.jar","-C","$target\classes",".")
 Invoke-BuildTool java @("-cp","$tools\r8.jar","com.android.tools.r8.D8","--lib","$tools\android.jar","--min-api","$min","--output",$target,"$target\classes.jar")

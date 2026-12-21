@@ -1,9 +1,13 @@
-# LifeTrace 手机同步与导出 · 1.2
+# LifeTrace 手机同步与导出 · 1.3
 
 需要 Android 14 或更新系统，且系统已提供 Health Connect。该工程使用 Android 原生 API，发行包提供调试 APK。源码不附 Gradle Wrapper 或 Android SDK。构建可用 JDK 17、Gradle 8.9、Android SDK Platform 34 和 Build Tools 34。在本目录运行 `gradle assembleDebug`，调试安装包输出到 `build/outputs/apk/debug/`。本次使用官方平台接口、AAPT2、D8 和 apksig 直接构建和校验 APK，未使用 Gradle 构建或真机验证。
 
 1. 在 OPPO 健康里允许向 Health Connect 写入所需类别。在 Health Connect 的数据浏览界面检查是否已有对应日期和来源的记录。手机上的连接开关不能证明每种数据都已写入。导出器读取所有已获准的来源。
 2. 安装并打开 LifeTrace 同步，选择愿意共享的健康权限。需要手机记录时，在使用情况访问权限里单独允许本应用。两类可独立使用。系统设置中可随时撤销。
+
+## 手动发送录音
+
+手机配对后可选一段已获同意的 WAV 或 M4A，电脑需另外勾选允许接收原件。预览时校正开始时间，确认后才发送。若前台中断，重选同一文件续传。手表使用同一套传输类，需与手机工程同级存放。手表需要 Android 8+、局域网、可用麦克风和数字输入。用电脑的「手表数字码」配对，核对证书指纹后输入，停止录音后手动发送。手表的授权仅限媒体、配对状态和解除配对。详见 [接入说明](../README.md)。
 
 ## 手动文件方式
 
@@ -32,11 +36,11 @@
 ```
 javac --release 17 -d build src/main/java/local/lifetrace/Sessions.java checks/SessionCheck.java
 java -cp build local.lifetrace.SessionCheck
-javac --release 17 -d build src/main/java/local/lifetrace/Transport.java checks/SyncProbe.java
+javac --release 17 -d build src/main/java/local/lifetrace/Transport.java src/main/java/local/lifetrace/MediaUpload.java checks/SyncProbe.java
 java -cp build local.lifetrace.SyncProbe --check
 ```
 
-仅在隔离的合成测试环境中启动接收端并使用临时空库。运行 `java -cp build local.lifetrace.SyncProbe`，从标准输入提供一行测试配对串。该探针复用手机 HTTPS 传输层，检查错误指纹拒绝、合成手机和步数事件首次新增两条、重复两条、解除后 401。会在测试库中留下两条合成事件。`--discover` 可单独测试局域网发现。请勿将一次性码保存到脚本、提交历史或日志。
+仅在隔离的合成测试环境中启动接收端并使用临时空库。运行 `java -cp build local.lifetrace.SyncProbe`，从标准输入提供一行测试配对串。该探针复用手机 HTTPS 传输层，检查错误指纹拒绝、合成手机和步数事件首次新增两条、重复两条、解除后 401。会在测试库中留下两条合成事件。添加 --media 和合成 WAV 路径可验证传输中断、重开和去重，需要接收端允许媒体，详见 test_sync.py。`--discover` 可单独测试局域网发现。请勿将一次性码保存到脚本、提交历史或日志。
 
 真机验收仍需在 Android 14 以上的隔离测试设备上进行。记录系统版本并仅授权合成步数与测试应用使用记录，先只勾步数，确认电脑未收到应用记录。断开接收端，添加新样本后同步，重启应用确认待发数量保留。取消勾选后恢复网络，确认该类保持待发。重新勾选后检查续传和去重，分别测试后台暂停、撤销权限、解除配对及手动 JSONL 导出。JVM 网络测试不覆盖系统授权、Keystore、SQLite 队列或实际 Wi-Fi 路由。
 

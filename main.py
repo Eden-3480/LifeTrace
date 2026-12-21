@@ -127,7 +127,7 @@ class Window(QWidget):
         self.tracker = Tracker(store)
         self.recording = self.blocked = self.ready = False
         self.day = date.today()
-        self.setWindowTitle("LifeTrace   /   个人数据中心   1.2")
+        self.setWindowTitle("LifeTrace   /   个人数据中心   1.3")
         self.resize(1060,760)
         self.setMinimumSize(900,640)
         outer = QVBoxLayout(self)
@@ -136,7 +136,7 @@ class Window(QWidget):
         self.status = label("")
         self.toggle = button("", self.switch, "primary")
         self.icon_off, self.icon_on, self.icon_error = [icon(c) for c in ("#59718c","#0a987b","#bd3746")]
-        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.2"),None,self.status,self.toggle))
+        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.3"),None,self.status,self.toggle))
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs,1)
         page = QWidget()
@@ -227,6 +227,8 @@ class Window(QWidget):
             self.fail(exc)
 
     def lock_tools(self):
+        if self.hub.review is not None:
+            self.hub.review.reject()
         self.sync_page.stop()
         self.capture_page.lock()
         self.assistant_page.lock()
@@ -580,10 +582,17 @@ def main():
             assert sync.listener
             sync.issue()
             assert sync.core.code and not sync.image.pixmap().isNull()
+            sync.audio.setChecked(True)
+            assert sync.core.media.enabled
             sync.stop()
+            assert not sync.core.media.enabled
             memory.note(window.store.db,"synthetic","test-only")
             import hub
             import hub_audio, wave
+            from recording_review import Review
+            review = Review(window, hub.demo(date.today())[6], sync.core.media, "a"*64)
+            review.related()
+            review.reject()
             from openpyxl import Workbook
             book=Workbook()
             book.active.append(["交易时间","交易对方","收/支","金额","交易单号"])

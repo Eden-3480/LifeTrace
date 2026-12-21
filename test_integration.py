@@ -24,6 +24,11 @@ class Integration(unittest.TestCase):
             p=w.sync_page
             self.assertIsNone(p.listener)
             p.start("127.0.0.1",0,None)
+            p.audio.setChecked(True)
+            self.assertTrue(p.core.media.enabled)
+            p.issue(True)
+            self.assertFalse(p.copy.isEnabled())
+            self.assertTrue(p.core.code.isdigit())
             p.issue()
             self.assertTrue(p.copy.isEnabled())
             self.assertFalse(p.image.pixmap().isNull())
@@ -39,12 +44,36 @@ class Integration(unittest.TestCase):
             self.assertFalse(p.copy.isEnabled())
             p.issue()
             w.lock_tools()
+            self.assertFalse(p.core.media.enabled)
             self.assertIsNone(p.listener)
             self.assertFalse(p.core.code)
             p.devices.selectRow(0)
             with patch.object(w,"confirm",return_value=True):
                 p.revoke()
             self.assertFalse(p.core.devices)
+
+    def test_review_is_local_until_saved(self):
+        import hub
+        from datetime import date
+        from recording_review import Review,launch_assistant
+        with tempfile.TemporaryDirectory() as name:
+            w=Window(Vault(Path(name)))
+            events=hub.demo(date.today())
+            uid=hub.validate(events[6])[0]
+            hub.commit(w.store.db,[hub.validate(e) for e in events])
+            with w.store.db as db:
+                db.execute("INSERT INTO media_links VALUES(?,?,?)",(uid,"a"*64,".wav"))
+            dialog=Review(w,events[6],w.sync_page.core.media,"a"*64)
+            dialog.related()
+            self.assertTrue(dialog.context.toPlainText())
+            dialog.text.setPlainText("synthetic review")
+            self.assertEqual(db.execute("SELECT count(*) FROM notes").fetchone()[0],0)
+            dialog.commit(True)
+            self.assertEqual(db.execute("SELECT body FROM notes").fetchone()[0],"synthetic review")
+            launch_assistant(w,events[6])
+            self.assertEqual(w.assistant_page.mode.currentIndex(),0)
+            self.assertFalse(w.assistant_page.send.isEnabled())
+            w.close()
 
     def test_auto_archive(self):
         with tempfile.TemporaryDirectory() as name:

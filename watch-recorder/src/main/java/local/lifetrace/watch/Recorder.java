@@ -10,9 +10,11 @@ import android.widget.*;
 import java.io.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import local.lifetrace.AudioPanel;
 
 public class Recorder extends Activity {
     private MediaRecorder mic;
+    private AudioPanel audio;
     private Button toggle, export;
     private TextView status;
     private File last, current;
@@ -64,6 +66,7 @@ public class Recorder extends Activity {
             last=files[files.length-1];
             status.setText("待导出 "+last.getName());
         }
+        audio=new AudioPanel(this,layout,true);
         update();
     }
     public void onRequestPermissionsResult(int request,String[] p,int[] grants){
@@ -71,6 +74,7 @@ public class Recorder extends Activity {
         status.setText(checkSelfPermission(Manifest.permission.RECORD_AUDIO)==0?"已授权，再点开始":"麦克风未授权");
     }
     private void update(){
+        audio.setRecording(last);
         toggle.setText(mic==null?"开始录音":"停止并保存");
         toggle.setEnabled(last==null);
         export.setEnabled(last!=null && mic==null);
@@ -119,7 +123,8 @@ public class Recorder extends Activity {
             status.setText("录音太短或设备异常，未保存");
         }finally{release();}
     }
-    protected void onPause(){finishClip();super.onPause();}
+    protected void onResume(){super.onResume();audio.resume();}
+    protected void onPause(){audio.pause();finishClip();super.onPause();}
     private void saveCopy(){
         if(last==null)return;
         try{

@@ -30,6 +30,7 @@ public class Main extends Activity {
     private volatile boolean visible;
     private int health, phone;
     private SyncPanel sync;
+    private AudioPanel audio;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -71,6 +72,7 @@ public class Main extends Activity {
         status = new TextView(this);
         box.addView(status);
         sync = new SyncPanel(this,box,device);
+        audio = new AudioPanel(this,box,false);
     }
 
     private boolean usageAllowed() {
@@ -86,14 +88,20 @@ public class Main extends Activity {
             TYPES.values().stream().filter(this::allowed).count()+"/6，应用使用记录"+
             (usageAllowed() ? "已授权" : "未授权"));
         if (sync!=null) sync.resume();
+        if (audio!=null) audio.resume();
     }
     @Override protected void onPause() {
         visible = false;
         if (sync!=null) sync.pause();
+        if (audio!=null) audio.pause();
         super.onPause();
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
+        if (request==13 && result==RESULT_OK && data!=null && data.getData()!=null && audio!=null) {
+            save.post(()->audio.selected(data.getData()));
+            return;
+        }
         if (request!=2 || result!=RESULT_OK || data==null || data.getData()==null) return;
         save.setEnabled(false);
         status.setText("正在读取，请保持前台…");

@@ -50,6 +50,21 @@ public class SyncProbe {
                 check(result.contains("\"ok\":true") && result.contains("\""+key+"\":2"));
                 System.out.println(key+" 2");
             }
+            if (args.length>0 && args[0].equals("--media")) {
+                File file=new File(args[1]);
+                MediaUpload upload=new MediaUpload(()->new FileInputStream(file),p->{});
+                String title="\"Synthetic.wav\"";
+                String start=OffsetDateTime.now().withNano(0).toString();
+                try {
+                    upload.send(t,token,title,start,p->{ if(p>0 && p<100) throw new InterruptedException(); });
+                    throw new AssertionError();
+                } catch (InterruptedException expected) {}
+                boolean[] resumed={false};
+                upload.send(t,token,title,start,p->{ if(p>0 && p<100) resumed[0]=true; });
+                check(resumed[0]);
+                upload.send(t,token,title,start,p->{ if(p>0) throw new AssertionError(); });
+                System.out.println("media resumed and deduplicated");
+            }
         } finally { t.post("devices/unpair",token,"{}"); }
         try { t.status(token); throw new AssertionError(); }
         catch (Transport.Failure expected) { check(expected.status==401); }

@@ -1,4 +1,12 @@
-# LifeTrace 1.2 数据库
+# LifeTrace 1.3 数据库
+
+## 录音原件与关联
+
+`media_links(uid TEXT PRIMARY KEY,digest TEXT NOT NULL,ext TEXT NOT NULL)` 关联中心事件与本地加密文件。事件 source 为 watch_audio，id 为文件 SHA-256，设备为当前配对设备。网络事件 path 为空。接收同一设备、同内容时优先保留既有元数据和转写。仅新增事件写入 sync_receipts。不同设备可以引用同一加密文件。
+
+文件在 activity.ltdata 同级的 recordings 目录下，分片名由配对的随机 owner、摘要和块序号组成，后缀 .ltpart。分片独立 DPAPI 保护，重新 open 根据连续序号恢复进度。开启接收录音时清理超过 24 小时的分片。最终以摘要为名，用 DPAPI 加密并原子写入 .ltclip，再在数据库事务内写入关联。文件写入与 SQLite 快照分开，失败后可重发或清理未关联文件。
+
+删除 hub_events 时 media_cleanup 触发器清除对应关联，不移除文件。只有完全失去引用的文件才能通过清理操作删除。归档排除 media_links 及全部媒体文件。复盘文字经确认后以独立 notes 行保存，沿用笔记保留期及归档规则，设备时间线不返回笔记。
 
 ## 本地存储
 
