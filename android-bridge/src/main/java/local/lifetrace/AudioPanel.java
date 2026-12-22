@@ -12,16 +12,17 @@ import java.time.format.*;
 import java.util.*;
 import org.json.JSONObject;
 
-/** One user-selected recording per confirmation. No background service or directory access. */
+/** Only explicitly confirmed recordings in a foreground session. No background service or directory access. */
 public final class AudioPanel {
     private final Activity host;
     private final Button send, stop;
     private final TextView status;
-    private volatile boolean active, cancelled;
+    private volatile boolean active, cancelled, paused;
     private boolean busy;
+    private int confirmed,total;
     private File watchFile;
     private final boolean watch;
-    private Button discover, forget;
+    private Button discover, forget, batch;
 
     public AudioPanel(Activity host,LinearLayout box,boolean watch) {
         this.host=host;
@@ -30,7 +31,7 @@ public final class AudioPanel {
             discover=button(box,"发现并配对电脑",this::discover);
             forget=button(box,"解除手表配对",this::forget);
         }
-        send=button(box,watch?"发送所选录音至电脑":"选择一段录音发往已配对电脑",this::select);
+        send=button(box,watch?"发送所选录音至电脑":"选择录音发往电脑（可多选）",this::select);
         stop=button(box,"取消本次发送",() -> {
             cancelled=true;
             statusMessage("正在停止，请等待当前请求结束");
@@ -48,30 +49,33 @@ public final class AudioPanel {
         box.addView(b);
         return b;
     }
+    public void bindBatch(Button button) { batch=button; controls(busy); }
     public void setRecording(File file) {
         watchFile=file;
         controls(busy);
     }
     public void resume() { active=true; }
-    public void pause() { active=false; }
+    public void pause() { active=false; if (busy) paused=true; }
     private void controls(boolean running) {
         busy=running;
         send.setEnabled(!running && (!watch || watchFile!=null));
         stop.setEnabled(running);
         if (watch) {
+            if (batch!=null) batch.setEnabled(!running && watchFile!=null);
             discover.setEnabled(!running);
             forget.setEnabled(!running);
         }
     }
     private void statusMessage(String message) { host.runOnUiThread(()->status.setText(message)); }
     private void check() throws InterruptedException {
-        if (!active || cancelled) throw new InterruptedException();
+        if (!active || cancelled || paused) throw new InterruptedException();
     }
     interface Job { String run(SyncStore db) throws Exception; }
     private void run(Job job) {
         if (busy) return;
         controls(true);
-        cancelled=false;
+        cancelled=paused=false;
+        confirmed=total=0;
         status.setText("处理中，请保持前台…");
         new Thread(()->{
             String result;
@@ -91,7 +95,7 @@ public final class AudioPanel {
                 };
             } catch (IllegalArgumentException e) { result="仅支持非空 WAV / M4A，单个不超过 32 MiB"; }
             catch (Exception e) { result="无法读取或连接，请检查权限、网络及配对，重选同一文件可续传"; }
-            String message=result;
+            String message=(total>0?"电脑已确认 "+confirmed+"/"+total+" 段。":"")+result;
             host.runOnUiThread(()->{ controls(false); status.setText(message); });
         },"Recording transfer").start();
     }
@@ -99,73 +103,125 @@ public final class AudioPanel {
     private void select() {
         if (watch) {
             File file=watchFile;
-            if(file!=null) prepare(()->new FileInputStream(file),file.getName());
+            if(file!=null) selectedFiles(Collections.singletonList(file));
         } else {
             try {
                 host.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"),13);
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true),13);
             } catch (ActivityNotFoundException e) { status.setText("缺少文件选择器"); }
         }
     }
-    public void selected(Uri uri) {
-        run(db->{
+    private static class Item {
+        final String title;
+        final MediaUpload file;
+        String stamp;
+        Item(String title,MediaUpload.Source source,MediaUpload.Progress check) throws Exception {
+            if (title==null || title.length()>180 || !title.toLowerCase(Locale.ROOT).matches(".+\\.(wav|m4a)")
+                    || title.contains("/") || title.contains("\\") || title.contains(":")) throw new IllegalArgumentException();
+            this.title=title;
+            file=new MediaUpload(source,check);
+            stamp=MediaUpload.suggest(title,OffsetDateTime.now().withNano(0),ZoneId.systemDefault()).toString();
+        }
+    }
+    public void selectedFiles(List<File> files) {
+        prepare(files.size(),i->{
+            File file=files.get(i);
+            return new Item(file.getName(),()->new FileInputStream(file),p->check());
+        });
+    }
+    public void selected(Intent data) {
+        Set<Uri> unique=new LinkedHashSet<>();
+        if (data.getData()!=null) unique.add(data.getData());
+        ClipData clips=data.getClipData();
+        if (clips!=null) for (int i=0;i<clips.getItemCount();i++) unique.add(clips.getItemAt(i).getUri());
+        List<Uri> uris=new ArrayList<>(unique);
+        prepare(uris.size(),i->{
+            Uri uri=uris.get(i);
+            if (uri==null || !"content".equals(uri.getScheme())) throw new IllegalArgumentException();
             String title=null;
             try (Cursor c=host.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) {
                 if (c!=null && c.moveToFirst()) title=c.getString(0);
             }
-            return preview(db,()->host.getContentResolver().openInputStream(uri),title);
+            return new Item(title,()->host.getContentResolver().openInputStream(uri),p->check());
         });
     }
-
-    private void prepare(MediaUpload.Source source,String name) {
-        run(db->preview(db,source,name));
+    interface Reader { Item get(int i) throws Exception; }
+    private void prepare(int count,Reader reader) {
+        if (count<1 || count>MediaUpload.LIMIT) { status.setText("每次请选择 1 至 20 段"); return; }
+        run(db->{
+            String endpoint=db.endpoint();
+            if (endpoint==null) return "请先配对电脑";
+            Transport server=new Transport(endpoint);
+            String token=db.token(endpoint);
+            List<Item> items=new ArrayList<>();
+            for (int i=0;i<count;i++) {
+                check();
+                statusMessage("检查录音 "+(i+1)+"/"+count);
+                items.add(reader.get(i));
+            }
+            host.runOnUiThread(()->{
+                if (active && !paused && !cancelled && !host.isFinishing() && !host.isDestroyed())
+                    preview(endpoint,server,token,items);
+            });
+            return "请核对接收电脑、大小和开始时间";
+        });
     }
-    private String preview(SyncStore db,MediaUpload.Source source,String title) throws Exception {
-        String endpoint=db.endpoint();
-        if (endpoint==null) return "请先配对电脑";
-        if (title==null || title.length()>180 || !title.toLowerCase(Locale.ROOT).matches(".+\\.(wav|m4a)")
-                || title.contains("/") || title.contains("\\") || title.contains(":")) throw new IllegalArgumentException();
-        MediaUpload file=new MediaUpload(source,p->check());
-        Transport server=new Transport(endpoint);
-        OffsetDateTime start=OffsetDateTime.now().withNano(0);
-        try {
-            LocalDateTime parsed=LocalDateTime.parse(title.substring(0,title.length()-4).replaceFirst("^(Watch_[0-9]{8}_[0-9]{6})_[0-9]+$","$1"),
-                DateTimeFormatter.ofPattern("'Watch_'yyyyMMdd_HHmmss",Locale.ROOT));
-            start=parsed.atZone(ZoneId.systemDefault()).toOffsetDateTime();
-        } catch (DateTimeException ignored) {}
-        String suggested=start.toString();
-        host.runOnUiThread(()->{
-            if (!active || cancelled || host.isFinishing() || host.isDestroyed()) return;
+    private void preview(String endpoint,Transport server,String token,List<Item> items) {
+        ScrollView scroll=new ScrollView(host);
+        LinearLayout box=new LinearLayout(host);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(24,12,24,12);
+        scroll.addView(box);
+        long bytes=0;
+        for (Item item:items) bytes+=item.file.size;
+        TextView info=new TextView(host);
+        info.setText("到 "+server.address+"，共 "+bytes+" 字节\n仅发送已获同意的录音。请校正每段开始时间，未识别时默认为现在。");
+        box.addView(info);
+        List<EditText> inputs=new ArrayList<>();
+        for (Item item:items) {
+            TextView label=new TextView(host);
+            label.setText(item.title+"\n"+item.file.size+" 字节");
+            box.addView(label);
             EditText input=new EditText(host);
-            input.setText(suggested);
-            new AlertDialog.Builder(host).setTitle("确认发送 1 段录音")
-                .setMessage(title+"\n"+file.size+" 字节\n到 "+server.address+
-                    "\n仅发送已获同意的录音。请校正开始时间，未识别时默认为现在。")
-                .setView(input).setNegativeButton("取消",null)
-                .setPositiveButton("发送",(d,w)->{
+            input.setSaveEnabled(false);
+            input.setText(item.stamp);
+            inputs.add(input);
+            box.addView(input);
+        }
+        AlertDialog dialog=new AlertDialog.Builder(host).setTitle("确认发送 "+items.size()+" 段录音")
+            .setView(scroll).setNegativeButton("取消",null).setPositiveButton("发送",null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            for (int i=0;i<inputs.size();i++) {
+                EditText input=inputs.get(i);
+                try {
+                    items.get(i).stamp=OffsetDateTime.parse(input.getText().toString().trim()).withNano(0).toString();
+                } catch (DateTimeException e) {
+                    input.setError("时间格式有误，请保留时区");
+                    input.requestFocus();
+                    return;
+                }
+            }
+            dialog.dismiss();
+            run(db->{
+                if (!endpoint.equals(db.endpoint()) || !token.equals(db.token(endpoint))) return "配对已更改，请重新选择";
+                total=items.size();
+                MediaUpload.serial(total,i->{
+                    check();
+                    Item item=items.get(i);
                     try {
-                        String stamp=OffsetDateTime.parse(input.getText().toString().trim()).withNano(0).toString();
-                        run(store->{
-                            if (!endpoint.equals(store.endpoint())) return "配对已更改，请重新选择";
-                            String token=store.token(endpoint);
-                            try {
-                                file.send(server,token,JSONObject.quote(title),stamp,p->{
-                                    check();
-                                    if(p>=0) statusMessage(p==100?"正在校验":"录音发送 "+p+"%");
-                                });
-                            } catch (InterruptedException e) {
-                                if (cancelled && active) {
-                                    file.cancel(server,token);
-                                    return "已取消并清理本次分片";
-                                }
-                                throw e;
-                            }
-                            return "电脑已确认接收，原件仍保留在本机";
+                        item.file.send(server,token,JSONObject.quote(item.title),item.stamp,p->{
+                            check();
+                            if (p>=0) statusMessage("第 "+(i+1)+"/"+total+" 段 · "+(p==100?"正在校验":p+"%"));
                         });
-                    } catch (DateTimeException e) { status.setText("时间格式有误，请重新选择并保留时区"); }
-                }).show();
+                        confirmed++;
+                    } catch (InterruptedException e) {
+                        if (cancelled && active && !paused) item.file.cancel(server,token);
+                        throw e;
+                    }
+                });
+                return "原件仍保留在本机";
+            });
         });
-        return "请核对接收电脑、大小和开始时间";
     }
 
     private void discover() {

@@ -1,10 +1,12 @@
-# LifeTrace 1.3 架构
+# LifeTrace 1.4 架构
 
 手机与手表通过共享的 AudioPanel、MediaUpload 和 Transport 发送单段录音。Windows 端在 SyncCore 鉴权后调用 media_sync.Media，接收加密分片、校验摘要与时长，并将加密原件关联到中心事件。只在主动允许时接收。录音与手机使用记录的增量队列分开。
 
 recording_review.Review 通过本地进程的标准输入传递解密后的音频。可选 Whisper tiny 校验成功后识别，用户校对并确认才写入笔记。同时段查询独立展示，转到 AI 助理不会触发联网。
 
 Windows 桌面应用管理个人数据。手机仅在用户授权、启用接收和完成配对后，向选定电脑提交数据。离线使用时，采集、文件导入、查询与归档均可独立运行。
+
+首页由 home_page.py 汇总现有数据，示例模式共享数据中心的内存库。memory_digest.py 本地汇总，memory_page.py 管理转写子进程和会话草稿。只有保存后的笔记进入归档。手机 SyncService 限时运行，SyncSource 与前台共享读取与排队逻辑，SyncPolicy 限制后台范围。录音始终由前台主动发送。
 
 ## 数据流
 
@@ -26,7 +28,7 @@ flowchart LR
 | 文字与复盘 | `capture_page.py`、`ocr.py` 处理窗口识别，`workspace.py`、`memory.py` 负责笔记、Windows v1 交换和本地统计。模型请求由 `assistant_page.py` 单独预览和确认 |
 | 数据中心 | `hub_adapters.py`、`hub_audio.py` 处理表格、健康 XML、音频及转写。文件和网络共用 `hub.py` 的校验、分批去重与事务写入。Windows v1 通过 `memory.py` 单独导入 |
 | 分析 | `hub_page.py` 展示统一时间线，`quality.py` 按来源检查覆盖、时间超前和疑似重复。质量检查只读，趋势按指标汇总，健康来源分开统计 |
-| 存储 | `vault.py` 负责当前账户保护的本机快照。`archive_page.py` 将选定表的行快照交给工作线程，便携归档不包含配对凭据和音频原件 |
+| 存储 | `vault.py` 负责当前账户保护的本机快照。`archive_page.py` 将选定表的行快照交给工作线程，默认归档排除音频，带录音版由 `audio_archive.py` 处理。两者排除配对凭据 |
 
 ## 同步过程
 

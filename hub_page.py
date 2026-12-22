@@ -547,6 +547,7 @@ class HubPage(QWidget):
                         db.execute("DELETE FROM hub_events WHERE uid=?",(hub.validate(event,True)[0],))
                     self.w.store.flush()
                     self.w.assistant_page.invalidate()
+                    self.w.memory_page.reload()
                     self.reload()
                     dlg.accept()
             layout.addWidget(button("删除这条导入记录",delete))

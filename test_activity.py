@@ -104,7 +104,7 @@ class Desktop(unittest.TestCase):
             current.assert_called_once()
         for e in map(json.loads,Path("examples/windows-activity.v1.jsonl").read_text().splitlines()):
             db.save(e["event_id"],e["app_id"],*(int(datetime.fromisoformat(e[k]).timestamp()) for k in ("start_utc","end_utc")),480)
-        w.tabs.setCurrentIndex(0)
+        w.tabs.setCurrentWidget(w.activity_page)
         w.calendar.setMaximumDate(main.QDate(2030,1,1))
         w.calendar.setDate(main.QDate(2026,12,14))
         a.processEvents()

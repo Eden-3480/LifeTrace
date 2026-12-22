@@ -107,7 +107,11 @@ class Interface(unittest.TestCase):
         w.demo()
         self.assertFalse(s.db.execute("SELECT * FROM activity_intervals").fetchall())
         if os.environ.get("LIFETRACE_PREVIEW"):
-            w.tabs.setCurrentIndex(1)
+            w.tabs.setCurrentWidget(w.settings_page)
             app.processEvents()
             w.grab().save("settings.png")
+        lib.term.setText("退出前查询")
+        w.hub.delay.start(250)
         w.close()
+        self.assertFalse(lib.delay.isActive())
+        self.assertFalse(w.hub.delay.isActive())

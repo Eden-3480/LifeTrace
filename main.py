@@ -20,6 +20,8 @@ import workspace
 import memory
 from hub_page import HubPage
 from sync_page import SyncPage
+from home_page import HomePage
+from memory_page import MemoryPage
 from vault import Vault
 from archive_page import ArchivePage
 from assistant_page import AssistantPage
@@ -40,7 +42,7 @@ QPushButton#primary:hover {background:#0e8071}
 QPushButton#danger {color:#af3c40}
 QPushButton:disabled,QPushButton#primary:disabled,QPushButton#danger:disabled {color:#71859b;background:#edf1f6;border-color:#e2e9f1}
 QTabWidget::pane,QScrollArea {border:none}
-QTabBar::tab {background:transparent;color:#526781;padding:12px 14px}
+QTabBar::tab {background:transparent;color:#526781;padding:11px 8px}
 QTabBar::tab:selected {color:#096859;border-bottom:3px solid #128373;font-weight:700}
 QTableWidget {background:white; alternate-background-color:#f9fbfe;
  border:1px solid #e3eaf2;border-radius:8px;selection-background-color:#d5f4ed;selection-color:#19324a}
@@ -127,8 +129,8 @@ class Window(QWidget):
         self.tracker = Tracker(store)
         self.recording = self.blocked = self.ready = False
         self.day = date.today()
-        self.setWindowTitle("LifeTrace   /   个人数据中心   1.3")
-        self.resize(1060,760)
+        self.setWindowTitle("LifeTrace   /   个人数据中心   1.4")
+        self.resize(1140,800)
         self.setMinimumSize(900,640)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(26,22,26,20)
@@ -136,10 +138,10 @@ class Window(QWidget):
         self.status = label("")
         self.toggle = button("", self.switch, "primary")
         self.icon_off, self.icon_on, self.icon_error = [icon(c) for c in ("#59718c","#0a987b","#bd3746")]
-        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.3"),None,self.status,self.toggle))
+        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.4"),None,self.status,self.toggle))
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs,1)
-        page = QWidget()
+        page = self.activity_page = QWidget()
         self.tabs.addTab(page,"活动概览")
         body = QVBoxLayout(page)
         body.setSpacing(14)
@@ -185,6 +187,10 @@ class Window(QWidget):
         self.tabs.addTab(self.capture_page,"窗口识别")
         self.tabs.addTab(self.assistant_page,"AI 助理")
         self.tabs.addTab(self.archive_page,"加密归档")
+        self.memory_page = MemoryPage(self)
+        self.home = HomePage(self)
+        self.tabs.insertTab(0,self.home,"首页")
+        self.tabs.insertTab(1,self.memory_page,"AI 记忆")
         self.tabs.currentChanged.connect(self.change_page)
         self.disk_status=label("本机加密   ·   Windows 当前账户" if isinstance(store,Vault) else "演示环境   ·   无持久化")
         outer.addLayout(row(self.disk_status,None,
@@ -203,7 +209,7 @@ class Window(QWidget):
         self.filter.currentIndexChanged.connect(self.refresh)
         self.load_config()
         self.refresh()
-        self.tabs.setCurrentWidget(self.hub)
+        self.tabs.setCurrentWidget(self.home)
         self.registered = windows.register(int(self.winId()),0)
         self.ready = True
         self.timer = QTimer(self)
@@ -227,6 +233,7 @@ class Window(QWidget):
             self.fail(exc)
 
     def lock_tools(self):
+        self.memory_page.lock()
         if self.hub.review is not None:
             self.hub.review.reject()
         self.sync_page.stop()
@@ -266,11 +273,13 @@ class Window(QWidget):
             db.db.close()
 
     def change_page(self,*args):
+        if self.tabs.currentWidget() in (self.home,self.memory_page):
+            self.tabs.currentWidget().reload()
         if self.tabs.currentWidget()==self.sync_page and not self.sync_page.listener:
             self.sync_page.scan_hosts()
         if self.tabs.currentWidget()==self.hub:
             self.hub.reload()
-        if self.tabs.currentIndex()==0:
+        if self.tabs.currentWidget()==self.activity_page:
             self.refresh()
         if self.tabs.currentWidget()==self.library.report_page:
             self.library.search()
@@ -282,7 +291,7 @@ class Window(QWidget):
             workspace.tag(self,self.displayed[i])
 
     def make_settings(self):
-        page = QWidget()
+        page = self.settings_page = QWidget()
         self.tabs.addTab(page,"采集与隐私")
         layout = QVBoxLayout(page)
         layout.setSpacing(12)
@@ -344,6 +353,8 @@ class Window(QWidget):
         if self.days.value()<self.store.get("days",30) and not self.confirm("缩短保留期","将立即删除超期记录，确定继续？"):
             return
         self.stop()
+        if self.days.value()<self.store.get("days",30):
+            self.memory_page.lock()
         self.store.set(allowed=[k for k,v in self.checks.items() if v.isChecked()],
                        idle=self.idle.value(),days=self.days.value())
         self.load_config()
@@ -354,6 +365,7 @@ class Window(QWidget):
         when = None if all_days else self.selected()
         if self.confirm("删除记录",f"将暂停采集并永久删除{when or '全部日期'}的本机活动、标注、导入记录、笔记和数据中心记录（包括账单、健康和录音转写）。不删除外部原件。确定？"):
             self.stop()
+            self.memory_page.lock()
             self.store.delete(when)
             self.assistant_page.invalidate()
             self.load_config()
@@ -441,7 +453,7 @@ class Window(QWidget):
             self.stop()
         elif not self.tracker.allowed:
             self.reveal()
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentWidget(self.settings_page)
             self.set_status("请先勾选应用并保存")
         else:
             self.recording = True
@@ -490,7 +502,7 @@ class Window(QWidget):
             app,idle = windows.current()
             self.track(app,idle)
             self.set_status("记录中" if self.tracker.app else "空闲中" if idle>=self.tracker.limit else "等待允许的应用")
-            if self.isVisible() and self.tabs.currentIndex()==0 and not QApplication.activeModalWidget():
+            if self.isVisible() and self.tabs.currentWidget()==self.activity_page and not QApplication.activeModalWidget():
                 self.refresh()
         except (sqlite3.Error,OSError,ValueError) as exc:
             self.fail(exc)
@@ -529,7 +541,8 @@ class Window(QWidget):
 
     def closeEvent(self,event):
         self.capture_page.stop()
-        if self.capture_page.busy() or self.assistant_page.busy() or self.archive_page.busy() or self.hub.busy():
+        self.memory_page.stop()
+        if self.memory_page.busy() or self.capture_page.busy() or self.assistant_page.busy() or self.archive_page.busy() or self.hub.busy():
             event.ignore()
             self.reveal()
             self.status.setText("任务结束后请再退出")
@@ -553,6 +566,9 @@ class Window(QWidget):
         self.timer.stop()
         self.maintenance.stop()
         self.lock_tools()
+        self.library.delay.stop()
+        self.hub.delay.stop()
+        self.home.timer.stop()
         if self.registered:
             windows.unregister(int(self.winId()))
         self.tray.hide()
@@ -573,6 +589,10 @@ def main():
             root=Path(directory)
             window = Window(Vault(root))
             window.timer.stop()
+            assert window.tabs.currentWidget()==window.home
+            window.home.mode.setChecked(True)
+            window.home.reload()
+            window.home.mode.setChecked(False)
             window.checks["code.exe"].setChecked(True)
             window.save_config()
             for i in range(window.tabs.count()):

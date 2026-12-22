@@ -11,7 +11,7 @@ import javax.net.ssl.SSLException;
 import org.json.*;
 
 final class SyncPanel {
-    private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
+    static final ExecutorService WORK = Executors.newSingleThreadExecutor();
     private final Main main;
     private final String device;
     private final SharedPreferences prefs;
@@ -20,8 +20,10 @@ final class SyncPanel {
     private final CheckBox auto;
     private final EditText input;
     private final TextView state;
-    private final Button find,pair,now,forget;
+    private final Button find,pair,now,forget,background;
+    private final TextView backgroundState;
     private volatile boolean active;
+    private String target;
     private boolean busy,paired,initializing=true;
     private final Runnable tick = () -> { if (active && !busy && paired && enabled()) start(this::sync); };
     private boolean enabled() { return prefs.getBoolean("auto",false); }
@@ -29,8 +31,26 @@ final class SyncPanel {
         handler.removeCallbacks(tick);
         if (active && enabled() && paired && !busy) handler.postDelayed(tick,delay);
     }
-    void resume() { active=true; schedule(1500); }
-    void pause() { active=false; handler.removeCallbacks(tick); }
+    void resume() {
+        active=true;
+        prefs.registerOnSharedPreferenceChangeListener(changes);
+        refreshBackground();
+        initializing=true;
+        if (!busy) start(db->prefs.getString("last",""));
+        schedule(1500);
+    }
+    private final SharedPreferences.OnSharedPreferenceChangeListener changes=(settings,key)->{
+        if ("service".equals(key)) {
+            refreshBackground();
+            if (!busy && active) start(db->settings.getString("last",""));
+        }
+    };
+    private void refreshBackground() {
+        String message=prefs.getString("service","后台同步默认关闭");
+        if ("后台同步已开启".equals(message)) message="上次后台同步已结束";
+        backgroundState.setText(SyncService.running()?"后台同步中 · 新健康记录需前台读取":message);
+    }
+    void pause() { prefs.unregisterOnSharedPreferenceChangeListener(changes); active=false; handler.removeCallbacks(tick); }
 
     private Button button(LinearLayout box,String label,Runnable action) {
         Button b = new Button(main);
@@ -69,7 +89,10 @@ final class SyncPanel {
             CheckBox c = new CheckBox(main);
             c.setText(titles[i]);
             c.setChecked(prefs.getBoolean(key,false));
-            c.setOnCheckedChangeListener((v,on) -> prefs.edit().putBoolean(key,on).apply());
+            c.setOnCheckedChangeListener((v,on) -> {
+                if (prefs.getBoolean(key,false)!=on) SyncService.stop();
+                prefs.edit().putBoolean(key,on).apply();
+            });
             choices.put(key,c);
             box.addView(c);
         }
@@ -82,13 +105,44 @@ final class SyncPanel {
         });
         box.addView(auto);
         now = button(box,"立即同步勾选项",() -> start(this::sync));
+        background = button(box,"开启 1 小时后台同步",this::offerBackground);
+        button(box,"停止后台同步",()->SyncService.stop());
+        backgroundState=new TextView(main);
+        box.addView(backgroundState);
         state = new TextView(main);
         state.setTextIsSelectable(true);
         box.addView(state);
         forget = button(box,"解除配对并清空手机队列",() ->
             new android.app.AlertDialog.Builder(main).setMessage("清除待发事件和配对信息？已导入电脑的记录会保留。")
-                .setPositiveButton("解除",(d,w) -> start(this::disconnect)).setNegativeButton("取消",null).show());
+                .setPositiveButton("解除",(d,w) -> { SyncService.stop(); start(this::disconnect); }).setNegativeButton("取消",null).show());
         start(db -> prefs.getString("last",""));
+    }
+
+    private void offerBackground() {
+        if (SyncService.running()) { backgroundState.setText("已在运行，若要重开请先停止"); return; }
+        ArrayList<String> keys=new ArrayList<>();
+        List<String> names=new ArrayList<>();
+        SyncSource source=new SyncSource(main,device,()->active);
+        choices.forEach((key,c)->{
+            if (c.isChecked() && source.granted(key)) {
+                keys.add(key);
+                names.add(c.getText().toString());
+            }
+        });
+        if (keys.isEmpty()) { backgroundState.setText("请先授权并勾选项目"); return; }
+        if (main.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=0) {
+            backgroundState.setText("请先允许通知，再点开启并确认范围");
+            main.requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},14);
+            return;
+        }
+        new android.app.AlertDialog.Builder(main).setTitle("允许本次后台同步？")
+            .setMessage("发送到 "+target+"\n"+String.join("、",names)+
+                "\n每轮间隔约 5 分钟，持续最多 1 小时。应用使用记录回看 7 天，健康只重试已入队记录。不含录音。变更勾选会停止，可从通知或本页停止。")
+            .setNegativeButton("取消",null).setPositiveButton("开启",(d,w)->{
+                try {
+                    if (active && paired) SyncService.begin(main,device,keys);
+                } catch (RuntimeException e) { backgroundState.setText("无法启动，请检查通知设置和系统限制"); }
+            }).show();
     }
 
     interface Job { String run(SyncStore db) throws Exception; }
@@ -98,6 +152,7 @@ final class SyncPanel {
         input.setEnabled(!busy && !paired);
         auto.setEnabled(!busy && paired);
         now.setEnabled(!busy && paired);
+        background.setEnabled(!busy && paired);
         forget.setEnabled(!busy && paired);
         for (var c : choices.values()) c.setEnabled(!busy);
     }
@@ -136,12 +191,18 @@ final class SyncPanel {
                 } else prefs.edit().putBoolean("auto",false).apply();
                 pending = db.pending();
             } catch (Exception e) { message = "本地安全存储不可用，请检查设备"; }
+            String destination=address;
             boolean connected = address!=null;
             String result = (connected ? "已配对 "+address+" · 待发 "+pending+" 条" : "未配对")+"\n"+message;
             handler.post(() -> {
+                target=destination;
                 paired=connected;
                 busy=false;
                 if (paired) input.setText("");
+                else {
+                    SyncService.stop();
+                    choices.forEach((key,c)->c.setChecked(prefs.getBoolean(key,false)));
+                }
                 auto.setChecked(enabled());
                 controls();
                 state.setText(result);
@@ -181,21 +242,28 @@ final class SyncPanel {
     }
 
     private String sync(SyncStore db) throws Exception {
+        return sync(db,new SyncSource(main,device,()->active),prefs,choices.keySet(),false);
+    }
+
+    static String sync(SyncStore db,SyncSource source,SharedPreferences prefs,Collection<String> keys,boolean background) throws Exception {
+        String device=source.device;
         String endpoint = db.endpoint();
         if (endpoint==null) return "请重新配对";
         Transport t = new Transport(endpoint);
         String token = db.token(endpoint);
         List<String> categories = new ArrayList<>();
         int skipped=0, failed=0;
-        for (String key : choices.keySet()) {
-            if (!active) throw new InterruptedException();
+        for (String key : keys) {
+            if (!source.active.getAsBoolean()) throw new InterruptedException();
             if (!prefs.getBoolean(key,false)) continue;
-            if (!main.granted(key)) { skipped++; continue; }
+            SyncPolicy policy=SyncPolicy.mode(key,prefs.getBoolean(key,false),source.granted(key),background);
+            if (policy==SyncPolicy.SKIP) { skipped++; continue; }
             categories.add(key);
+            if (policy==SyncPolicy.RETRY) continue;
             SyncStore.Batch batch = db.new Batch(key,device);
             try {
-                main.collect(key,event -> {
-                    if (!active) throw new InterruptedException();
+                source.collect(key,event -> {
+                    if (!source.active.getAsBoolean()) throw new InterruptedException();
                     batch.add(event);
                 });
             } catch (ExecutionException | TimeoutException | SecurityException e) {
@@ -203,10 +271,11 @@ final class SyncPanel {
             }
             batch.flush();
         }
+        if (background && categories.isEmpty()) return "没有已授权并勾选的项目";
         int[] counts = new int[3];
         for (String key : categories) {
             db.drain(key,body -> {
-                if (!active || !main.granted(key) || !prefs.getBoolean(key,false)) throw new InterruptedException();
+                if (!source.active.getAsBoolean() || !source.granted(key) || !prefs.getBoolean(key,false)) throw new InterruptedException();
                 JSONObject reply = new JSONObject(t.post("sync/events",token,body));
                 if (!reply.getBoolean("ok")) throw new IOException();
                 int n = reply.getInt("inserted"), d = reply.getInt("duplicates"), x = reply.getInt("expired");
@@ -216,13 +285,13 @@ final class SyncPanel {
             });
         }
         if (counts[0]+counts[1]+counts[2]==0) {
-            if (!active) throw new InterruptedException();
+            if (!source.active.getAsBoolean()) throw new InterruptedException();
             if (!device.equals(new JSONObject(t.status(token)).getString("device"))) throw new IOException();
         }
         if (categories.isEmpty()) return "电脑在线，请勾选并授权要同步的项目";
-        String result = LocalDateTime.now().withNano(0)+" 检查完成\n新增 "+counts[0]+" · 重复 "+counts[1]
+        String result = (background?"后台 · ":"")+LocalDateTime.now().withNano(0)+" 检查完成\n新增 "+counts[0]+" · 重复 "+counts[1]
             +" · 过期 "+counts[2]+" · 未授权跳过 "+skipped+" 项"
-            +(failed>0 ? " · 读取失败 "+failed+" 项，请检查健康服务后重试" : "");
+            +(failed>0 ? " · 读取失败 "+failed+" 项，请检查系统授权与数据来源后重试" : "");
         prefs.edit().putString("last",result).apply();
         return result;
     }

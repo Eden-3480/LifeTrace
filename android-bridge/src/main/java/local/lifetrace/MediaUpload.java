@@ -3,12 +3,28 @@ package local.lifetrace;
 import java.io.*;
 import java.security.MessageDigest;
 import java.util.*;
+import java.time.*;
+import java.time.format.*;
 import java.util.regex.*;
 
 /** Streaming sender shared by Android, the watch and the desktop integration probe. */
 final class MediaUpload {
     static final int BLOCK = 384*1024;
     static final int MAX = 32*1024*1024;
+    static final int LIMIT = 20;
+    interface Step { void run(int index) throws Exception; }
+    static void serial(int count, Step send) throws Exception {
+        if (count<1 || count>LIMIT) throw new IllegalArgumentException("count");
+        for (int i=0;i<count;i++) send.run(i);
+    }
+    static OffsetDateTime suggest(String title,OffsetDateTime fallback,ZoneId zone) {
+        if (!title.matches("Watch_[0-9]{8}_[0-9]{6}(_[0-9]+)?\\.(?i:m4a|wav)")) return fallback;
+        try {
+            return LocalDateTime.parse(title.substring(6,21),DateTimeFormatter
+                .ofPattern("uuuuMMdd_HHmmss",Locale.ROOT).withResolverStyle(ResolverStyle.STRICT))
+                .atZone(zone).toOffsetDateTime();
+        } catch (DateTimeException ignored) { return fallback; }
+    }
     interface Source { InputStream open() throws IOException; }
     interface Progress { void report(int percent) throws InterruptedException; }
     final Source source;
@@ -68,6 +84,7 @@ final class MediaUpload {
                 }
                 String content=Base64.getEncoder().encodeToString(count==BLOCK ? buf : Arrays.copyOf(buf,count));
                 String body=key+",\"offset\":"+pos+",\"content\":\""+content+"\"}";
+                progress.report(-1);
                 if (offset(server.post("media/chunk",token,body))!=pos+count) throw new IOException("bad ack");
                 pos+=count;
             }

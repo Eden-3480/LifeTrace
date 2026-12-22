@@ -49,6 +49,27 @@ sys.stdout.buffer.write(out["text"].strip().encode("utf-8"))
 """
 
 
+def local_tools(parent):
+    home = os.environ.get("LOCALAPPDATA")
+    if home:
+        speech = Path(home)/"LifeTraceSpeech"
+        runtime, weights = speech/"venv"/"Scripts"/"python.exe", speech/"tiny.pt"
+        if runtime.is_file() and weights.is_file():
+            return str(runtime), weights
+    python = next((str(Path(p)/"python.exe") for p in os.get_exec_path()
+                   if os.path.isabs(p) and (Path(p)/"python.exe").is_file()), None)
+    if not python:
+        return None, None
+    root = Path(sys.executable).parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent
+    model = root/"tiny.pt"
+    if not model.is_file():
+        name, _ = QFileDialog.getOpenFileName(parent,"选择官方 Whisper 多语言 tiny.pt，不会自动下载","","Whisper 模型 (*.pt)")
+        if not name:
+            return python, None
+        model = Path(name)
+    return python, model
+
+
 def nearby(db, event):
     a,b=hub.instant(event["start"]),hub.instant(event["end"])
     start,end=a.timestamp()-900,b.timestamp()+900
@@ -127,20 +148,12 @@ class Review(QDialog):
             return
         if self.text.toPlainText().strip() and not self.host.confirm("重新转写","成功后将替换当前草稿，继续？"):
             return
-        def tool(name):
-            return next((str(Path(p)/name) for p in os.get_exec_path()
-                         if os.path.isabs(p) and (Path(p)/name).is_file()),None)
-        python=tool("python.exe")
+        python,model=local_tools(self)
         if not python:
             self.state.setText("请安装 Python 3.12、openai-whisper 和 PyAV，或直接粘贴文字。")
             return
-        root=Path(sys.executable).parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent
-        model=root/"tiny.pt"
-        if not model.is_file():
-            name,_=QFileDialog.getOpenFileName(self,"选择官方 Whisper 多语言 tiny.pt，不会自动下载","","Whisper 模型 (*.pt)")
-            if not name:
-                return
-            model=Path(name)
+        if not model:
+            return
         if not self.host.confirm("本地转写",f"将解密这一段录音，交给本机 Python、PyAV 和 Whisper 识别。请确认程序可信。\n{python}\n不会请求云端模型。继续？"):
             return
         try:

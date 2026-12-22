@@ -14,7 +14,7 @@ import local.lifetrace.AudioPanel;
 public class Recorder extends Activity {
     private MediaRecorder mic;
     private AudioPanel audio;
-    private Button toggle, export, choose;
+    private Button toggle, export, choose, batch;
     private TextView status;
     private File last, current;
     private long since;
@@ -68,7 +68,24 @@ public class Recorder extends Activity {
         hint.setText("仅前台，单段最长 10 分钟。离开自动停止。可直接录下一段，原件保留。");
         hint.setGravity(Gravity.CENTER);
         layout.addView(hint);
+        batch=new Button(this);
+        batch.setText("多选录音发往电脑");
+        batch.setOnClickListener(v->{
+            File[] files=Clips.list(getFilesDir());
+            boolean[] selected=new boolean[files.length];
+            String[] names=new String[files.length];
+            for (int i=0;i<names.length;i++) names[i]=files[i].getName();
+            new android.app.AlertDialog.Builder(this).setTitle("最多 20 段")
+                .setMultiChoiceItems(names,selected,(d,i,on)->selected[i]=on)
+                .setNegativeButton("取消",null).setPositiveButton("预览",(d,w)->{
+                    List<File> chosen=new ArrayList<>();
+                    for (int i=0;i<files.length;i++) if (selected[i]) chosen.add(files[i]);
+                    audio.selectedFiles(chosen);
+                }).show();
+        });
+        layout.addView(batch);
         audio=new AudioPanel(this,layout,true);
+        audio.bindBatch(batch);
         update();
     }
     public void onRequestPermissionsResult(int request,String[] p,int[] grants){
