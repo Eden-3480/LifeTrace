@@ -8,14 +8,13 @@ import android.os.*;
 import android.view.*;
 import android.widget.*;
 import java.io.*;
-import java.text.SimpleDateFormat;
 import java.util.*;
 import local.lifetrace.AudioPanel;
 
 public class Recorder extends Activity {
     private MediaRecorder mic;
     private AudioPanel audio;
-    private Button toggle, export;
+    private Button toggle, export, choose;
     private TextView status;
     private File last, current;
     private long since;
@@ -52,20 +51,23 @@ public class Recorder extends Activity {
             }else startClip();
         });
         layout.addView(toggle);
+        choose=new Button(this);
+        choose.setOnClickListener(v->{
+            File[] files=Clips.list(getFilesDir());
+            String[] titles=new String[files.length];
+            for (int i=0;i<titles.length;i++) titles[i]=files[i].getName();
+            new android.app.AlertDialog.Builder(this).setTitle("选择录音")
+                .setItems(titles,(d,i)->{last=files[i];update();}).show();
+        });
+        layout.addView(choose);
         export=new Button(this);
-        export.setText("导出上一段");
+        export.setText("导出所选录音");
         export.setOnClickListener(v->saveCopy());
         layout.addView(export);
         TextView hint=new TextView(this);
-        hint.setText("仅前台，最长 10 分钟。离开自动停止。上次录音导出后才能录下一段。");
+        hint.setText("仅前台，单段最长 10 分钟。离开自动停止。可直接录下一段，原件保留。");
         hint.setGravity(Gravity.CENTER);
         layout.addView(hint);
-        File[] files=getFilesDir().listFiles((dir,name)->name.endsWith(".m4a"));
-        if(files!=null && files.length>0){
-            Arrays.sort(files);
-            last=files[files.length-1];
-            status.setText("待导出 "+last.getName());
-        }
         audio=new AudioPanel(this,layout,true);
         update();
     }
@@ -74,14 +76,18 @@ public class Recorder extends Activity {
         status.setText(checkSelfPermission(Manifest.permission.RECORD_AUDIO)==0?"已授权，再点开始":"麦克风未授权");
     }
     private void update(){
-        audio.setRecording(last);
+        if(last==null && mic==null){
+            File[] files=Clips.list(getFilesDir());
+            if(files.length>0)last=files[0];
+        }
+        choose.setText(last==null?"暂无录音":"切换录音\n"+last.getName());
+        choose.setEnabled(last!=null && mic==null);
+        audio.setRecording(mic==null?last:null);
         toggle.setText(mic==null?"开始录音":"停止并保存");
-        toggle.setEnabled(last==null);
         export.setEnabled(last!=null && mic==null);
     }
     private void startClip(){
-        String name=new SimpleDateFormat("'Watch_'yyyyMMdd_HHmmss",Locale.ROOT).format(new Date());
-        current=new File(getFilesDir(),name+".part");
+        current=Clips.next(getFilesDir(),System.currentTimeMillis());
         try{
             mic=new MediaRecorder();
             mic.setAudioSource(MediaRecorder.AudioSource.MIC);
@@ -115,7 +121,7 @@ public class Recorder extends Activity {
         try{
             mic.stop();
             File file=new File(getFilesDir(),current.getName().replace(".part",".m4a"));
-            if(!current.renameTo(file))throw new IOException();
+            if(file.exists() || !current.renameTo(file))throw new IOException();
             last=file;
             status.setText("已保存 "+last.getName());
         }catch(Exception e){
@@ -145,7 +151,7 @@ public class Recorder extends Activity {
             while((n=in.read(buf))!=-1)out.write(buf,0,n);
             out.flush();
         }catch(Exception e){status.setText("导出失败，原件仍在");return;}
-        new android.app.AlertDialog.Builder(this).setMessage("导出完成。确认副本可用后，清除应用内原件再录下一段？")
+        new android.app.AlertDialog.Builder(this).setMessage("导出完成。确认副本可用后，清除所选原件？")
             .setNegativeButton("保留",null).setPositiveButton("清除原件",(d,k)->{
                 if(last!=null && last.delete()){
                     last=null;

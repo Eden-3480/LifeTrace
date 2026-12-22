@@ -44,4 +44,4 @@ java -cp build local.lifetrace.SyncProbe --check
 
 真机验收仍需在 Android 14 以上的隔离测试设备上进行。记录系统版本并仅授权合成步数与测试应用使用记录，先只勾步数，确认电脑未收到应用记录。断开接收端，添加新样本后同步，重启应用确认待发数量保留。取消勾选后恢复网络，确认该类保持待发。重新勾选后检查续传和去重，分别测试后台暂停、撤销权限、解除配对及手动 JSONL 导出。JVM 网络测试不覆盖系统授权、Keystore、SQLite 队列或实际 Wi-Fi 路由。
 
-另一种构建方式为 build-local.ps1。将 Google 官方 Android 34 public/android.jar、Google Maven aapt2-8.7.3-12006047-windows.jar、r8-8.7.18.jar、apksig-8.7.3.jar 放在 build 下，分别命名为 android.jar、aapt2.jar、r8.jar 和 apksig.jar。在仓库根目录准备 dist 目录。命令加 -Watch 可编译独立手表原型。每次生成临时测试签名，不适合发布更新。
+另一种构建方式为 build-local.ps1。将 Google 官方 Android 34 public/android.jar、Google Maven aapt2-8.7.3-12006047-windows.jar、r8-8.7.18.jar、apksig-8.7.3.jar 放在 build 下，分别命名为 android.jar、aapt2.jar、r8.jar 和 apksig.jar。在仓库根目录准备 dist 目录。命令加 -Watch 可编译独立手表原型。从 1.3.1 起，build-local.ps1 在 .local-signing 内为两个包分别复用本机签名，口令使用当前 Windows 账户的 DPAPI 保护。请保管整个目录，勿上传。换电脑或丢失密钥后不能覆盖更新。旧版临时签名不兼容，请先导出录音和待发数据。

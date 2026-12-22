@@ -23,6 +23,7 @@ local.properties
 *.jks
 *.keystore
 *.p12
+.local-signing/
 *.pfx
 
 # 私钥、本机配置和临时文件

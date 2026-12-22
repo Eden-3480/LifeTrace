@@ -30,7 +30,7 @@ public final class AudioPanel {
             discover=button(box,"发现并配对电脑",this::discover);
             forget=button(box,"解除手表配对",this::forget);
         }
-        send=button(box,watch?"发送上一段至电脑":"选择一段录音发往已配对电脑",this::select);
+        send=button(box,watch?"发送所选录音至电脑":"选择一段录音发往已配对电脑",this::select);
         stop=button(box,"取消本次发送",() -> {
             cancelled=true;
             statusMessage("正在停止，请等待当前请求结束");
@@ -129,7 +129,7 @@ public final class AudioPanel {
         Transport server=new Transport(endpoint);
         OffsetDateTime start=OffsetDateTime.now().withNano(0);
         try {
-            LocalDateTime parsed=LocalDateTime.parse(title.substring(0,title.length()-4),
+            LocalDateTime parsed=LocalDateTime.parse(title.substring(0,title.length()-4).replaceFirst("^(Watch_[0-9]{8}_[0-9]{6})_[0-9]+$","$1"),
                 DateTimeFormatter.ofPattern("'Watch_'yyyyMMdd_HHmmss",Locale.ROOT));
             start=parsed.atZone(ZoneId.systemDefault()).toOffsetDateTime();
         } catch (DateTimeException ignored) {}

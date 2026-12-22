@@ -16,7 +16,7 @@ if(!(Test-Path "$tools\aapt2.exe")){
     Push-Location $tools
     try {Invoke-BuildTool jar @("xf","aapt2.jar","aapt2.exe")} finally {Pop-Location}
 }
-$version='android:versionCode="3" android:versionName="1.3"'
+$version='android:versionCode="4" android:versionName="1.3.1"'
 $manifest=(Get-Content "$project\src\main\AndroidManifest.xml" -Raw -Encoding UTF8).Replace('<manifest ',('<manifest package="'+$pkg+'" '+$version+' '))
 [IO.File]::WriteAllText("$target\AndroidManifest.xml",$manifest)
 Invoke-BuildTool "$tools\aapt2.exe" @("link","-I","$tools\android.jar","--manifest","$target\AndroidManifest.xml","--min-sdk-version","$min","--target-sdk-version","34","-o","$target\unsigned.apk")
@@ -29,11 +29,22 @@ Invoke-BuildTool jar @("cf","$target\classes.jar","-C","$target\classes",".")
 Invoke-BuildTool java @("-cp","$tools\r8.jar","com.android.tools.r8.D8","--lib","$tools\android.jar","--min-api","$min","--output",$target,"$target\classes.jar")
 Invoke-BuildTool jar @("uf","$target\unsigned.apk","-C",$target,"classes.dex")
 Invoke-BuildTool javac @("-cp","$tools\apksig.jar","-d",$tools,"checks\PackageCheck.java")
-$env:LT_DEBUG_STOREPASS=[guid]::NewGuid().ToString("N")
-$ks="$target\$([guid]::NewGuid()).p12"
+$signing="$PSScriptRoot\.local-signing"
+New-Item -ItemType Directory -Force -Path $signing,"$PSScriptRoot\..\dist" | Out-Null
+$ks="$signing\$name.p12"
+$protected="$signing\$name.dpapi"
+$previous=$env:LT_DEBUG_STOREPASS
 try {
-    Invoke-BuildTool keytool @("-genkeypair","-alias","lifetrace","-storetype","PKCS12","-keystore",$ks,"-storepass:env","LT_DEBUG_STOREPASS","-keyalg","RSA","-keysize","2048","-validity","3650","-dname","CN=LifeTrace Local Debug")
+    if(Test-Path -LiteralPath $ks) {
+        $secure=Get-Content -LiteralPath $protected -ErrorAction Stop | ConvertTo-SecureString
+        $env:LT_DEBUG_STOREPASS=[Net.NetworkCredential]::new("",$secure).Password
+    } else {
+        if(Test-Path -LiteralPath $protected){throw "Missing signing key. Restore the original signing directory."}
+        $env:LT_DEBUG_STOREPASS=[guid]::NewGuid().ToString("N")
+        ConvertTo-SecureString $env:LT_DEBUG_STOREPASS -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -Encoding Ascii -LiteralPath $protected
+        Invoke-BuildTool keytool @("-genkeypair","-alias","lifetrace","-storetype","PKCS12","-keystore",$ks,"-storepass:env","LT_DEBUG_STOREPASS","-keyalg","RSA","-keysize","2048","-validity","3650","-dname","CN=LifeTrace Local Debug")
+    }
     Invoke-BuildTool java @("-cp","$tools;$tools\apksig.jar","PackageCheck",$ks,"$target\unsigned.apk","$PSScriptRoot\..\dist\$name-debug.apk")
 } finally {
-    $env:LT_DEBUG_STOREPASS=$null
+    $env:LT_DEBUG_STOREPASS=$previous
 }
