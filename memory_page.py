@@ -282,7 +282,8 @@ class MemoryPage(QWidget):
         self.polish.setEnabled(False)
         self.store_period.setEnabled(False)
         days = self.host.store.get("days",30)
-        self.period_info.setText(f"本机保留 {days} 天  ·  仅查已有数据，改动筛选会清空草稿。左侧日期可回查。")
+        retention = f"保留 {days} 天" if days else "永久保留"
+        self.period_info.setText(f"本机{retention}  ·  仅查已有数据，改动筛选会清空草稿。左侧日期可回查。")
 
     def generate_period(self, example=False):
         version = self.generation

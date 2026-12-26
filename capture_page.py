@@ -189,7 +189,7 @@ class CapturePage(QWidget):
 
     def safe(self):
         return (self.w.recording and win.unlocked() and self.banner.isVisible()
-                and not self.banner.isMinimized() and self.source[2] in self.w.tracker.allowed
+                and not self.banner.isMinimized() and self.w.tracker.accepts(self.source[2])
                 and target() == self.source)
 
     def tick(self):

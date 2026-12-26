@@ -7,11 +7,11 @@ from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QDate, QTimer, QLockFile, QSaveFile, QIODevice
+from PySide6.QtCore import Qt, QFileInfo, QDate, QTimer, QLockFile, QSaveFile, QIODevice
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDateEdit, QFileDialog, QFrame,
-    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox,
+    QApplication, QCheckBox, QComboBox, QDateEdit, QFileDialog, QFileIconProvider, QFrame,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
     QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget, QAbstractItemView
 )
@@ -27,6 +27,7 @@ from archive_page import ArchivePage
 from assistant_page import AssistantPage
 from capture_page import CapturePage
 from activity import Store, Tracker, local
+from collection import ALL, EXCLUDE, SELECTED, TRIAL_PROFILE, VERSION, capture_mode
 
 STYLE = """
 QWidget {font: 14px 'Microsoft YaHei UI'; color:#19324a; background:#f4f7fb}
@@ -123,13 +124,18 @@ def duration(n):
 
 
 class Window(QWidget):
-    def __init__(self, store):
+    def __init__(self, store, *, startup_name=None):
         super().__init__()
         self.store = store
+        self.startup_name = startup_name
+        self.exit_requested = False
+        self.session_paused = False
+        self.app_info = {}
+        self.icon_provider = QFileIconProvider()
         self.tracker = Tracker(store)
         self.recording = self.blocked = self.ready = False
         self.day = date.today()
-        self.setWindowTitle("LifeTrace   /   个人数据中心   1.6")
+        self.setWindowTitle(f"LifeTrace   /   个人数据中心   {VERSION}")
         self.resize(1140,800)
         self.setMinimumSize(900,640)
         outer = QVBoxLayout(self)
@@ -138,7 +144,7 @@ class Window(QWidget):
         self.status = label("")
         self.toggle = button("", self.switch, "primary")
         self.icon_off, self.icon_on, self.icon_error = [icon(c) for c in ("#59718c","#0a987b","#bd3746")]
-        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.6"),None,self.status,self.toggle))
+        outer.addLayout(row(label("LifeTrace","brand"),label(f"个人数据中心   /   {VERSION}"),None,self.status,self.toggle))
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs,1)
         page = self.activity_page = QWidget()
@@ -195,12 +201,12 @@ class Window(QWidget):
         self.disk_status=label("本机加密   ·   Windows 当前账户" if isinstance(store,Vault) else "演示环境   ·   无持久化")
         outer.addLayout(row(self.disk_status,None,
                             button("示例周报",self.demo),
-                            button("最小化到托盘",self.to_tray),button("退出",self.close)))
+                            button("最小化到托盘",self.to_tray),button("退出",self.quit_app)))
         self.tray = QSystemTrayIcon(self)
         self.menu = QMenu(self)
         self.menu.addAction("打开 LifeTrace",self.reveal)
         self.action = self.menu.addAction("开始记录",self.switch)
-        self.menu.addAction("退出",self.close)
+        self.menu.addAction("彻底退出",self.quit_app)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self.tray_click)
         self.set_status("已暂停")
@@ -227,6 +233,8 @@ class Window(QWidget):
                 self.next_archive=time.monotonic()+30
                 self.archive_page.tick()
             if isinstance(self.store,Vault):
+                if self.tabs.currentWidget()==self.settings_page:
+                    self.refresh_database_size()
                 self.disk_status.setText("本机加密   ·   Windows 当前账户")
         except (OSError,sqlite3.Error,ValueError) as exc:
             self.disk_status.setText("写入失败   ·   请检查磁盘空间")
@@ -281,6 +289,9 @@ class Window(QWidget):
             self.hub.reload()
         if self.tabs.currentWidget()==self.activity_page:
             self.refresh()
+        if self.tabs.currentWidget()==self.settings_page:
+            self.refresh_app_list()
+            self.refresh_database_size()
         if self.tabs.currentWidget()==self.library.report_page:
             self.library.search()
         elif self.tabs.currentWidget()==self.library.page:
@@ -293,53 +304,200 @@ class Window(QWidget):
     def make_settings(self):
         page = self.settings_page = QWidget()
         self.tabs.addTab(page,"采集与隐私")
-        layout = QVBoxLayout(page)
-        layout.setSpacing(12)
-        layout.addWidget(label("选择要记录的应用，保存后点击「开始记录」。每次启动均为暂停状态。",""))
-        layout.addWidget(label("只按程序文件名区分。浏览器隐私窗口也会计时，不想记录时请暂停。"))
+        outer = QVBoxLayout(page)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        inner = QWidget()
-        scroll.setWidget(inner)
-        self.grid = QGridLayout(inner)
-        self.grid.setAlignment(Qt.AlignTop)
-        self.checks = {}
-        chosen = self.store.get("allowed",[])
-        for name in sorted(set(APPS+chosen)):
-            self.add_check(name,name in chosen)
-        layout.addWidget(scroll,1)
-        layout.addLayout(row(button("选择其他 .exe",self.choose),None,button("保存设置",self.save_config,"primary")))
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setSpacing(9)
+        scroll.setWidget(panel)
+        outer.addWidget(scroll,1)
+
+        layout.addWidget(label("应用记录范围","brand"))
+        hint = label("记录当前会话的前台应用和使用时段。隐私浏览窗口计入对应浏览器。窗口识别需另行手动开启。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.scope = QComboBox()
+        for title, mode in (("全部应用（推荐）",ALL),("全部应用，排除指定应用",EXCLUDE),
+                            ("仅记录指定应用",SELECTED)):
+            self.scope.addItem(title,mode)
+        self.scope.setCurrentIndex(self.scope.findData(capture_mode(self.store)))
+        layout.addLayout(row(self.scope,None))
+
+        self.rules = {SELECTED:set(self.store.get("allowed",[])),
+                      EXCLUDE:set(self.store.get("excluded",[]))}
+        observed = self.store.db.execute("SELECT DISTINCT app FROM activity_intervals")
+        self.known_apps = set(APPS).union(*self.rules.values(), (entry[0] for entry in observed))
+        self.search_apps = QLineEdit()
+        self.search_apps.setPlaceholderText("搜索应用或 .exe 文件名")
+        self.search_apps.setAccessibleName("搜索应用")
+        self.rule_hint = label("")
+        layout.addWidget(self.rule_hint)
+        layout.addLayout(row(self.search_apps,button("选择 .exe",self.choose),button("输入文件名",self.add_app_name)))
+        self.app_list = QListWidget()
+        self.app_list.setAccessibleName("已识别应用与采集规则")
+        self.app_list.setMinimumHeight(130)
+        self.app_list.setMaximumHeight(210)
+        layout.addWidget(self.app_list)
+        self.scope.currentIndexChanged.connect(self.refresh_app_list)
+        self.search_apps.textChanged.connect(self.refresh_app_list)
+        self.app_list.itemChanged.connect(self.change_rule)
+        self.refresh_app_list()
+
+        layout.addWidget(label("运行设置","brand"))
+        self.startup = QCheckBox("登录 Windows 时启动")
+        if self.startup_name:
+            try:
+                self.startup.setChecked(windows.startup_enabled(self.startup_name))
+            except OSError:
+                self.startup.setEnabled(False)
+                self.startup.setToolTip("当前无法读取 Windows 登录启动设置")
+        else:
+            self.startup.setEnabled(False)
+        self.startup_current = self.startup.isChecked()
+        self.auto_start = QCheckBox("启动后自动开始记录")
+        self.auto_start.setChecked(self.store.get("auto_start",False))
+        self.close_to_tray = QCheckBox("关闭窗口时最小化到托盘")
+        self.close_to_tray.setChecked(self.store.get("close_to_tray",False))
+        self.resume_session = QCheckBox("解锁或唤醒后继续之前的记录")
+        self.resume_session.setChecked(self.store.get("resume_session",True))
+        layout.addLayout(row(self.startup,self.auto_start,None))
+        layout.addLayout(row(self.close_to_tray,self.resume_session,None))
+        session_hint = label("锁屏与睡眠时暂停。第一次采集需手动开始。")
+        session_hint.setWordWrap(True)
+        layout.addWidget(session_hint)
+
+        layout.addWidget(label("记录规则","brand"))
         self.idle = QSpinBox()
         self.idle.setRange(1,120)
         self.idle.setValue(self.store.get("idle",5))
+        self.idle.setSuffix(" 分钟")
+        self.idle.setAccessibleName("无输入多久后停止计时")
+        layout.addLayout(row(label("无输入多久后停止计时"),self.idle,None))
+        idle_hint = label("阅读或看视频时如果没有键鼠输入，时长可能偏短。可以按使用习惯调高阈值。")
+        idle_hint.setWordWrap(True)
+        layout.addWidget(idle_hint)
+        self.retention = QComboBox()
+        for days in (7,30,90,365):
+            self.retention.addItem(f"{days} 天",days)
+        self.retention.addItem("自定义",None)
+        self.retention.addItem("永久保留",0)
+        saved_days = self.store.get("days",30)
+        preset = self.retention.findData(saved_days)
+        self.retention.setCurrentIndex(preset if preset>=0 else self.retention.findText("自定义"))
         self.days = QSpinBox()
         self.days.setRange(1,3650)
-        self.days.setValue(self.store.get("days",30))
-        layout.addLayout(row(label("无输入多久后停止计时"),self.idle,label("分钟"),None,
-                             label("本机保留"),self.days,label("天（含今天）")))
-        layout.addWidget(label("本机数据由 Windows 当前账户保护，明文导出文件需自行保管。"))
+        self.days.setValue(saved_days or 30)
+        self.days.setSuffix(" 天")
+        self.days.setAccessibleName("自定义保留天数")
+        self.days.setVisible(self.retention.currentData() is None)
+        self.retention.currentIndexChanged.connect(lambda:self.days.setVisible(self.retention.currentData() is None))
+        layout.addLayout(row(label("本机保留（含今天）"),self.retention,self.days,None))
+
+        layout.addWidget(label("数据管理","brand"))
         path = label(str(getattr(self.store,"path","临时数据库")))
         path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         path.setWordWrap(True)
         layout.addWidget(path)
+        self.database_size = label("")
+        self.refresh_database_size()
+        layout.addWidget(self.database_size)
         self.remove_day = button("",lambda:self.remove(False),"danger")
         layout.addLayout(row(self.remove_day,button("清空活动、数据中心与笔记",lambda:self.remove(True),"danger"),None))
+        layout.addStretch(1)
+        self.save_recording = button("保存并开始记录",lambda:self.save_config(True),"primary")
+        outer.addLayout(row(None,button("保存设置",self.save_config),self.save_recording))
 
-    def add_check(self,name,checked):
-        if name not in self.checks:
-            box = QCheckBox(name.replace("&","&&"))
-            i = len(self.checks)
-            self.grid.addWidget(box,i//3,i%3)
-            self.checks[name] = box
-        self.checks[name].setChecked(checked)
+    def app_label(self,name):
+        description, _ = self.app_info.get(name,("",None))
+        description = description or {"chrome.exe":"Google Chrome","msedge.exe":"Microsoft Edge",
+                      "code.exe":"Visual Studio Code","explorer.exe":"文件资源管理器",
+                      "notepad.exe":"记事本","winword.exe":"Microsoft Word",
+                      "excel.exe":"Microsoft Excel","powerpnt.exe":"Microsoft PowerPoint",
+                      "wechat.exe":"微信","qq.exe":"QQ","codex.exe":"Codex"}.get(name)
+        return f"{description} · {name}" if description and description.casefold()!=name else name
+
+    def refresh_app_list(self):
+        mode = self.scope.currentData()
+        self.rule_hint.setText({ALL:"应用列表 · 记录全部可识别的前台应用",
+                                EXCLUDE:"排除列表 · 勾选要排除的应用，取消勾选即可移出",
+                                SELECTED:"允许列表 · 勾选要记录的应用"}[mode])
+        search = self.search_apps.text().strip().casefold()
+        self.app_list.blockSignals(True)
+        self.app_list.clear()
+        for name in sorted(self.known_apps):
+            text = self.app_label(name)
+            if search and search not in text.casefold():
+                continue
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole,name)
+            item.setToolTip(text)
+            if mode in self.rules:
+                item.setCheckState(Qt.Checked if name in self.rules[mode] else Qt.Unchecked)
+            app_icon = self.app_info.get(name,("",None))[1]
+            if app_icon:
+                item.setIcon(app_icon)
+            self.app_list.addItem(item)
+        self.app_list.blockSignals(False)
+
+    def change_rule(self,item):
+        names = self.rules.get(self.scope.currentData())
+        if names is not None:
+            name = item.data(Qt.UserRole)
+            if item.checkState()==Qt.Checked:
+                names.add(name)
+            else:
+                names.discard(name)
+
+    def remember_app(self,name,path=None):
+        if name not in self.app_info and path and Path(path).name.lower()==name:
+            try:
+                description = windows.describe(path)
+                if len(self.app_info)<512:
+                    app_icon = self.icon_provider.icon(QFileInfo(path)) if description is not None else None
+                    self.app_info[name] = description,app_icon
+            except (OSError,RuntimeError):
+                pass
+        if name not in self.known_apps:
+            self.known_apps.add(name)
+            if self.tabs.currentWidget()==self.settings_page:
+                self.refresh_app_list()
+
+    def add_app(self,name,path=None):
+        self.remember_app(name,path)
+        rule = self.rules.get(self.scope.currentData())
+        if rule is not None:
+            rule.add(name)
+        self.search_apps.setText(name)
+        self.refresh_app_list()
 
     def choose(self):
         path,_ = QFileDialog.getOpenFileName(self,"选择程序（不会运行）","","程序 (*.exe)")
         if path:
-            self.add_check(Path(path).name.lower(),True)
+            self.add_app(Path(path).name.lower(),path)
+
+    def add_app_name(self):
+        value,ok = QInputDialog.getText(self,"添加应用","程序文件名，例如 app.exe")
+        if not ok:
+            return
+        name = value.strip().lower()
+        if len(name)<=255 and name.endswith(".exe") and len(name)>4 and not any(c in name for c in '/\\:*?"<>|'):
+            self.add_app(name)
+        else:
+            QMessageBox.information(self,"无法添加","请输入带 .exe 后缀的程序文件名。")
+
+    def refresh_database_size(self):
+        path = getattr(self.store,"path",None)
+        try:
+            size = f"{path.stat().st_size / 1024:,.1f} KiB" if path else "内存库"
+        except OSError:
+            size = "暂不可读"
+        self.database_size.setText(f"数据库文件大小  ·  {size}")
 
     def load_config(self):
+        self.tracker.mode = capture_mode(self.store)
         self.tracker.allowed = set(self.store.get("allowed",[]))
+        self.tracker.excluded = set(self.store.get("excluded",[]))
         self.tracker.limit = self.store.get("idle",5)*60
         self.store.prune(date.today(),self.store.get("days",30))
         if self.library.key and not self.store.db.execute("SELECT 1 FROM notes WHERE id=?",(self.library.key,)).fetchone():
@@ -349,17 +507,35 @@ class Window(QWidget):
     def confirm(self,title,msg):
         return QMessageBox.question(self,title,msg,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes
 
-    def save_config(self):
-        if self.days.value()<self.store.get("days",30) and not self.confirm("缩短保留期","将立即删除超期记录，确定继续？"):
+    def save_config(self,start=False):
+        preset = self.retention.currentData()
+        days = self.days.value() if preset is None else preset
+        previous = self.store.get("days",30)
+        shorter = days!=0 and (previous==0 or days<previous)
+        if shorter and not self.confirm("缩短保留期","将立即删除超期记录，确定继续？"):
             return
+        requested = self.startup.isChecked()
+        if self.startup_name and requested!=self.startup_current:
+            try:
+                windows.set_startup(self.startup_name,requested)
+                self.startup_current = requested
+            except OSError:
+                QMessageBox.warning(self,"无法保存登录启动设置","Windows 拒绝了此次更改，请检查当前账户权限。")
+                return
         self.stop()
-        if self.days.value()<self.store.get("days",30):
+        if shorter:
             self.memory_page.lock()
-        self.store.set(allowed=[k for k,v in self.checks.items() if v.isChecked()],
-                       idle=self.idle.value(),days=self.days.value())
+        self.store.set(capture_mode=self.scope.currentData(),
+                       allowed=sorted(self.rules[SELECTED]), excluded=sorted(self.rules[EXCLUDE]),
+                       idle=self.idle.value(),days=days,auto_start=self.auto_start.isChecked(),
+                       close_to_tray=self.close_to_tray.isChecked(),resume_session=self.resume_session.isChecked())
         self.load_config()
+        self.store.flush()
         self.refresh()
+        self.refresh_database_size()
         self.set_status("已保存 · 已暂停")
+        if start:
+            self.start_recording()
 
     def remove(self,all_days):
         when = None if all_days else self.selected()
@@ -429,14 +605,14 @@ class Window(QWidget):
             longest = max(n,longest)
             totals[r["app"]] += n
             times = [local(r[k],r["offset"]).strftime("%H:%M:%S") for k in ("start","end")]
-            lines.append((r["app"],*times,duration(n),memory.category(r),r["project"] or "—"))
+            lines.append((self.app_label(r["app"]),*times,duration(n),memory.category(r),r["project"] or "—"))
         total = sum(totals.values())
         for metric,value in zip(self.metrics,[duration(total),str(len(totals)),duration(longest)]):
             metric.setText(value)
         fill(self.lines,lines)
-        fill(self.ranking,[(a,duration(n),f"{n/total:.1%}") for a,n in totals.most_common()])
+        fill(self.ranking,[(self.app_label(a),duration(n),f"{n/total:.1%}") for a,n in totals.most_common()])
         self.notice.setText((f"共 {len(rows)} 段   ·   最新在前   ·   无输入 {self.tracker.limit//60} 分钟后停止计时，阅读和视频可能低估"
-                             if rows else "暂无记录。保存允许列表并开始后，切换到所选应用至少 4 秒。"))
+                             if rows else "暂无记录。开始记录后，在采集范围内的前台应用停留几秒。"))
 
     def set_status(self,text,error=False):
         self.status.setText(text)
@@ -447,24 +623,37 @@ class Window(QWidget):
         action = "暂停记录" if self.recording else "开始记录"
         self.action.setText(action)
         self.toggle.setText(action)
+        self.save_recording.setText("保存并继续记录" if self.recording else "保存并开始记录")
 
     def switch(self):
         if self.recording:
             self.stop()
-        elif not self.tracker.allowed:
-            self.reveal()
-            self.tabs.setCurrentWidget(self.settings_page)
-            self.set_status("请先勾选应用并保存")
         else:
-            self.recording = True
-            self.poll()
+            self.start_recording()
+
+    def start_recording(self, *, automatic=False):
+        if self.tracker.mode==SELECTED and not self.tracker.allowed:
+            if not automatic:
+                self.reveal()
+                self.tabs.setCurrentWidget(self.settings_page)
+                self.set_status("请先勾选应用并保存")
+            return
+        if self.recording:
+            return
+        if not automatic and not self.store.get("started_once",False):
+            self.store.set(started_once=True)
+            self.store.flush()
+        self.recording = True
+        self.poll()
 
     def stop(self):
         self.capture_page.stop()
         if self.recording:
             self.recording = False
-            self.track(None,0)
+            if not self.session_paused and not self.blocked and windows.unlocked():
+                self.track(None,0)
         self.tracker.discard()
+        self.session_paused = False
         self.set_status("已暂停")
         self.refresh()
 
@@ -476,6 +665,7 @@ class Window(QWidget):
         self.capture_page.stop()
         self.tracker.discard()
         self.recording = False
+        self.session_paused = False
         msg = str(exc) if isinstance(exc,ValueError) else "本地存储异常，请检查磁盘后重启"
         self.set_status("已停止 · "+msg,True)
         if not self.isVisible():
@@ -496,32 +686,43 @@ class Window(QWidget):
             if not self.recording:
                 return
             if self.blocked or not windows.unlocked():
-                self.capture_page.stop()
-                self.tracker.discard()
-                self.set_status("锁定或会话不可用")
+                self.pause_for_session()
                 return
+            self.session_paused = False
             app,idle = windows.current()
             self.track(app,idle)
-            self.set_status("记录中" if self.tracker.app else "空闲中" if idle>=self.tracker.limit else "等待允许的应用")
+            if self.tracker.app and self.tracker.app not in self.app_info:
+                self.remember_app(self.tracker.app,windows.foreground_path())
+            self.set_status("记录中" if self.tracker.app else "空闲中" if idle>=self.tracker.limit else "等待可记录的应用")
             if self.isVisible() and self.tabs.currentWidget()==self.activity_page and not QApplication.activeModalWidget():
                 self.refresh()
         except (sqlite3.Error,OSError,ValueError) as exc:
             self.fail(exc)
 
+    def pause_for_session(self):
+        if not self.session_paused:
+            self.capture_page.stop()
+            self.tracker.discard()
+            self.session_paused = True
+        if not self.store.get("resume_session",True):
+            self.recording = False
+        self.set_status("锁定、睡眠或会话不可用")
+
     def nativeEvent(self,event_type,message):
         if getattr(self,"ready",False):
             msg = windows.w.MSG.from_address(int(message))
-            if msg.message==0x2b1 or (msg.message==0x218 and msg.wParam in (4,7,18)):
-                if msg.message==0x2b1 and msg.wParam in (2,4,6,7) or msg.message==0x218 and msg.wParam==4:
-                    self.lock_tools()
-                    self.store.flush()
-                if msg.message==0x218 and msg.wParam in (4,7,18):
-                    self.blocked = msg.wParam==4
+            session_lost = msg.message==0x2b1 and msg.wParam in (2,4,6,7)
+            sleeping = msg.message==0x218 and msg.wParam==4
+            awake = msg.message==0x218 and msg.wParam in (7,18)
+            if sleeping or awake:
+                self.blocked = sleeping
+            if session_lost or sleeping:
                 if self.recording:
-                    try:
-                        self.track(None,0)
-                    except (sqlite3.Error,ValueError) as exc:
-                        self.fail(exc)
+                    self.pause_for_session()
+                self.lock_tools()
+                self.store.flush()
+            elif awake or (msg.message==0x2b1 and msg.wParam==8):
+                self.tracker.discard()
         return False,0
 
     def tray_click(self,reason):
@@ -540,7 +741,17 @@ class Window(QWidget):
         else:
             self.showMinimized()
 
+    def quit_app(self):
+        self.exit_requested = True
+        self.close()
+        self.exit_requested = False
+
     def closeEvent(self,event):
+        if (not self.exit_requested and self.store.get("close_to_tray",False)
+                and QSystemTrayIcon.isSystemTrayAvailable()):
+            event.ignore()
+            self.to_tray()
+            return
         self.capture_page.stop()
         self.memory_page.stop()
         if self.memory_page.busy() or self.capture_page.busy() or self.assistant_page.busy() or self.archive_page.busy() or self.hub.busy():
@@ -578,7 +789,7 @@ class Window(QWidget):
         QApplication.quit()
 
 
-def main():
+def main(*, trial=False):
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
@@ -607,7 +818,8 @@ def main():
             period.history.setCurrentRow(0)
             assert "课程讨论" in period.evidence.toPlainText()
             period.reset_period()
-            window.checks["code.exe"].setChecked(True)
+            window.scope.setCurrentIndex(window.scope.findData(SELECTED))
+            window.add_app("code.exe")
             window.save_config()
             for i in range(window.tabs.count()):
                 window.tabs.setCurrentIndex(i)
@@ -656,16 +868,18 @@ def main():
             restored.db.close()
             vault.db.close()
             return 0 if passed else 2
-    root = Path(os.environ["LOCALAPPDATA"])/"LifeTrace"
+    root = Path(os.environ["LOCALAPPDATA"])/(TRIAL_PROFILE if trial else "LifeTrace")
     try:
         root.mkdir(exist_ok=True)
         lock = QLockFile(str(root/"app.lock"))
         lock.setStaleLockTime(0)
-        if not lock.tryLock():
+        if not lock.tryLock(0):
             QMessageBox.information(None,"LifeTrace","已在运行或目录不可写，请检查系统托盘。")
             return 1
         store=Vault(root)
-        window = Window(store)
+        window = Window(store,startup_name=TRIAL_PROFILE if trial else "LifeTrace")
+        if trial:
+            window.setWindowTitle(window.windowTitle()+" · 独立试用")
         if store.migrated:
             QMessageBox.information(window,"旧版数据已迁移","已生成账户加密数据库。原 activity.sqlite3 仍为明文，确认迁移和备份后请妥善处理。")
     except (OSError,sqlite3.Error,ValueError):
@@ -679,6 +893,8 @@ def main():
 
     sys.excepthook = handle_error
     window.show()
+    if store.get("auto_start",False) and store.get("started_once",False):
+        QTimer.singleShot(0,lambda:window.start_recording(automatic=True) if window.ready else None)
     return app.exec()
 
 

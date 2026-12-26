@@ -1,4 +1,5 @@
 """File-first hub. The demonstration cannot write to the user's database."""
+from collection import retention_start
 import json
 from html import escape
 from pathlib import Path
@@ -51,7 +52,7 @@ class ImportJob(QThread):
             events=([hub_audio.recording(self.path,self.start_at,self.device)] if audio
                     else hub.load_file(self.path))
             today=date.today()
-            self.rows,self.expired=hub.stage(events,(today-timedelta(days=self.days-1)).isoformat(),
+            self.rows,self.expired=hub.stage(events,(retention_start(today,self.days)).isoformat(),
                                                today.isoformat(),audio)
         except (ValueError,OSError) as exc:
             self.error=str(exc)[:200]

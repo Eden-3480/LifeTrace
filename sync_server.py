@@ -1,4 +1,5 @@
 """Opt-in LAN transport. Only the owner thread dispatches requests to SQLite."""
+from collection import retention_start
 from concurrent.futures import Future, TimeoutError
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -190,7 +191,7 @@ class SyncCore:
                or e.get("kind") not in ROUTES[route] for e in events):
             return error(400, "wrong_device_or_kind")
         today = date.today()
-        first = today-timedelta(days=self.store.get("days", 30)-1)
+        first = retention_start(today,self.store.get("days", 30))
         rows, expired = hub.stage(events, first.isoformat(), today.isoformat())
         try:
             inserted = hub.commit(self.store.db, rows, owner=d["owner"])

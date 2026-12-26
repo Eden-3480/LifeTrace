@@ -1,4 +1,5 @@
 """Opt-in recording transfers. Server-generated names and DPAPI at rest, including partial data."""
+from collection import retention_start
 import base64
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -113,7 +114,7 @@ class Media:
 
     def valid_day(self, start):
         today = date.today()
-        return today-timedelta(days=self.store.get("days",30)-1) <= start.date() <= today
+        return retention_start(today,self.store.get("days",30)) <= start.date() <= today
 
     def request(self, action, device, data):
         if not self.enabled:

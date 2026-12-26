@@ -2,6 +2,10 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
+## Windows 1.6.1 · 待审查
+
+[任务 #2](https://github.com/Eden-3480/LifeTrace/issues/2) 提供独立试用入口、普通启动修复、三种前台采集范围、托盘运行和保留期设置。复测步骤与限制见 [试用记录](WINDOWS-TRIAL-1.6.1.md)。审查时重点核对旧库隔离、永久保留及会话恢复。真实登录、锁屏、睡眠和全天连续性仍待验证。
+
 ## 2026-12-26 · v1.6
 
 功能基线 [7e3364d](https://github.com/Eden-3480/LifeTrace/commit/7e3364d)。后续改动按实际合并记录核对。
