@@ -83,13 +83,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request_model(url, body, key):
+def request_model(url, body, key, *, timeout=45):
     headers = {"Content-Type": "application/json"}
     if url.startswith("https://"):
         headers["Authorization"] = "Bearer " + key
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     req = urllib.request.Request(url, body, headers)
-    with opener.open(req, timeout=45) as response:
+    with opener.open(req, timeout=timeout) as response:
         data = response.read(8_000_001)
         if len(data) > 8_000_000:
             raise ValueError()

@@ -17,6 +17,7 @@ import hub
 import memory
 from memory_digest import DAILY, PERIOD, digest
 import recap
+from knowledge_page import KnowledgePage
 import recording_review
 import windows
 
@@ -174,6 +175,8 @@ class MemoryPage(QWidget):
         tabs = self.tabs = QTabWidget()
         daily, audio = QWidget(), QWidget()
         tabs.addTab(daily, "每日总结")
+        self.knowledge = KnowledgePage(window)
+        tabs.addTab(self.knowledge, "记忆问答")
         self.period = QWidget()
         tabs.addTab(self.period, "长期回顾")
         self.build_period()
@@ -402,6 +405,7 @@ class MemoryPage(QWidget):
             self.report.document().setModified(False)
 
     def reload(self):
+        self.knowledge.valid()
         db = self.host.store.db
         if self.scanned == db.total_changes:
             return
@@ -611,6 +615,7 @@ class MemoryPage(QWidget):
         return self.active is not None or (self.dialog is not None and self.dialog.job is not None)
 
     def stop(self):
+        self.knowledge.lock()
         self.scan.stop()
         self.tools = None
         self.abort()

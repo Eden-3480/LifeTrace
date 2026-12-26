@@ -105,7 +105,7 @@ class SyncPage(QWidget):
         linked = sum(bool(d["last"]) for d in devices)
         live = self.listener is not None
         discovery = live and self.listener.udp is not None
-        lines = ["LifeTrace 1.5  /  Windows 联调报告",
+        lines = ["LifeTrace 1.6  /  Windows 联调报告",
                  "局域网接收  " + ("已开启" if live else "未开启"),
                  "设备发现  " + ("已开启" if discovery else "未开启"),
                  "录音原件  " + ("允许接收" if live and self.core.media.enabled else "未开启"),
