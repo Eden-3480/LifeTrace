@@ -178,10 +178,10 @@ class StoragePage(QWidget):
         if self.loaded!=(days,values):
             for key,spin in self.spins.items():
                 saved = values.get(key,0)
-                spin.setRange(0,max(days,saved))
+                spin.setRange(0,max(days or 3650,saved))
                 spin.setValue(saved)
             self.loaded = days,values
-        self.hint.setText(f"全局上限 {days} 天（含今天）。设为 0 跟随全局，单独设置按较短者执行。")
+        self.hint.setText(f"全局上限 {retention.describe(days)}（含今天）。设为 0 跟随全局，单独设置按较短者执行。")
         text,size = capacity(store)
         self.space.setText(text)
         if self.baseline is None:
@@ -190,7 +190,7 @@ class StoragePage(QWidget):
         self.growth.setText(delta+"按记录归属日对比两周留存条数。容量含未关联的无线录音，不含外部文件与归档。")
         counts = volumes(store.db,date.today())
         for i,key in enumerate(retention.LABELS):
-            for j,value in enumerate((*counts[key],f"{policy[key]} 天"),1):
+            for j,value in enumerate((*counts[key],retention.describe(policy[key])),1):
                 item = QTableWidgetItem(str(value))
                 item.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(i,j,item)
@@ -207,7 +207,7 @@ class StoragePage(QWidget):
         current = retention.limits(store)
         counts = retention.impact(store,policy,today)
         total = sum(counts.values())
-        detail = "\n".join(f"{name}    {current[k]} → {policy[k]} 天    立即清理 {counts[k]} 条"
+        detail = "\n".join(f"{name}    {retention.describe(current[k])} → {retention.describe(policy[k])}    立即清理 {counts[k]} 条"
                            for k,name in retention.LABELS.items() if current[k]!=policy[k] or counts[k])
         if self.w.hub.busy() or self.w.archive_page.busy():
             self.notice.setText("请等导入或归档结束后再调整。")

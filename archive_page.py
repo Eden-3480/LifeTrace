@@ -115,8 +115,7 @@ def _write(store,path,password,expected,restore,records,include_audio,create,reh
                         or store.db.execute("PRAGMA quick_check").fetchone()[0]!="ok"):
                     raise ValueError("recovery mismatch")
                 return count,salt
-            if store.get("retention",{}):
-                previous = retention.retained(store,previous)
+            previous = retention.retained(store,previous)
             if include_audio:
                 return audio_archive.restore(store,disk,cipher,salt,current,previous,old_clips,merge),salt
             return merge(store.db, current, previous), salt

@@ -44,6 +44,22 @@ class Lifecycle(unittest.TestCase):
         self.db.execute("INSERT INTO media_links VALUES(?,?,?)",(hub.validate(self.old[6])[0],"a"*64,".wav"))
         self.db.commit()
 
+    def test_integrated_permanent_matrix(self):
+        for days,override,expected in ((30,0,30),(30,90,30),(30,7,7),(0,0,0),(0,7,7)):
+            self.store.set(days=days,retention={"audio":override} if override else {})
+            policy=retention.limits(self.store)
+            self.assertEqual((policy["audio"],policy["notes"]),(expected,days))
+            start=self.today-timedelta(days=(expected or 9000)-1)
+            media=Media(self.store)
+            self.assertTrue(media.valid_day(datetime.combine(start,datetime.min.time())))
+            self.assertEqual(media.valid_day(datetime.combine(start-timedelta(days=1),datetime.min.time())),not expected)
+            self.assertFalse(media.valid_day(datetime.now()+timedelta(days=1)))
+        self.seed()
+        self.store.set(days=0,retention={"audio":1})
+        self.store.prune(self.today,0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM notes").fetchone()[0],1)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM hub_events WHERE kind='audio'").fetchone())
+
     def test_source_cutoff_and_triggers(self):
         self.seed()
         self.store.set(retention={"health":3,"phone":4,"notes":1,"audio":2})

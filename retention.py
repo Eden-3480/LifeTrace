@@ -1,5 +1,6 @@
 """One calendar-day policy across local writes, import, sync, restore and cleanup."""
-from datetime import date, timedelta
+from datetime import date
+from collection import retention_start
 import json
 
 LABELS = {"local":"电脑活动","archive":"导入活动","notes":"笔记与总结","phone":"手机",
@@ -10,20 +11,24 @@ TABLES = {"local":"activity_intervals", "archive":"archive", "notes":"notes"}
 def limits(store, days=None, overrides=None):
     days = store.get("days",30) if days is None else days
     values = store.get("retention",{}) if overrides is None else overrides
-    if not isinstance(values,dict) or type(days) is not int or not 1<=days<=3650:
+    if not isinstance(values,dict) or type(days) is not int or not 0<=days<=3650:
         raise ValueError("保留期配置无效")
     result = {}
     for key in LABELS:
-        n = values.get(key,days)
-        if type(n) is not int or not 1<=n<=3650:
+        n = values.get(key,0)
+        if type(n) is not int or not 0<=n<=3650:
             raise ValueError("保留期配置无效")
-        result[key] = min(days,n)
+        result[key] = min(days,n) if days and n else (n or days)
     return result
+
+
+def describe(days):
+    return f"{days} 天" if days else "永久"
 
 
 def cutoffs(policy, today=None):
     today = today or date.today()
-    return {key:(today-timedelta(days=n-1)).isoformat() for key,n in policy.items()}
+    return {key:retention_start(today,n).isoformat() for key,n in policy.items()}
 
 
 def clauses(first):

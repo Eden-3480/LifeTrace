@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QImage
 import capture_page as cp
+from activity import Store, Tracker
 
 
 class CaptureTests(unittest.TestCase):
@@ -24,7 +25,11 @@ class CaptureTests(unittest.TestCase):
             recognize.assert_called_once()
 
     def test_stop_and_lock(self):
-        w = SimpleNamespace(recording=True, tracker=SimpleNamespace(allowed={"demo.exe"}))
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        tracker = Tracker(store)
+        tracker.allowed = {"demo.exe"}
+        w = SimpleNamespace(recording=True, tracker=tracker)
         page = cp.CapturePage(w)
         with patch.object(cp, "target", return_value=(42,17,"demo.exe")) as target, patch.object(cp.win, "unlocked", return_value=True), patch.object(cp.Scan, "start"), patch.object(cp, "client") as client:
             page.prepare()

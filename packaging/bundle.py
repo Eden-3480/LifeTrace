@@ -15,7 +15,7 @@ def digest(path):
 
 def package(android):
     suffix="Windows-Android" if android else "Windows-x64"
-    output=OUT/f"LifeTrace-v1.7-{suffix}.zip"
+    output=OUT/f"LifeTrace-v1.7.1-{suffix}.zip"
     members={name: OUT/name for name in ["LifeTrace.exe","LifeTrace-Setup.exe"]}
     if android:
         for name in ("LifeTrace-Bridge-debug.apk","LifeTrace-Watch-debug.apk"):

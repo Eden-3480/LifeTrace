@@ -1,3 +1,4 @@
+from collection import retention_start
 from datetime import date, timedelta
 import re
 
@@ -279,7 +280,7 @@ class Library:
         try:
             with open(path,"rb") as f:
                 data=memory.parse(f.read(12*1024*1024+1),self.w.store.device,
-                                  today-timedelta(days=retention.limits(self.w.store)["archive"]-1),today)
+                                  retention_start(today,retention.limits(self.w.store)["archive"]),today)
             dates=sorted(r[2] for r in data)
             if self.w.confirm("导入预览",f"{dates[0]} 至 {dates[-1]}，共 {len(data)} 段。重复记录跳过。仅加入复盘，不会改变本机计时。确认导入？"):
                 if dates[0] < retention.cutoffs(retention.limits(self.w.store))["archive"]:

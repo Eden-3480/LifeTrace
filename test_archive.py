@@ -26,7 +26,12 @@ class ArchiveTests(unittest.TestCase):
         count, self.identity = backup(self.a, self.folder, self.password)
         self.assertEqual(count, 4)
 
+    def test_global_retention_filters_before_merge(self):
+        self.assertEqual(backup(self.b,self.folder,self.password,restore=True)[0],0)
+        self.assertEqual(snapshot(self.b.db),{})
+
     def test_incremental_merge(self):
+        self.b.set(days=0)  # preserve synthetic records from 1970
         self.assertNotIn(b"PRIVATE_NOTE", self.path.read_bytes())
         self.assertEqual(backup(self.a, self.folder, self.password)[0], 0)
         self.assertEqual(backup(self.b, self.folder, self.password, restore=True)[0], 4)

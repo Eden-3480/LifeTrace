@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import json
 import tempfile
 import unittest
@@ -75,6 +77,46 @@ class Accounting(unittest.TestCase):
 
 
 class Desktop(unittest.TestCase):
+    def test_normal_startup(self):
+        launch = """
+import os
+from PySide6.QtCore import QTimer
+import main
+
+class StartupWindow(main.Window):
+    def show(self):
+        assert not self.recording
+        super().show()
+        QTimer.singleShot(0, self.close)
+
+main.Window = StartupWindow
+raise SystemExit(main.main(trial=os.environ["LIFETRACE_TRIAL_TEST"] == "1"))
+"""
+        for trial in (False, True):
+            with self.subTest(trial=trial), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if trial:
+                    legacy = root / "LifeTrace"
+                    legacy.mkdir()
+                    marker = legacy / "activity.sqlite3"
+                    marker.write_bytes(b"legacy probe")
+                    previous_trial = root / "LifeTrace-1.6-Trial"
+                    previous_trial.mkdir()
+                    trial_marker = previous_trial / "activity.ltdata"
+                    trial_marker.write_bytes(b"old trial probe")
+                env = dict(os.environ, LOCALAPPDATA=directory, QT_QPA_PLATFORM="offscreen",
+                           LIFETRACE_TRIAL_TEST=str(int(trial)))
+                result = subprocess.run([sys.executable, "-c", launch], env=env,
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = "LifeTrace-1.6.1-Trial" if trial else "LifeTrace"
+                self.assertTrue((root / expected).is_dir())
+                if trial:
+                    self.assertEqual(list(legacy.iterdir()), [marker])
+                    self.assertEqual(marker.read_bytes(), b"legacy probe")
+                    self.assertEqual(list(previous_trial.iterdir()), [trial_marker])
+                    self.assertEqual(trial_marker.read_bytes(), b"old trial probe")
+
     def test_desktop(self):
         os.environ["QT_QPA_PLATFORM"]="offscreen"
         os.environ["QT_QPA_FONTDIR"]=os.environ["WINDIR"]+"\\Fonts"
@@ -89,7 +131,8 @@ class Desktop(unittest.TestCase):
         w.show()
         a.processEvents()
         self.assertFalse(w.recording)
-        w.checks["code.exe"].setChecked(True)
+        w.scope.setCurrentIndex(w.scope.findData(main.SELECTED))
+        w.add_app("code.exe")
         w.save_config()
         with patch("windows.unlocked",return_value=True) as lock, patch("windows.current",return_value=("code.exe",0)) as current:
             w.toggle.click()
