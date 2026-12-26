@@ -14,6 +14,7 @@ from activity import Store
 import hub
 import hub_audio
 import quality
+import retention
 from vault import atomic_write
 from recording_review import Review, launch_assistant
 
@@ -40,7 +41,7 @@ class ImportJob(QThread):
     def __init__(self,parent,path,start=None,device=None):
         super().__init__(parent)
         self.path,self.start_at,self.device=path,start,device
-        self.days=parent.w.store.get("days",30)
+        self.first=retention.cutoffs(retention.limits(parent.w.store))
         self.rows=[]
         self.error=""
         self.expired=0
@@ -51,7 +52,7 @@ class ImportJob(QThread):
             events=([hub_audio.recording(self.path,self.start_at,self.device)] if audio
                     else hub.load_file(self.path))
             today=date.today()
-            self.rows,self.expired=hub.stage(events,(today-timedelta(days=self.days-1)).isoformat(),
+            self.rows,self.expired=hub.stage(events,self.first,
                                                today.isoformat(),audio)
         except (ValueError,OSError) as exc:
             self.error=str(exc)[:200]
@@ -594,7 +595,7 @@ class HubPage(QWidget):
             if job.error:
                 raise ValueError(job.error)
             if not job.rows:
-                raise ValueError(f"没有可导入的记录。超出保留期 {job.expired} 条。可在采集与隐私中调整天数。")
+                raise ValueError(f"没有可导入的记录。超出保留期 {job.expired} 条。请核对存储管理与全局保留天数。")
             days=[r[1] for r in job.rows]
             types=Counter(hub.NAMES[r[2]] for r in job.rows)
             preview="，".join(f"{k} {n} 条" for k,n in types.items())
@@ -602,7 +603,7 @@ class HubPage(QWidget):
             if not self.w.confirm("确认数据来源与日期",msg):
                 self.reload()
                 return
-            if job.days!=self.w.store.get("days",30):
+            if job.first!=retention.cutoffs(retention.limits(self.w.store)):
                 raise ValueError("导入期间保留期有变动，请重新选择文件。")
             n=hub.commit(self.w.store.db,job.rows)
             self.w.store.flush()

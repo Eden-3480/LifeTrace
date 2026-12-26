@@ -31,6 +31,16 @@ with av.open(io.BytesIO(raw),format="mov" if raw[4:8]==b"ftyp" else "wav",
 if not samples:
     sys.exit(4)
 """
+FORMAT_SEGMENTS = r"""
+lines=[]
+for segment in out.get("segments",()):
+    text=segment["text"].strip()
+    if text:
+        seconds,ms=divmod(max(0,round(segment["start"]*1000)),1000)
+        lines.append(f"[{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}.{ms:03}] {text}")
+result="\n".join(lines) or out["text"].strip()
+sys.stdout.buffer.write(result.encode("utf-8"))
+"""
 WORKER = r"""
 import hashlib,sys,os
 from pathlib import Path
@@ -45,21 +55,31 @@ torch.set_num_threads(min(4,os.cpu_count() or 1))
 audio=np.frombuffer(samples,np.int16).astype(np.float32)/32768
 net=whisper.load_model(str(model),device="cpu")
 out=net.transcribe(audio,fp16=False,verbose=None,temperature=0,condition_on_previous_text=False)
-sys.stdout.buffer.write(out["text"].strip().encode("utf-8"))
-"""
+""" + FORMAT_SEGMENTS
 
 
-def local_tools(parent):
+def local_runtime():
+    """Find the approved local speech environment without prompting for model files."""
     home = os.environ.get("LOCALAPPDATA")
     if home:
         speech = Path(home)/"LifeTraceSpeech"
-        runtime, weights = speech/"venv"/"Scripts"/"python.exe", speech/"tiny.pt"
-        if runtime.is_file() and weights.is_file():
-            return str(runtime), weights
-    python = next((str(Path(p)/"python.exe") for p in os.get_exec_path()
-                   if os.path.isabs(p) and (Path(p)/"python.exe").is_file()), None)
+        runtime = speech/"venv"/"Scripts"/"python.exe"
+        if runtime.is_file():
+            return str(runtime)
+    return next((str(Path(p)/"python.exe") for p in os.get_exec_path()
+                 if os.path.isabs(p) and (Path(p)/"python.exe").is_file()), None)
+
+
+def local_tools(parent):
+    python = local_runtime()
     if not python:
         return None, None
+    home = os.environ.get("LOCALAPPDATA")
+    if home:
+        speech = Path(home)/"LifeTraceSpeech"
+        model = speech/"tiny.pt"
+        if Path(python) == speech/"venv"/"Scripts"/"python.exe" and model.is_file():
+            return python, model
     root = Path(sys.executable).parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent
     model = root/"tiny.pt"
     if not model.is_file():
@@ -105,7 +125,7 @@ class Review(QDialog):
         self.limit.timeout.connect(self.stop)
         self.finished.connect(self.stop)
         layout=QVBoxLayout(self)
-        self.state=QLabel("可直接粘贴文字或调用本机 Whisper tiny，最长 30 分钟。请校对后保存为独立笔记。")
+        self.state=QLabel("可粘贴文字或调用本机 Whisper tiny，最长 30 分钟。保留段首时间码可在记忆问答中定位试听。")
         self.state.setWordWrap(True)
         layout.addWidget(self.state)
         self.text=QPlainTextEdit()
@@ -187,7 +207,7 @@ class Review(QDialog):
         draft=bytes(self.process.readAllStandardOutput()).decode("utf-8",errors="replace").strip()
         if code==0 and draft:
             self.text.setPlainText(draft)
-            self.state.setText("已生成草稿。请校对文字、数字和人名，确认后再保存。")
+            self.state.setText("已生成草稿。分段时间为估算值，请校对时间码、文字和人名后再保存。")
         elif code==3:
             self.state.setText("模型校验不通过，请使用官方多语言 tiny.pt。")
         else:
@@ -202,6 +222,9 @@ class Review(QDialog):
         uid=hub.validate(self.record,True)[0]
         if not self.media.link(uid):
             self.state.setText("原记录已删除或超出保留期。")
+            return
+        if not self.media.valid_day(hub.instant(self.record["start"]), "notes"):
+            self.state.setText("该日期超出独立笔记保留期，请先调整存储管理设置。")
             return
         try:
             title="录音 "+self.digest[:10]+" · "+self.record["data"]["title"][:80]

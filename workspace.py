@@ -1,3 +1,4 @@
+from collection import retention_start
 from datetime import date, timedelta
 import re
 
@@ -271,6 +272,7 @@ class Library:
             QMessageBox.warning(self.w,"保存失败","请检查扩展名和磁盘空间。")
 
     def import_file(self):
+        import retention
         path,_=QFileDialog.getOpenFileName(self.w,"导入其他设备的数据","","Windows v1 (*.jsonl)")
         if not path:
             return
@@ -278,9 +280,11 @@ class Library:
         try:
             with open(path,"rb") as f:
                 data=memory.parse(f.read(12*1024*1024+1),self.w.store.device,
-                                  today-timedelta(days=self.w.store.get("days",30)-1),today)
+                                  retention_start(today,retention.limits(self.w.store)["archive"]),today)
             dates=sorted(r[2] for r in data)
             if self.w.confirm("导入预览",f"{dates[0]} 至 {dates[-1]}，共 {len(data)} 段。重复记录跳过。仅加入复盘，不会改变本机计时。确认导入？"):
+                if dates[0] < retention.cutoffs(retention.limits(self.w.store))["archive"]:
+                    raise ValueError("导入期间保留日期有变化，请重新选择文件。")
                 n=memory.ingest(self.db,data)
                 self.term.clear()
                 self.archive.setChecked(True)

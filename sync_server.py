@@ -1,5 +1,7 @@
 """Opt-in LAN transport. Only the owner thread dispatches requests to SQLite."""
 from concurrent.futures import Future, TimeoutError
+from collections import deque
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -21,6 +23,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 import hub
+import retention
 from media_sync import Media
 
 MAX_BYTES = 1024 * 1024
@@ -75,6 +78,20 @@ def error(status, reason):
     return status, {"ok": False, "error": reason}
 
 
+@dataclass(frozen=True)
+class Trace:
+    stamp: str
+    channel: str
+    status: int
+    retry: bool
+    reason: str
+
+
+REASONS = {400:"字段或日期无效",401:"认证失效",403:"权限不足",404:"版本或路径不符",
+           409:"记录冲突",413:"数据过大",415:"类型不支持",422:"录音校验失败",
+           503:"服务忙或存储错误",507:"磁盘空间不足"}
+
+
 class SyncCore:
     def __init__(self, store):
         self.store = store
@@ -82,6 +99,8 @@ class SyncCore:
         self.media = Media(store)
         self.cancel()
         self.version = 0
+        self.history = deque(maxlen=50)
+        self._failures = deque(maxlen=50)
 
     def issue(self, watch=False):
         self.watch = watch
@@ -138,11 +157,41 @@ class SyncCore:
 
     def dispatch(self, method, path, auth, data):
         try:
-            return self.route(method, path, auth, data)
+            result = self.route(method, path, auth, data)
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
-            return error(400, "invalid_request")
+            result = error(400, "invalid_request")
         except (OSError, sqlite3.Error):
-            return error(503, "storage_error")
+            result = error(503, "storage_error")
+        self._trace(method,path,auth,data,*result)
+        return result
+
+    def _trace(self,method,path,auth,data,status,answer):
+        """Bounded, in-memory history. Never keep raw input, endpoint or credential."""
+        channel = ("录音" if path.startswith("/api/v1/media/") else
+                   "配对" if path=="/api/v1/devices/pair" else
+                   "数据" if path[8:] in ROUTES else "状态")
+        failed = status>=400
+        resumed = (path=="/api/v1/media/open" and not failed and
+                   not answer.get("done") and answer.get("offset",0)>0)
+        retry = False
+        if method=="POST" and channel in ("数据","录音") and (failed or self._failures):
+            # Volatile, process-local fingerprints for identical retries only.
+            try:
+                key = hash((auth,path,hub.dump(data)))
+            except (TypeError,ValueError,RecursionError,OverflowError):
+                key = None
+            if key is not None:
+                retry = key in self._failures
+                if retry:
+                    self._failures.remove(key)
+                if failed:
+                    self._failures.append(key)
+        if failed or retry or resumed:
+            reason = REASONS.get(status,"请求失败") if failed else "断点续传" if resumed else "重试成功"
+            if answer.get("error")=="outside_retention":
+                reason = "日期超出保留期"
+            self.history.append(Trace(datetime.now().strftime("%H:%M:%S"),channel,status,
+                                      retry or resumed,reason))
 
     def route(self, method, path, auth, data):
         if not path.startswith("/api/v1/") or not isinstance(data, dict):
@@ -190,8 +239,8 @@ class SyncCore:
                or e.get("kind") not in ROUTES[route] for e in events):
             return error(400, "wrong_device_or_kind")
         today = date.today()
-        first = today-timedelta(days=self.store.get("days", 30)-1)
-        rows, expired = hub.stage(events, first.isoformat(), today.isoformat())
+        first = retention.cutoffs(retention.limits(self.store),today)
+        rows, expired = hub.stage(events, first, today.isoformat())
         try:
             inserted = hub.commit(self.store.db, rows, owner=d["owner"])
         except ValueError:

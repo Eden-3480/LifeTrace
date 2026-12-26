@@ -1,5 +1,6 @@
 """Optional encrypted recordings for the portable snapshot. No plaintext files."""
-from datetime import date, timedelta
+from collection import retention_start
+from datetime import date
 import hashlib
 import json
 import os
@@ -72,7 +73,7 @@ def sync(store,disk,cipher,salt,current,ids,previous):
 def restore(store,disk,cipher,salt,current,incoming,index,merge):
     """Prepare DPAPI ciphertext on the target volume. Only merge if every clip is valid."""
     media = Media(store)
-    cutoff = (date.today()-timedelta(days=store.get("days",30)-1)).isoformat()
+    cutoff = (retention_start(date.today(),store.get("days",30))).isoformat()
     rows = {k:r for k,r in incoming.items() if k[0]!="hub_events" or r[1]>=cutoff}
     rows = {k:r for k,r in rows.items() if k[0]!="media_links" or ("hub_events",k[1]) in rows}
     wanted = {r[1] for k,r in rows.items() if k[0]=="media_links"}

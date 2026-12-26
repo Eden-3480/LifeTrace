@@ -111,7 +111,7 @@ class CapturePage(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         layout = QVBoxLayout(self)
-        help_text = QLabel("先开启活动记录，点击选择后在 5 秒内切换到允许列表中的窗口。核对置顶按钮上的应用，点击才开始。"
+        help_text = QLabel("先开启活动记录，点击选择后在 5 秒内切换到当前采集范围内的窗口。核对置顶按钮上的应用，点击才开始。"
                            "切换窗口、锁屏或暂停即停止。同一窗口内的其他标签页也可能被识别，请避开敏感内容。")
         help_text.setWordWrap(True)
         layout.addWidget(help_text)
@@ -189,7 +189,7 @@ class CapturePage(QWidget):
 
     def safe(self):
         return (self.w.recording and win.unlocked() and self.banner.isVisible()
-                and not self.banner.isMinimized() and self.source[2] in self.w.tracker.allowed
+                and not self.banner.isMinimized() and self.w.tracker.accepts(self.source[2])
                 and target() == self.source)
 
     def tick(self):
@@ -242,7 +242,7 @@ class CapturePage(QWidget):
         if self.worker:
             self.worker.requestInterruption()
         self.enable(self.worker is None)
-        self.status.setText(f"已停止 · {len(self.seen)} 条不同内容。仅支持允许列表中的前台窗口。")
+        self.status.setText(f"已停止 · {len(self.seen)} 条不同内容。仅支持当前采集范围内的前台窗口。")
         self.seen.clear()
         self.last = None
 

@@ -72,7 +72,7 @@ class Search(unittest.TestCase):
         self.assertEqual(len(r.hits),1)
         self.assertIn("月球车",r.hits[0].snippet)
         self.assertNotIn("甲"*400,r.answer())
-        self.assertEqual(len(self.ask("今天").hits),24)
+        self.assertEqual(len(self.ask("今天").hits),kb.LIMIT)
         self.assertFalse(self.ask("完全不存在的词").hits)
         self.assertTrue(self.ask("今天有哪些任务").hits)
 
@@ -116,8 +116,8 @@ class Search(unittest.TestCase):
 
     def test_limit_never_returns_partial_totals(self):
         self.db.executemany("INSERT INTO activity_intervals VALUES (?,?,?,?,?,?)",
-                            ((str(i),self.today.isoformat(),"code.exe",i*15,i*15+10,0) for i in range(50001)))
-        with self.assertRaisesRegex(ValueError,"5 万"):
+                            ((str(i),self.today.isoformat(),"code.exe",i*15,i*15+10,0) for i in range(kb.SCAN_LIMIT+1)))
+        with self.assertRaisesRegex(ValueError,"20 万"):
             self.ask("今天开发用了多久","local")
 
     def test_embeddings_and_citations(self):
@@ -241,7 +241,7 @@ class Desktop(unittest.TestCase):
         self.assertEqual(self.k.answer.toPlainText(),"")
 
     def test_confirmed_answer_and_late_response(self):
-        self.request.return_value={"choices":[{"message":{"content":"已联调 [1]"}}]}
+        self.request.return_value={"choices":[{"message":{"content":"手机测试完成 [1]「完成手机测试」"}}]}
         d=self.dialog(False)
         d.mode.setCurrentText("GPT 问答")
         d.key.setText("test-key")
@@ -250,7 +250,7 @@ class Desktop(unittest.TestCase):
         d.submit()
         self.finish()
         self.request.assert_called_once_with(d.url,expected,"test-key")
-        self.assertEqual(self.k.answer.toPlainText(),"已联调 [1]")
+        self.assertEqual(self.k.answer.toPlainText(),"手机测试完成 [1]「完成手机测试」")
         d=self.dialog(False)
         d.prepare()
         d.submit()

@@ -5,6 +5,7 @@ import os
 import sqlite3
 import tempfile
 import audio_archive
+import retention
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -63,7 +64,20 @@ def backup(store, directory, password, expected=None, restore=False, records=Non
     return _write(store,path,password,expected,restore,records,include_audio,False)
 
 
-def _write(store,path,password,expected,restore,records,include_audio,create):
+def rehearse(directory,password,expected=None,include_audio=False,records=None):
+    """Authenticate the whole portable file, reconstruct in memory, and optionally compare the source."""
+    from activity import Store
+    path = Path(directory)/(audio_archive.NAME if include_audio else NAME)
+    target = Store(":memory:")
+    with closing(target.db) as db:
+        db.execute("PRAGMA temp_store=MEMORY")
+        result = _write(target,path,password,expected,True,None,include_audio,False,rehearsal=True)
+        if records is not None and snapshot(db,include_audio)!=records:
+            raise ValueError("restored rows differ")
+        return result
+
+
+def _write(store,path,password,expected,restore,records,include_audio,create,rehearsal=False):
     mode = "ro" if restore else "rw"
     with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=1)) as disk, disk:
         disk.execute("PRAGMA trusted_schema=OFF")
@@ -95,6 +109,13 @@ def _write(store,path,password,expected,restore,records,include_audio,create):
                 old_clips=audio_archive.verify(disk,cipher,salt,previous,ids)
         current = snapshot(store.db,include_audio) if records is None else records
         if restore:
+            if rehearsal:
+                count = merge(store.db,current,previous)
+                if (count!=len(blocks) or snapshot(store.db,include_audio)!=previous
+                        or store.db.execute("PRAGMA quick_check").fetchone()[0]!="ok"):
+                    raise ValueError("recovery mismatch")
+                return count,salt
+            previous = retention.retained(store,previous)
             if include_audio:
                 return audio_archive.restore(store,disk,cipher,salt,current,previous,old_clips,merge),salt
             return merge(store.db, current, previous), salt
@@ -151,7 +172,7 @@ def merge(db, current, incoming, install=None):
 
 class Writer(QThread):
     """Only immutable rows cross the thread boundary, never a live connection."""
-    def __init__(self, page):
+    def __init__(self, page, check_only=False):
         super().__init__(page)
         from types import SimpleNamespace
         store = page.w.store
@@ -159,15 +180,22 @@ class Writer(QThread):
         target=SimpleNamespace(device=store.device)
         if hasattr(store,"path"):
             target.path=store.path
+        self.check_only = check_only
         self.params = (target, page.path.text(), page.secret.text(), page.identity, False,
-                       snapshot(store.db,include), include)
+                       None if check_only else snapshot(store.db,include), include)
         self.result = None
         self.generation = page.generation
         self.changes = store.db.total_changes
 
     def run(self):
         try:
-            self.result = backup(*self.params)
+            _,directory,password,expected,_,records,include = self.params
+            if self.check_only:
+                self.result = rehearse(directory,password,expected,include)
+            else:
+                result = backup(*self.params)
+                rehearse(directory,password,result[1],include,records)
+                self.result = result
         except Exception:
             self.result = None
         finally:
@@ -220,7 +248,8 @@ class ArchivePage(QWidget):
         warning.setWordWrap(True)
         layout.addWidget(warning)
         actions = QHBoxLayout()
-        for title, fn in (("立即归档", self.save), ("合并恢复", self.restore), ("清除口令", self.lock)):
+        for title, fn in (("立即归档", self.save), ("只读恢复演练", self.check),
+                          ("合并恢复", self.restore), ("清除口令", self.lock)):
             button = QPushButton(title)
             button.clicked.connect(fn)
             actions.addWidget(button)
@@ -273,24 +302,31 @@ class ArchivePage(QWidget):
             return
         if job.result is None:
             self.disarm()
-            self.status.setText("归档失败，自动归档已关闭。请检查移动盘、空间、口令、归档完整性和来源设备。")
+            self.status.setText("写入或恢复演练失败，自动归档已关闭。请检查移动盘、空间、口令、归档完整性和来源设备。")
+            return
+        if job.check_only:
+            self.status.setText(f"{datetime.now():%H:%M:%S}   只读恢复演练通过，校验 {job.result[0]} 行。本机库未改动。")
             return
         count,self.identity = job.result
         self.last_changes = job.changes
-        self.status.setText(f"{datetime.now():%H:%M:%S}   已归档，变更 {count} 条")
+        self.status.setText(f"{datetime.now():%H:%M:%S}   已归档，变更 {count} 条。恢复演练通过。")
 
     def restore(self):
         if self.busy():
             return
         self.disarm()
         if QMessageBox.question(self, "合并恢复", "归档活动将并入本机活动，同编号活动保留较长时段。"
-                                "同编号笔记和标签将由归档覆盖，其他本机数据保留。继续吗？") == QMessageBox.Yes:
+                                "同编号笔记和标签将由归档覆盖。恢复后会按本机各来源保留期清理。继续吗？",
+                                QMessageBox.Yes|QMessageBox.No,QMessageBox.No) == QMessageBox.Yes:
             self.run(True)
+
+    def check(self):
+        self.run(False,check_only=True)
 
     def save(self):
         self.run(False)
 
-    def run(self, restore):
+    def run(self, restore, check_only=False):
         if self.busy():
             self.status.setText("归档写入中，请等完成后再操作。")
             return
@@ -300,8 +336,9 @@ class ArchivePage(QWidget):
             return
         try:
             if not restore:
-                self.status.setText("正在加密并写入，请勿拔出设备。")
-                self.worker = Writer(self)
+                self.status.setText("正在只读恢复演练，本机库不会改变。" if check_only else
+                                    "正在写入并进行恢复演练，请勿拔出设备。")
+                self.worker = Writer(self,check_only)
                 self.worker.finished.connect(self.written)
                 self.worker.start()
                 return

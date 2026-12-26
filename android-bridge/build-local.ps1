@@ -16,7 +16,7 @@ if(!(Test-Path "$tools\aapt2.exe")){
     Push-Location $tools
     try {Invoke-BuildTool jar @("xf","aapt2.jar","aapt2.exe")} finally {Pop-Location}
 }
-$version='android:versionCode="7" android:versionName="1.6"'
+$version='android:versionCode="8" android:versionName="1.7"'
 $manifest=(Get-Content "$project\src\main\AndroidManifest.xml" -Raw -Encoding UTF8).Replace('<manifest ',('<manifest package="'+$pkg+'" '+$version+' '))
 [IO.File]::WriteAllText("$target\AndroidManifest.xml",$manifest)
 Invoke-BuildTool "$tools\aapt2.exe" @("link","-I","$tools\android.jar","--manifest","$target\AndroidManifest.xml","--min-sdk-version","$min","--target-sdk-version","34","-o","$target\unsigned.apk")

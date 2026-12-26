@@ -3,7 +3,9 @@ import json
 import sqlite3
 import uuid
 import memory
+import retention
 import hub
+from collection import ALL, EXCLUDE, SELECTED
 from datetime import datetime, timezone, timedelta
 
 
@@ -71,12 +73,8 @@ class Store:
                 self.db.execute("DELETE FROM activity_intervals")
 
     def prune(self, today, days):
-        cutoff = today - timedelta(days=days - 1)
         with self.db:
-            self.db.execute("DELETE FROM activity_intervals WHERE day<?", (cutoff.isoformat(),))
-            self.db.execute("DELETE FROM archive WHERE day<?", (cutoff.isoformat(),))
-            self.db.execute("DELETE FROM notes WHERE day<?", (cutoff.isoformat(),))
-            self.db.execute("DELETE FROM hub_events WHERE day<?", (cutoff.isoformat(),))
+            retention.prune(self.db, retention.limits(self, days), today)
 
     def events(self, day):
         return [dict(schema_version=1, source="windows.foreground", device_id=self.device,
@@ -91,6 +89,8 @@ class Tracker:
         self.app = None
         self.limit = 300
         self.allowed = set()
+        self.excluded = set()
+        self.mode = SELECTED
         self.floor = store.db.execute("SELECT COALESCE(MAX(end),0) FROM activity_intervals").fetchone()[0]
 
     def _open(self, app, t, off):
@@ -106,6 +106,15 @@ class Tracker:
         self.store.save(self.key, self.app, self.start, end, self.offset)
         self.floor = max(self.floor, end)
 
+    def accepts(self, app):
+        if not app:
+            return False
+        if self.mode == ALL:
+            return True
+        if self.mode == EXCLUDE:
+            return app not in self.excluded
+        return app in self.allowed
+
     def sample(self, now, tick, offset, app, idle=0):
         if now < self.floor:
             self.discard()
@@ -114,7 +123,7 @@ class Tracker:
             gap = tick - self.tick
             if not 0 <= gap <= 10 or abs(now - self.last - gap) > 1.5 or now < self.last:
                 self.discard()
-        if app not in self.allowed:
+        if not self.accepts(app):
             app = None
         end = now
         if idle >= self.limit:
