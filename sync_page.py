@@ -105,14 +105,18 @@ class SyncPage(QWidget):
         linked = sum(bool(d["last"]) for d in devices)
         live = self.listener is not None
         discovery = live and self.listener.udp is not None
-        lines = ["LifeTrace 1.6  /  Windows 联调报告",
+        history = self.core.history
+        lines = ["LifeTrace 1.7  /  Windows 联调报告",
                  "局域网接收  " + ("已开启" if live else "未开启"),
                  "设备发现  " + ("已开启" if discovery else "未开启"),
                  "录音原件  " + ("允许接收" if live and self.core.media.enabled else "未开启"),
                  f"已配对  手机 {len(devices)-watches}  ·  手表 {watches}  ·  有上报记录 {linked}",
                  "累计  "+"  ·  ".join(f"{label} {sum(d[k] for d in devices)}"
                      for label,k in (("新增","inserted"),("重复","duplicates"),("过期","expired"))),
-                 "", "下一步"]
+                 f"本次运行最近 {len(history)} 次异常或重试  ·  失败 {sum(t.status>=400 for t in history)}"
+                 f"  ·  重试或续传 {sum(t.retry for t in history)}"]
+        lines.extend(f"{t.channel}  ·  {t.status}  ·  {t.reason}" for t in list(history)[-5:])
+        lines.extend(["", "下一步"])
         if not live:
             lines.append("在可信的专用网络开启接收。锁屏、睡眠和退出会停止接收。")
         elif not discovery:
@@ -129,7 +133,7 @@ class SyncPage(QWidget):
 
     def show_diagnostics(self):
         dialog = QMessageBox(self)
-        dialog.setWindowTitle("联调报告  /  仅汇总当前配对，未测试实际网络")
+        dialog.setWindowTitle("联调报告  /  配对计数及本次运行异常，未测试实际网络")
         dialog.setTextFormat(Qt.PlainText)
         dialog.setText(self.diagnostic_report())
         copy = dialog.addButton("复制报告",QMessageBox.ActionRole)

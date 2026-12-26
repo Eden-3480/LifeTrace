@@ -12,6 +12,7 @@ import wave
 from mutagen.mp4 import MP4
 from mutagen import MutagenError
 import hub
+import retention
 from vault import atomic_write, protect
 
 BLOCK = 384 * 1024
@@ -111,9 +112,9 @@ class Media:
         used = {r[0] for r in self.store.db.execute("SELECT DISTINCT digest FROM media_links")}
         return [p for p in self.root.glob("*.ltclip") if CLIP.fullmatch(p.name) and p.stem not in used]
 
-    def valid_day(self, start):
+    def valid_day(self, start, source="audio"):
         today = date.today()
-        return today-timedelta(days=self.store.get("days",30)-1) <= start.date() <= today
+        return today-timedelta(days=retention.limits(self.store)[source]-1) <= start.date() <= today
 
     def request(self, action, device, data):
         if not self.enabled:

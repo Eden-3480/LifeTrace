@@ -20,6 +20,7 @@ import workspace
 import memory
 from hub_page import HubPage
 from sync_page import SyncPage
+from storage_page import StoragePage
 from home_page import HomePage
 from memory_page import MemoryPage
 from vault import Vault
@@ -129,7 +130,7 @@ class Window(QWidget):
         self.tracker = Tracker(store)
         self.recording = self.blocked = self.ready = False
         self.day = date.today()
-        self.setWindowTitle("LifeTrace   /   个人数据中心   1.6")
+        self.setWindowTitle("LifeTrace   /   个人数据中心   1.7")
         self.resize(1140,800)
         self.setMinimumSize(900,640)
         outer = QVBoxLayout(self)
@@ -138,7 +139,7 @@ class Window(QWidget):
         self.status = label("")
         self.toggle = button("", self.switch, "primary")
         self.icon_off, self.icon_on, self.icon_error = [icon(c) for c in ("#59718c","#0a987b","#bd3746")]
-        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.6"),None,self.status,self.toggle))
+        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.7"),None,self.status,self.toggle))
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs,1)
         page = self.activity_page = QWidget()
@@ -189,6 +190,8 @@ class Window(QWidget):
         self.tabs.addTab(self.archive_page,"加密归档")
         self.memory_page = MemoryPage(self)
         self.home = HomePage(self)
+        self.storage_page = StoragePage(self)
+        self.tabs.addTab(self.storage_page,"存储管理")
         self.tabs.insertTab(0,self.home,"首页")
         self.tabs.insertTab(1,self.memory_page,"AI 记忆")
         self.tabs.currentChanged.connect(self.change_page)
@@ -661,7 +664,7 @@ def main():
         root.mkdir(exist_ok=True)
         lock = QLockFile(str(root/"app.lock"))
         lock.setStaleLockTime(0)
-        if not lock.tryLock():
+        if not lock.tryLock(0):
             QMessageBox.information(None,"LifeTrace","已在运行或目录不可写，请检查系统托盘。")
             return 1
         store=Vault(root)

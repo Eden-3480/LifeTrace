@@ -18,6 +18,7 @@ import memory
 from memory_digest import DAILY, PERIOD, digest
 import recap
 from knowledge_page import KnowledgePage
+from entities_page import EntitiesPage
 import recording_review
 import windows
 
@@ -177,6 +178,9 @@ class MemoryPage(QWidget):
         tabs.addTab(daily, "每日总结")
         self.knowledge = KnowledgePage(window)
         tabs.addTab(self.knowledge, "记忆问答")
+        self.entities = EntitiesPage(window)
+        self.entities.changed.connect(self.knowledge.clear)
+        tabs.addTab(self.entities, "人物与项目")
         self.period = QWidget()
         tabs.addTab(self.period, "长期回顾")
         self.build_period()
@@ -385,7 +389,7 @@ class MemoryPage(QWidget):
         store = self.host.store
         if not 1 <= len(body) <= 100000 or "\0" in body:
             return "请输入 1 至 100000 字有效内容。"
-        if not self.media.valid_day(stamp):
+        if not self.media.valid_day(stamp,"notes"):
             return "日期超出保留期。"
         try:
             if not store.db.execute("SELECT 1 FROM notes WHERE day=? AND title=? AND body=?",
@@ -405,6 +409,7 @@ class MemoryPage(QWidget):
             self.report.document().setModified(False)
 
     def reload(self):
+        self.entities.reload()
         self.knowledge.valid()
         db = self.host.store.db
         if self.scanned == db.total_changes:
@@ -615,6 +620,7 @@ class MemoryPage(QWidget):
         return self.active is not None or (self.dialog is not None and self.dialog.job is not None)
 
     def stop(self):
+        self.entities.lock()
         self.knowledge.lock()
         self.scan.stop()
         self.tools = None

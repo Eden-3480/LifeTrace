@@ -31,7 +31,8 @@ ISO = re.compile(r"(?<!\d)(\d{4}-\d\d-\d\d)(?!\d)")
 REL = re.compile(r"前天|昨天|今天|上周|这周|本周|上个月|上月|这个月|本月|(?:最近|过去|近)(\d{1,4}|七|两|三十|十四|一|三|十)(天|周)")
 CONCEPT = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9][a-z0-9._-]*")
 FILL = re.compile(r"最近|比较|对比|这段时间|我们|帮我|查一下|查找|有关|关于|哪些|什么|多少|多久|什么时候|有没有|怎么样|做了|用了|事情|发生|进展|情况|相关|记录|总结|分别|一起|提到|以及|[的呢吗和跟我与了在有什么是]")
-LIMIT = 24
+LIMIT = 120
+SCAN_LIMIT = 200000
 
 
 def norm(text):
@@ -194,12 +195,13 @@ class Query:
             self.direct.update(t for t in tokens if t not in ("上","下","月","周","天","都","做","用"))
             self.any = not self.direct
 
-    def score(self,item):
+    def score(self,item,confirmed=()):
         if self.bills and item.expense is None or self.duration and not item.interval:
             return None
         entities = set(tags(item.title+"\n"+item.body)) if item.kind in ("notes","audio") else set()
         if item.project:
             entities.add("#"+item.project)
+        entities.update(confirmed)
         if not self.required.issubset({norm(e) for e in entities}):
             return None
         title = norm(SOURCES[item.kind]+" "+item.title)
@@ -240,6 +242,7 @@ class Result:
     hits: list
     pool: list
     query: Query
+    context: tuple = ()
 
     def answer(self):
         lines = []
@@ -267,22 +270,51 @@ class Result:
         return "\n".join(lines).rstrip()
 
 
-def search(db,question,sources,today=None,fallback=30):
+def associations(db):
+    import entities
+    return entities.index(db)
+
+
+def confirmed(snapshot,item):
+    if not snapshot:
+        return ()
+    import entities
+    return entities.confirmed(snapshot,item)
+
+
+def search(db,question,sources,today=None,fallback=30,context=()):
     if not question.strip() or not sources:
         raise ValueError("请填写问题并选择至少一个来源。")
-    ranges,plain = periods(question,today or date.today(),fallback)
+    today=today or date.today()
+    ranges,plain = periods(question,today,fallback)
+    if context:
+        if not REL.search(question) and not ISO.search(question):
+            for earlier in reversed(context):
+                if REL.search(earlier) or ISO.search(earlier):
+                    ranges=periods(earlier,today,fallback)[0]
+                    break
+        if not tags(plain):
+            for earlier in reversed(context):
+                if tags(earlier):
+                    plain=" ".join(marker(t) for t in tags(earlier))+" "+plain
+                    break
+            else:
+                # Carry an untagged topic forward for an elliptical follow-up.
+                if Query(plain).any or plain.strip("？? ") in ("然后呢","还有呢","之后呢"):
+                    plain=periods(context[-1],today,fallback)[1]
     query = Query(plain)
     groups = [Group(a.isoformat(),b.isoformat()) for a,b in ranges]
     scanned = 0
+    links=associations(db)
     for i,g in enumerate(groups):
         for kind in SOURCES:
             if kind not in sources:
                 continue
             for item in records(db,kind,(g.first,g.last)):
                 scanned += 1
-                if scanned>50000:
-                    raise ValueError("超过 5 万条记录，请缩短时段或减少来源。")
-                match = query.score(item)
+                if scanned>SCAN_LIMIT:
+                    raise ValueError("超过 20 万条记录，请缩短时段或减少来源。")
+                match = query.score(item,confirmed(links,item))
                 if match is None:
                     continue
                 score, entities, snippet = match
@@ -298,7 +330,7 @@ def search(db,question,sources,today=None,fallback=30):
                     if len(g.candidates)>LIMIT:
                         heapq.heappop(g.candidates)
     pool=[h for g in groups for _,h in sorted(g.candidates,reverse=True)[:LIMIT//len(groups)]]
-    return Result(question,groups,[h for h in pool if h.score],pool,query)
+    return Result(question,groups,[h for h in pool if h.score],pool,query,tuple(context))
 
 
 def rerank(vectors,pool,groups):
@@ -339,6 +371,49 @@ def cited(text,size):
     if not refs or max(refs)>size:
         raise ValueError()
     return refs
+
+
+NEGATIVE=re.compile(r"未能|未完成|不支持|不允许|没有|未通过|失败|取消|禁止|不能|否决|未确认|不同意|未使用|未采用")
+NUMBER=re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def verify(text,hits):
+    """Require an exact evidence span per claim; reject unsupported figures and obvious polarity changes."""
+    cited(text,len(hits))
+    quotes={}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        m=re.fullmatch(r"(.+?)\s*\[(\d+)\]\s*「([^「」]+)」[。. ]*",line.strip())
+        if not m or "[" in m[1] or "]" in m[1]:
+            raise ValueError("缺少逐条引文")
+        claim,idx,quote=m[1].strip(),int(m[2]),m[3].strip()
+        hit=hits[idx-1]
+        if not claim or len(quote)<4 or not (quote in hit.snippet or quote in hit.title):
+            raise ValueError("引文不存在")
+        if not set(NUMBER.findall(claim))<=set(NUMBER.findall(hit.day+" "+hit.stamp+" "+quote)):
+            raise ValueError("数字缺少依据")
+        if bool(NEGATIVE.search(claim))!=bool(NEGATIVE.search(quote)):
+            raise ValueError("结论可能相反")
+        quotes.setdefault(idx,quote)
+    return quotes
+
+
+def conflicts(hits):
+    """Surface opposing status words on records sharing an explicit project or person."""
+    seen={}
+    for i,h in enumerate(hits,1):
+        text=h.title+" "+h.snippet
+        for negative,positive in (("未完成","完成"),("未通过","通过"),("失败","成功"),("取消","确认")):
+            if negative not in text and positive not in text:
+                continue
+            for tag in h.entities:
+                key=(tag,negative)
+                polarity=negative in text
+                if key in seen and seen[key][0]!=polarity:
+                    return f"{tag} 的状态表述不同 [{seen[key][1]}] [{i}]，可能有进展或冲突，请按日期核对。"
+                seen[key]=(polarity,i)
+    return ""
 
 
 def example(today):

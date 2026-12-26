@@ -3,6 +3,7 @@ import json
 import sqlite3
 import uuid
 import memory
+import retention
 import hub
 from datetime import datetime, timezone, timedelta
 
@@ -71,12 +72,8 @@ class Store:
                 self.db.execute("DELETE FROM activity_intervals")
 
     def prune(self, today, days):
-        cutoff = today - timedelta(days=days - 1)
         with self.db:
-            self.db.execute("DELETE FROM activity_intervals WHERE day<?", (cutoff.isoformat(),))
-            self.db.execute("DELETE FROM archive WHERE day<?", (cutoff.isoformat(),))
-            self.db.execute("DELETE FROM notes WHERE day<?", (cutoff.isoformat(),))
-            self.db.execute("DELETE FROM hub_events WHERE day<?", (cutoff.isoformat(),))
+            retention.prune(self.db, retention.limits(self, days), today)
 
     def events(self, day):
         return [dict(schema_version=1, source="windows.foreground", device_id=self.device,

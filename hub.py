@@ -107,7 +107,7 @@ def stage(events,first,last,local_audio=False):
     for i,e in enumerate(events,1):
         try:
             row=validate(e,local_audio)
-            if row[1]<first:
+            if row[1] < (first[row[2]] if isinstance(first,dict) else first):
                 expired+=1
                 continue
             if row[1]>last:

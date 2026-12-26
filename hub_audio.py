@@ -65,29 +65,45 @@ def _duration(path):
     return ms
 
 
+def sidecar_text(path, ext):
+    """Read an adjacent transcript only for an explicitly selected local recording."""
+    if ext not in (".txt", ".srt"):
+        raise ValueError("无效的转写格式")
+    sidecar = path.with_suffix(ext)
+    if sidecar.is_symlink() or not sidecar.is_file():
+        return None
+    with sidecar.open("rb") as stream:
+        raw = stream.read(8000001)
+    if len(raw)>8000000:
+        raise ValueError("同名转写文件超过 8 MB，请分段后再导入")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030", errors="replace")
+
+
+def srt_transcript(body):
+    """Preserve the existing plain-text import, plus cue offsets for local verification."""
+    lines = body.splitlines()
+    text, cues, pos = [], [], 0
+    for index,line in enumerate(lines):
+        line = line.strip()
+        if _TIMING.match(line):
+            cues.append((pos,line.split("-->")[0].strip()))
+        elif line and not (line.isdigit() and index+1<len(lines) and _TIMING.match(lines[index+1])):
+            text.append(line)
+            pos += len(line)+1
+    return "\n".join(text), cues
+
+
 def _transcript(path):
-    for ext in (".txt", ".srt"):
-        sidecar = path.with_suffix(ext)
-        if sidecar.is_symlink() or not sidecar.is_file():
-            continue
-        if sidecar.stat().st_size>8000000:
-            raise ValueError("同名转写文件超过 8 MB，请分段后再导入")
-        raw = sidecar.read_bytes()
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            body = raw.decode("utf-16")
-        else:
-            try:
-                body = raw.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                body = raw.decode("gb18030", errors="replace")
-        if ext == ".txt":
-            return body.strip()
-        lines = body.splitlines()
-        return "\n".join(line.strip() for i, line in enumerate(lines)
-                         if line.strip() and not _TIMING.match(line)
-                         and not (line.strip().isdigit() and i + 1 < len(lines)
-                                  and _TIMING.match(lines[i + 1])))
-    return ""
+    body = sidecar_text(path,".txt")
+    if body is not None:
+        return body.strip()
+    body = sidecar_text(path,".srt")
+    return srt_transcript(body)[0] if body else ""
 
 
 def suggested_start(path: Path) -> datetime:
