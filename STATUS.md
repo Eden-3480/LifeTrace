@@ -1,0 +1,13 @@
+# LifeTrace 当前进度
+
+开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
+
+## 2026-12-26 · v1.6
+
+功能基线 [7e3364d](https://github.com/Eden-3480/LifeTrace/commit/7e3364d)。后续改动按实际合并记录核对。
+
+- Windows 已包含时间线、数据中心、加密归档、录音复盘、跨期回顾与带来源的记忆检索。见 [变更记录](CHANGELOG.md)。
+- 移动端支持配对和手动同步，后台模式与健康读取限制见 [手机说明](android-bridge/README.md)。手表录音、批量发送与续传见 [使用说明](README.md)。
+- 待验收或跟进：Windows 常规启动需独立于自检验证，当前基线的 Qt 锁调用存在兼容问题。局域网连接与重试需按网络环境复测。检索需评估同义问法、中文日期和高密度数据。详见 [路线图](ROADMAP.md)。
+
+更新规则：改变功能状态或验收结论的 PR 修改对应条目，注明版本、依据和实际验证范围。尚未合并的补丁写在关联任务中。避免写入私人数据或个人工作区路径。

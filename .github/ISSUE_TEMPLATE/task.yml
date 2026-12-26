@@ -1,0 +1,24 @@
+name: 协作任务
+description: 提出或认领一个可独立验收的任务
+body:
+  - type: markdown
+    attributes:
+      value: 请先查重。创建后按 HANDOFF.md 在评论认领并回读。只写脱敏信息。
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与验收条件
+      description: 缺陷请补充复现步骤和预期结果。
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 涉及模块、文件或接口
+      description: 列出可能与其他任务重叠的改动，范围待确认时注明。
+    validations:
+      required: true
+  - type: textarea
+    id: dependency
+    attributes:
+      label: 依赖、关联任务和测试条件
