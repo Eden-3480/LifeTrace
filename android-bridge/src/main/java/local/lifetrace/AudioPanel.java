@@ -15,7 +15,7 @@ import org.json.JSONObject;
 /** Only explicitly confirmed recordings in a foreground session. No background service or directory access. */
 public final class AudioPanel {
     private final Activity host;
-    private final Button send, stop;
+    private final Button send, stop, diagnose;
     private final TextView status;
     private volatile boolean active, cancelled, paused;
     private boolean busy;
@@ -31,6 +31,7 @@ public final class AudioPanel {
             discover=button(box,"发现并配对电脑",this::discover);
             forget=button(box,"解除手表配对",this::forget);
         }
+        diagnose=button(box,"检查电脑连接",this::diagnostics);
         send=button(box,watch?"发送所选录音至电脑":"选择录音发往电脑（可多选）",this::select);
         stop=button(box,"取消本次发送",() -> {
             cancelled=true;
@@ -58,6 +59,7 @@ public final class AudioPanel {
     public void pause() { active=false; if (busy) paused=true; }
     private void controls(boolean running) {
         busy=running;
+        diagnose.setEnabled(!running);
         send.setEnabled(!running && (!watch || watchFile!=null));
         stop.setEnabled(running);
         if (watch) {
@@ -98,6 +100,28 @@ public final class AudioPanel {
             String message=(total>0?"电脑已确认 "+confirmed+"/"+total+" 段。":"")+result;
             host.runOnUiThread(()->{ controls(false); status.setText(message); });
         },"Recording transfer").start();
+    }
+
+    private void diagnostics() {
+        run(db->{
+            String endpoint=db.endpoint();
+            if (endpoint==null) return "尚未配对，请先在电脑开启接收并配对";
+            String device=host.getPreferences(0).getString(watch?"watch_id":"device",null);
+            check();
+            try {
+                JSONObject data=new JSONObject(new Transport(endpoint).status(db.token(endpoint)));
+                check();
+                Boolean enabled=data.has("media_enabled") ? data.getBoolean("media_enabled") : null;
+                return Transport.diagnostics(device,data.getString("device"),enabled,
+                    data.optInt("retention_days",0),data.optLong("server_time",0),System.currentTimeMillis()/1000);
+            } catch (Transport.Failure e) {
+                return e.status==401 ? "配对已失效，请先核对电脑端的设备列表" : "电脑未能返回状态，请核对版本与接收开关";
+            } catch (javax.net.ssl.SSLException e) {
+                return "安全连接失败，请核对系统时间、电脑指纹和配对信息";
+            } catch (IOException e) {
+                return "无法连接，请检查同一局域网、电脑地址、接收开关与防火墙";
+            }
+        });
     }
 
     private void select() {

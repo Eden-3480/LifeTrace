@@ -129,7 +129,7 @@ class Window(QWidget):
         self.tracker = Tracker(store)
         self.recording = self.blocked = self.ready = False
         self.day = date.today()
-        self.setWindowTitle("LifeTrace   /   个人数据中心   1.4")
+        self.setWindowTitle("LifeTrace   /   个人数据中心   1.5")
         self.resize(1140,800)
         self.setMinimumSize(900,640)
         outer = QVBoxLayout(self)
@@ -138,7 +138,7 @@ class Window(QWidget):
         self.status = label("")
         self.toggle = button("", self.switch, "primary")
         self.icon_off, self.icon_on, self.icon_error = [icon(c) for c in ("#59718c","#0a987b","#bd3746")]
-        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.4"),None,self.status,self.toggle))
+        outer.addLayout(row(label("LifeTrace","brand"),label("个人数据中心   /   1.5"),None,self.status,self.toggle))
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs,1)
         page = self.activity_page = QWidget()
@@ -488,6 +488,7 @@ class Window(QWidget):
                 follow = self.selected()==self.day.isoformat()
                 self.day = today
                 self.calendar.setMaximumDate(QDate.currentDate())
+                self.memory_page.until.setMaximumDate(QDate.currentDate())
                 if follow:
                     self.calendar.setDate(QDate.currentDate())
                 self.load_config()
@@ -593,6 +594,12 @@ def main():
             window.home.mode.setChecked(True)
             window.home.reload()
             window.home.mode.setChecked(False)
+            period = window.memory_page
+            period.generate_period(True)
+            assert period.history.count()==5 and not period.store_period.isEnabled()
+            period.history.setCurrentRow(0)
+            assert "课程讨论" in period.evidence.toPlainText()
+            period.reset_period()
             window.checks["code.exe"].setChecked(True)
             window.save_config()
             for i in range(window.tabs.count()):
@@ -604,6 +611,7 @@ def main():
             assert sync.core.code and not sync.image.pixmap().isNull()
             sync.audio.setChecked(True)
             assert sync.core.media.enabled
+            assert "允许接收" in sync.diagnostic_report()
             sync.stop()
             assert not sync.core.media.enabled
             memory.note(window.store.db,"synthetic","test-only")

@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (QWidget, QDialog, QTabWidget, QDateEdit, QLineEdi
 import assistant_page as ai
 import hub
 import memory
-from memory_digest import DAILY, digest
+from memory_digest import DAILY, PERIOD, digest
+import recap
 import recording_review
 import windows
 
@@ -99,7 +100,7 @@ class SummaryDialog(QDialog):
         if not self.model.text().strip() or (self.key.isEnabled() and not self.key.text().strip()):
             self.status.setText("请填写模型名及云端服务所需的密钥。")
             return
-        query = "根据每日记录写一份简短复盘，分为要点、关键词、待办。保留时间依据，不要杜撰或推断因果。"
+        query = "根据所选时段的记录写一份简短复盘，分为要点、关键词、待办。保留日期与数据覆盖情况，区分本期和前期，不要杜撰或推断因果。"
         data = ai.payload(self.url, self.model.text().strip(), query, self.docs)
         raw = json.dumps(data, ensure_ascii=False, indent=2)
         self.pending = raw.encode()
@@ -134,7 +135,7 @@ class SummaryDialog(QDialog):
         suffix = "\n\n参考片段\n"+ai.numbered(self.docs)
         self.use.setEnabled(result.endswith(suffix))
         self.output.setPlainText(result.removesuffix(suffix))
-        self.status.setText("请核实模型内容。采用后将替换每日草稿，可继续编辑。" if self.use.isEnabled() else "未生成摘要，请检查设置后重试。")
+        self.status.setText("请核实模型内容。采用后将替换复盘草稿，可继续编辑。" if self.use.isEnabled() else "未生成摘要，请检查设置后重试。")
 
     def cancel_request(self):
         self.job = None
@@ -170,9 +171,12 @@ class MemoryPage(QWidget):
             QListWidget::item {padding:8px;border-radius:6px}
             QListWidget::item:selected {background:#def3ef;color:#11695e}
         """)
-        tabs = QTabWidget()
+        tabs = self.tabs = QTabWidget()
         daily, audio = QWidget(), QWidget()
         tabs.addTab(daily, "每日总结")
+        self.period = QWidget()
+        tabs.addTab(self.period, "长期回顾")
+        self.build_period()
         tabs.addTab(audio, "录音转写")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
@@ -218,6 +222,117 @@ class MemoryPage(QWidget):
         layout.addLayout(row(self.cancel, self.retry, None, self.save))
         self.draw()
 
+    def build_period(self):
+        layout = QVBoxLayout(self.period)
+        self.example_data = None
+        self.until = QDateEdit(QDate.currentDate())
+        self.until.setDisplayFormat("yyyy-MM-dd")
+        self.until.setMinimumDate(QDate(1971,1,1))
+        self.until.setMaximumDate(QDate.currentDate())
+        self.until.setCalendarPopup(True)
+        self.length = QComboBox()
+        for days in recap.WINDOWS:
+            self.length.addItem(f"{days} 天", days)
+        self.topic = QLineEdit()
+        self.topic.setMaxLength(64)
+        self.topic.setPlaceholderText("可选关键词，如项目、商户或转写片段")
+        self.topic.setClearButtonEnabled(True)
+        self.topic.returnPressed.connect(self.generate_period)
+        layout.addLayout(row(hint("截至"),self.until,self.length,self.topic,
+                             button("查看示例",lambda:self.generate_period(True)),
+                             button("生成回顾",self.generate_period,True)))
+        self.period_info = hint()
+        layout.addWidget(self.period_info)
+        panels = QHBoxLayout()
+        self.history = QListWidget()
+        self.history.setMinimumWidth(180)
+        self.history.currentItemChanged.connect(self.show_day)
+        self.history.itemClicked.connect(lambda _:self.pages.setCurrentIndex(1))
+        self.draft = QPlainTextEdit()
+        self.draft.setPlaceholderText("回顾一段时间里的活动、账单、健康、笔记和录音。\n选择左侧日期回查当天的匹配记录。")
+        self.evidence = QPlainTextEdit()
+        self.evidence.setReadOnly(True)
+        self.pages = QTabWidget()
+        self.pages.addTab(self.draft, "回顾草稿")
+        self.pages.addTab(self.evidence, "当日依据")
+        panels.addWidget(self.history,2)
+        panels.addWidget(self.pages,5)
+        layout.addLayout(panels,1)
+        self.polish = button("AI 摘要…", lambda:self.summarize(True))
+        self.store_period = button("保存回顾笔记",self.save_period)
+        layout.addLayout(row(hint("模型仅接收确认后的草稿，不附加当日依据。"),self.polish,self.store_period))
+        self.length.currentIndexChanged.connect(self.reset_period)
+        self.until.dateChanged.connect(self.reset_period)
+        self.topic.textChanged.connect(self.reset_period)
+        self.reset_period()
+
+    def reset_period(self,*_):
+        if self.example_data:
+            self.example_data.db.close()
+            self.example_data = None
+        self.history.clear()
+        self.evidence.clear()
+        self.draft.clear()
+        self.pages.setCurrentIndex(0)
+        self.pages.setTabText(1,"当日依据")
+        self.draft.setReadOnly(True)
+        self.polish.setEnabled(False)
+        self.store_period.setEnabled(False)
+        days = self.host.store.get("days",30)
+        self.period_info.setText(f"本机保留 {days} 天  ·  仅查已有数据，改动筛选会清空草稿。左侧日期可回查。")
+
+    def generate_period(self, example=False):
+        version = self.generation
+        if self.draft.document().isModified() and not self.host.confirm("重新生成","替换已编辑的回顾草稿？"):
+            return
+        if version != self.generation:
+            return
+        self.reset_period()
+        try:
+            end, length = self.until.date().toPython(), self.length.currentData()
+            if example:
+                self.example_data = recap.example(end,length)
+            result = recap.review((self.example_data or self.host.store).db,end,length,self.topic.text())
+        except ValueError:
+            self.period_info.setText("记录过多或日期无效，请缩短回顾范围。")
+            return
+        if not result.body:
+            self.period_info.setText("示例中无匹配记录，请清空关键词再试。" if example else
+                                     "这段时间没有匹配记录，请检查关键词、日期与保留期。")
+            return
+        for day,counts in result.days.items():
+            item = QListWidgetItem(f"{day}\n{sum(counts.values())} 条记录    ·    {len(counts)} 类")
+            item.setData(Qt.UserRole,day)
+            item.setToolTip("  ".join(f"{k} {v}" for k,v in counts.items()))
+            self.history.addItem(item)
+        self.draft.setPlainText(result.body)
+        if example:
+            self.period_info.setText("合成示例  ·  仅供回查，不能保存或发送。点击「生成回顾」查询个人库。")
+            return
+        self.draft.setReadOnly(False)
+        self.polish.setEnabled(True)
+        self.store_period.setEnabled(True)
+        self.period_info.setText(f"共 {len(result.days)} 天有记录  ·  左侧按日回查，每类最多 50 条。更改筛选会清空草稿。")
+
+    def show_day(self,item):
+        if item:
+            day = item.data(Qt.UserRole)
+            self.evidence.setPlainText(recap.details((self.example_data or self.host.store).db,day,self.topic.text()))
+            self.pages.setTabText(1,day+"  依据")
+            self.pages.setCurrentIndex(1)
+
+    def save_period(self):
+        if self.example_data:
+            return
+        day = self.until.text()
+        title = PERIOD + day + " · " + self.length.currentText()
+        if self.topic.text().strip():
+            title += " · " + self.topic.text().strip()
+        error = self.persist(title,self.draft.toPlainText().strip(),datetime.fromisoformat(day))
+        self.period_info.setText(error or "已按截止日保存，可在「屏幕记忆」查看和删除。")
+        if not error:
+            self.draft.document().setModified(False)
+
     def reset_daily(self):
         self.report.clear()
         self.ask.setEnabled(False)
@@ -242,16 +357,22 @@ class MemoryPage(QWidget):
         self.keep.setEnabled(True)
         self.notice.setText("本地汇总  ·  笔记、录音各取最近 100 条的前 4000 字，待办和摘录各最多 12 条。切换日期会清空草稿。")
 
-    def summarize(self):
-        body = self.report.toPlainText().strip()
+    def summarize(self, period=False):
+        if period and self.example_data:
+            return
+        report = self.draft if period else self.report
+        notice = self.period_info if period else self.notice
+        body = report.toPlainText().strip()
         if not 1 <= len(body) <= 100000:
-            self.notice.setText("请将草稿调整为 1 至 100000 字。")
+            notice.setText("请将草稿调整为 1 至 100000 字。")
             return
         dialog = self.dialog = SummaryDialog(self, body)
         if dialog.exec() and self.dialog is dialog:
-            self.report.setPlainText(dialog.output.toPlainText())
-            self.report.document().setModified(True)
-            self.notice.setText("AI 摘要  ·  请核对数字、人名和待办，再保存为笔记。")
+            report.setPlainText(dialog.output.toPlainText())
+            report.document().setModified(True)
+            if period:
+                self.pages.setCurrentIndex(0)
+            notice.setText("AI 摘要  ·  请核对数字、人名和待办，再保存为笔记。")
         dialog.cancel_request()
         dialog.key.clear()
         dialog.deleteLater()
@@ -510,3 +631,5 @@ class MemoryPage(QWidget):
         self.clips.clear()
         self.stop()
         self.reset_daily()
+        self.topic.clear()
+        self.reset_period()

@@ -105,6 +105,25 @@ class RecordingTransfer(unittest.TestCase):
         self.assertEqual(self.core.dispatch("POST","/api/v1/sync/events",b,{})[0],403)
         self.assertFalse(self.store.db.execute("SELECT * FROM hub_events").fetchall())
 
+    def test_authenticated_diagnostics_are_read_only(self):
+        watch = self.pair("w", watch=True)
+        for enabled in (False, True):
+            self.core.media.allow(enabled)
+            for token, device in [(watch, "w"), (self.auth, "test")]:
+                before = self.store.db.total_changes
+                code, data = self.core.dispatch("GET","/api/v1/sync/status",token,{})
+                self.assertEqual(code, 200)
+                self.assertEqual(data["device"], device)
+                self.assertIs(data["media_enabled"], enabled)
+                self.assertEqual(data["retention_days"], 30)
+                self.assertLess(abs(datetime.now().timestamp()-data["server_time"]), 10)
+                self.assertEqual(data["last"], "")
+                self.assertEqual(self.store.db.total_changes,before)
+                self.assertNotIn("owner", data)
+                self.assertNotIn("digest", data)
+        self.core.revoke("w")
+        self.assertEqual(self.core.dispatch("GET","/api/v1/sync/status",watch,{})[0],401)
+
     def test_watch_limit(self):
         self.assertEqual(len(self.core.issue(True)),10)
         for _ in range(5):

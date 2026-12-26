@@ -163,7 +163,10 @@ class SyncCore:
         if d.get("watch") and route not in ("devices/unpair", "sync/status"):
             return error(403, "recordings_only")
         if method == "GET" and route == "sync/status":
-            return 200, {k: d[k] for k in ("device", "name", "last", "inserted", "duplicates", "expired")}
+            result = {k: d[k] for k in ("device", "name", "last", "inserted", "duplicates", "expired")}
+            result.update(media_enabled=self.media.enabled, retention_days=self.store.get("days", 30),
+                          server_time=int(time.time()))
+            return 200, result
         if method == "GET" and route == "timeline":
             records = self.store.db.execute(
                 "SELECT payload FROM hub_events JOIN sync_receipts USING(uid) "

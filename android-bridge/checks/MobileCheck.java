@@ -7,6 +7,12 @@ import java.util.*;
 public class MobileCheck {
     static void check(boolean ok) { if (!ok) throw new AssertionError(); }
     public static void main(String[] args) throws Exception {
+        check(Transport.diagnostics("a","b",true,30,1,800).contains("不匹配"));
+        check(Transport.diagnostics("a","a",null,0,0,800).contains("旧版"));
+        check(Transport.diagnostics("a","a",false,30,1,800).contains("时钟"));
+        check(Transport.diagnostics("a","a",false,30,800,800).contains("勾选"));
+        check(Transport.diagnostics("a","a",true,90,800,800).contains("90 天"));
+        check(!Transport.diagnostics("a","a",true,30,800,1100).contains("时钟"));
         for (boolean selected : new boolean[]{false,true})
             for (boolean allowed : new boolean[]{false,true}) {
                 boolean enabled = selected && allowed;

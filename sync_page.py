@@ -87,7 +87,7 @@ class SyncPage(QWidget):
         layout.addWidget(card)
         self.count = label("")
         self.remove = button("撤销选中设备", self.revoke, "danger")
-        layout.addLayout(row(self.count, None, self.remove))
+        layout.addLayout(row(self.count, None, button("联调报告",self.show_diagnostics), self.remove))
         self.devices = table(["设备名称", "设备编号", "最近上报", "累计新增", "重复跳过", "过期跳过"])
         self.devices.setSelectionMode(QAbstractItemView.SingleSelection)
         self.devices.itemSelectionChanged.connect(self.selection)
@@ -97,6 +97,46 @@ class SyncPage(QWidget):
         self.generate.setEnabled(False)
         self.cancel()
         self.refresh()
+
+    def diagnostic_report(self):
+        """Only fixed labels, booleans and aggregate counters. No identifiers or endpoint details."""
+        devices = list(self.core.devices.values())
+        watches = sum(bool(d.get("watch")) for d in devices)
+        linked = sum(bool(d["last"]) for d in devices)
+        live = self.listener is not None
+        discovery = live and self.listener.udp is not None
+        lines = ["LifeTrace 1.5  /  Windows 联调报告",
+                 "局域网接收  " + ("已开启" if live else "未开启"),
+                 "设备发现  " + ("已开启" if discovery else "未开启"),
+                 "录音原件  " + ("允许接收" if live and self.core.media.enabled else "未开启"),
+                 f"已配对  手机 {len(devices)-watches}  ·  手表 {watches}  ·  有上报记录 {linked}",
+                 "累计  "+"  ·  ".join(f"{label} {sum(d[k] for d in devices)}"
+                     for label,k in (("新增","inserted"),("重复","duplicates"),("过期","expired"))),
+                 "", "下一步"]
+        if not live:
+            lines.append("在可信的专用网络开启接收。锁屏、睡眠和退出会停止接收。")
+        elif not discovery:
+            lines.append("手机可用配对串。手表发现需要检查 UDP 47832 和网络隔离。")
+        if not devices:
+            lines.append("先配对手机或手表。请勿转发配对串或数字码。")
+        else:
+            lines.append("在已配对设备点「检查电脑连接」。这一步不会上传记录。")
+        if live and not self.core.media.enabled:
+            lines.append("需要发送录音时，请单独勾选接收原件。")
+        if any(d["expired"] for d in devices):
+            lines.append("存在超出保留期的记录，请核对日期、系统时钟和保留天数。")
+        return "\n".join(lines)
+
+    def show_diagnostics(self):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("联调报告  /  仅汇总当前配对，未测试实际网络")
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(self.diagnostic_report())
+        copy = dialog.addButton("复制报告",QMessageBox.ActionRole)
+        dialog.addButton("关闭",QMessageBox.RejectRole)
+        dialog.exec()
+        if dialog.clickedButton() == copy:
+            QApplication.clipboard().setText(dialog.text())
 
     def allow_audio(self, enabled):
         try:

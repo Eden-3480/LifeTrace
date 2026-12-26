@@ -1,4 +1,4 @@
-# LifeTrace 1.4 架构
+# LifeTrace 1.5 架构
 
 手机与手表通过共享的 AudioPanel、MediaUpload 和 Transport 发送单段录音。Windows 端在 SyncCore 鉴权后调用 media_sync.Media，接收加密分片、校验摘要与时长，并将加密原件关联到中心事件。只在主动允许时接收。录音与手机使用记录的增量队列分开。
 
@@ -7,6 +7,8 @@ recording_review.Review 通过本地进程的标准输入传递解密后的音�
 Windows 桌面应用管理个人数据。手机仅在用户授权、启用接收和完成配对后，向选定电脑提交数据。离线使用时，采集、文件导入、查询与归档均可独立运行。
 
 首页由 home_page.py 汇总现有数据，示例模式共享数据中心的内存库。memory_digest.py 本地汇总，memory_page.py 管理转写子进程和会话草稿。只有保存后的笔记进入归档。手机 SyncService 限时运行，SyncSource 与前台共享读取与排队逻辑，SyncPolicy 限制后台范围。录音始终由前台主动发送。
+
+recap.py 在 SQLite 所属线程按日期查询两期原始记录，计算覆盖天数与分项汇总。每日和阶段笔记前缀用于排除已有总结。仅手动保存时写 notes。长期回顾的合成示例使用单独的内存 Store，禁止提交模型或保存。设备联调复用鉴权后的状态查询，Windows 仅从接收状态与配对计数构造诊断文字。
 
 ## 数据流
 

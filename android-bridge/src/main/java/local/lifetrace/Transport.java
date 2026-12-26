@@ -92,6 +92,18 @@ final class Transport {
         return request("sync/status",token,null);
     }
 
+    static String diagnostics(String expected, String device, Boolean audio, int days, long server, long now) {
+        if (expected == null || !expected.equals(device))
+            return "设备标识不匹配，请核对配对电脑";
+        String message = "电脑连接和配对正常";
+        if (audio == null) return message+"\n旧版未报告录音开关，请在电脑核对";
+        message += audio ? "\n电脑已允许接收录音" : "\n如需传录音，请在电脑勾选接收原件";
+        if (days > 0 && days <= 3650) message += "\n电脑保留最近 "+days+" 天";
+        if (server > 0 && (server < now-300 || server > now+300))
+            message += "\n两端时钟相差超过 5 分钟，请核对系统时间";
+        return message;
+    }
+
     private String request(String path,String token,byte[] bytes) throws IOException {
         if (bytes!=null && bytes.length > 1048576) throw new IOException("size");
         HttpsURLConnection c = (HttpsURLConnection)new URL("https://"+address+"/api/v1/"+path)

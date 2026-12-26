@@ -1,9 +1,15 @@
-# LifeTrace 手机同步与导出 · 1.4
+# LifeTrace 手机同步与导出 · 1.5
 
 需要 Android 14 或更新系统，且系统已提供 Health Connect。该工程使用 Android 原生 API，发行包提供调试 APK。源码不附 Gradle Wrapper 或 Android SDK。构建可用 JDK 17、Gradle 8.9、Android SDK Platform 34 和 Build Tools 34。在本目录运行 `gradle assembleDebug`，调试安装包输出到 `build/outputs/apk/debug/`。本次使用官方平台接口、AAPT2、D8 和 apksig 直接构建和校验 APK，未使用 Gradle 构建或真机验证。
 
 1. 在 OPPO 健康里允许向 Health Connect 写入所需类别。在 Health Connect 的数据浏览界面检查是否已有对应日期和来源的记录。手机上的连接开关不能证明每种数据都已写入。导出器读取所有已获准的来源。
 2. 安装并打开 LifeTrace 同步，选择愿意共享的健康权限。需要手机记录时，在使用情况访问权限里单独允许本应用。两类可独立使用。系统设置中可随时撤销。
+
+## 检查电脑连接
+
+手机与手表共用「检查电脑连接」按钮。显式点击后只请求本次配对的状态，不访问麦克风、健康记录或文件。未配对请先配对。看到旧版提示时在 Windows 手动核对录音开关。检查不改变同步队列，其他已启用的自动同步仍独立运行。
+
+1.5 已用 JDK 25 的 --release 17 和 Android 34 接口编译，AAPT2、D8 和 apksig 检查两个本地包。JVM 回环测试覆盖 HTTPS 状态查询和撤销，未连接实际设备或更改系统授权。真机测试请记录 Android / ROM 版本、应用授权情况。先关闭自动同步，依次检查电脑接收关闭、配对成功、切换录音开关、撤销配对。状态查询应不改变上传计数。不要截图配对串。
 
 ## 手动发送录音
 

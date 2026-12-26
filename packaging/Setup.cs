@@ -6,12 +6,12 @@ using System.Windows.Forms;
 using System.Runtime.InteropServices;
 
 [assembly: AssemblyTitle("LifeTrace Setup")]
-[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
 
 internal static class Setup {
     const string App = "LifeTrace.exe";
     const string Mark = "LifeTrace.installed";
-    const string Title = "LifeTrace 1.4";
+    const string Title = "LifeTrace 1.5";
 
     static void EnsureLocal(string path) {
         if ((File.Exists(path) || Directory.Exists(path)) &&

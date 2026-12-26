@@ -6,6 +6,7 @@ import hub
 import memory
 
 DAILY = "每日记忆 · "
+PERIOD = "阶段记忆 · "
 ACTION = re.compile(r"待办|需要|记得|提醒|计划|跟进|安排|请|明[天早]|下周|前完成|\[\s*\]|\btodo\b", re.I)
 SPLIT = re.compile(r"待办|需要|记得|提醒|计划|跟进|安排|完成|整理|今天|明天|下周|周[一二三四五六日]前|"
                    r"[的和与了在把将要请，。！？：、；\s]|[^\u4e00-\u9fffa-zA-Z0-9_]")
@@ -15,7 +16,8 @@ IGNORE = {"todo", "录音", "笔记", "wav", "m4a", "模拟逐字稿", "已经",
 def digest(db, day):
     rows = hub.timeline(db, day, day)
     notes = db.execute("""SELECT stamp,title,substr(body,1,4000) FROM notes
-        WHERE day=? AND title NOT LIKE ? ORDER BY stamp DESC LIMIT 100""", (day, DAILY+"%")).fetchall()
+        WHERE day=? AND title NOT LIKE ? AND title NOT LIKE ? ORDER BY stamp DESC LIMIT 100""",
+        (day, DAILY+"%", PERIOD+"%")).fetchall()
     if not rows and not notes:
         return ""
     counts = Counter(hub.NAMES[r["kind"]] for r in rows)

@@ -44,7 +44,9 @@ public class SyncProbe {
             {"v":1,"kind":"health","device":"%1$s","source":"health_connect","id":"demo-2","start":"%2$s","end":"%3$s","data":{"metric":"steps","unit":"count","value":42,"origin":"demo.local"}}]}
             """.formatted(device,now.minusSeconds(60),now);
         try {
-            check(t.status(token).contains(device));
+            String status = t.status(token);
+            check(status.contains(device) && status.contains("\"media_enabled\"")
+                    && status.contains("\"server_time\"") && status.contains("\"retention_days\""));
             for (String key : new String[]{"inserted","duplicates"}) {
                 String result = t.post("sync/events",token,body).replaceAll("\\s","");
                 check(result.contains("\"ok\":true") && result.contains("\""+key+"\":2"));
