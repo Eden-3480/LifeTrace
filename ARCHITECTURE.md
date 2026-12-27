@@ -1,4 +1,6 @@
-# LifeTrace 1.7.1 架构
+# LifeTrace 1.8 架构
+
+capture_health.py 读取本地前台时间段与会话状态，计算当日覆盖和七日趋势。运行标记只用于检测异常中断。migration.py 为关联归档构建恢复计划，写入前复核快照、期限与剩余空间。移动端 Transport 对可重复发送的操作限制重试次数。Windows 通过 SyncCore 区分配对设备与异常类别。
 
 手机与手表通过共享的 AudioPanel、MediaUpload 和 Transport 发送单段录音。Windows 端在 SyncCore 鉴权后调用 media_sync.Media，接收加密分片、校验摘要与时长，并将加密原件关联到中心事件。只在主动允许时接收。录音与手机使用记录的增量队列分开。
 

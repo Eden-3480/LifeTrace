@@ -79,12 +79,34 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.call("timeline", auth=self.pair())["events"], [])
         self.assertEqual(self.store.db.execute("SELECT count(*) FROM hub_events").fetchone()[0], 1)
 
+    def test_authenticated_delivery_feedback(self):
+        auth = self.pair()
+        self.pair("b")
+        data = dict(device="a",events=[self.event])
+        self.call("sync/events",data,auth[:-1],401)
+        self.assertFalse(self.core.feedback)
+        self.call("sync/events",{},auth,400)
+        self.assertIn("数据",self.core.advice("a"))
+        self.assertFalse(self.core.advice("b"))
+        self.call("sync/status",auth=auth)
+        self.assertTrue(self.core.advice("a"))
+        self.call("media/open",{},auth,403)
+        self.assertIn("接收",self.core.advice("a"))
+        self.call("sync/events",data,auth)
+        self.assertNotIn("数据",self.core.advice("a"))
+        self.assertIn("录音",self.core.advice("a"))
+        self.core.revoke("a")
+        self.assertFalse(self.core.feedback)
+
     def test_lost_ack(self):
         auth = self.pair()
         data = dict(device="a", events=[self.event])
         with patch.object(self.store, "flush", side_effect=OSError()):
             self.call("sync/events", data, auth, 503)
+        self.assertEqual(self.call("sync/status",auth=auth)["last"], "")
         self.assertEqual(self.call("sync/events", data, auth)["duplicates"], 1)
+        self.assertTrue(self.call("sync/status",auth=auth)["last"])
+        self.assertFalse(self.core.feedback)
 
     def test_vault_restart(self):
         with tempfile.TemporaryDirectory() as d:

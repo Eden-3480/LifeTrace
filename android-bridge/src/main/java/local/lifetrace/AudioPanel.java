@@ -15,7 +15,10 @@ import org.json.JSONObject;
 /** Only explicitly confirmed recordings in a foreground session. No background service or directory access. */
 public final class AudioPanel {
     private final Activity host;
-    private final Button send, stop, diagnose;
+    private final Button send, stop, diagnose, retry;
+    // User-approved batch only. Avoid persisting locations or tokens across sessions.
+    private volatile List<Item> pending=Collections.emptyList();
+    private String pairedWith;
     private final TextView status;
     private volatile boolean active, cancelled, paused;
     private boolean busy;
@@ -33,6 +36,7 @@ public final class AudioPanel {
         }
         diagnose=button(box,"检查电脑连接",this::diagnostics);
         send=button(box,watch?"发送所选录音至电脑":"选择录音发往电脑（可多选）",this::select);
+        retry=button(box,"继续未确认录音",this::retryPending);
         stop=button(box,"取消本次发送",() -> {
             cancelled=true;
             statusMessage("正在停止，请等待当前请求结束");
@@ -61,6 +65,9 @@ public final class AudioPanel {
         busy=running;
         diagnose.setEnabled(!running);
         send.setEnabled(!running && (!watch || watchFile!=null));
+        retry.setVisibility(pending.isEmpty()?android.view.View.GONE:android.view.View.VISIBLE);
+        retry.setEnabled(!running && !pending.isEmpty());
+        retry.setText("继续未确认录音（"+pending.size()+" 段）");
         stop.setEnabled(running);
         if (watch) {
             if (batch!=null) batch.setEnabled(!running && watchFile!=null);
@@ -97,7 +104,9 @@ public final class AudioPanel {
                 };
             } catch (IllegalArgumentException e) { result="仅支持非空 WAV / M4A，单个不超过 32 MiB"; }
             catch (Exception e) { result="无法读取或连接，请检查权限、网络及配对，重选同一文件可续传"; }
-            String message=(total>0?"电脑已确认 "+confirmed+"/"+total+" 段。":"")+result;
+            if (cancelled && total>0) pending=Collections.emptyList();
+            String message=(total>0?"电脑已确认 "+confirmed+"/"+total+" 段。":"")+result
+                +(pending.isEmpty()?"":"\n待确认 "+pending.size()+" 段，点击继续可重新核对");
             host.runOnUiThread(()->{ controls(false); status.setText(message); });
         },"Recording transfer").start();
     }
@@ -190,6 +199,36 @@ public final class AudioPanel {
             return "请核对接收电脑、大小和开始时间";
         });
     }
+    private static String identity(String token) {
+        return Transport.digest(token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+    private void retryPending() {
+        List<Item> items=pending;
+        if (items.isEmpty()) return;
+        run(db->{
+            String endpoint=db.endpoint();
+            if (endpoint==null || !identity(db.token(endpoint)).equals(pairedWith)) {
+                pending=Collections.emptyList();
+                return "配对已更改，请重新选择录音";
+            }
+            Transport server=new Transport(endpoint);
+            String token=db.token(endpoint);
+            for (Item item:items) {
+                check();
+                MediaUpload current=new MediaUpload(item.file.source,p->check());
+                if (!current.hash.equals(item.file.hash)) {
+                    pending=Collections.emptyList();
+                    return "录音已更改，请重新选择并核对";
+                }
+            }
+            check();
+            host.runOnUiThread(()->{
+                if (active && !paused && !cancelled && !host.isFinishing() && !host.isDestroyed())
+                    preview(endpoint,server,token,items);
+            });
+            return "请核对未确认的录音";
+        });
+    }
     private void preview(String endpoint,Transport server,String token,List<Item> items) {
         ScrollView scroll=new ScrollView(host);
         LinearLayout box=new LinearLayout(host);
@@ -199,7 +238,7 @@ public final class AudioPanel {
         long bytes=0;
         for (Item item:items) bytes+=item.file.size;
         TextView info=new TextView(host);
-        info.setText("到 "+server.address+"，共 "+bytes+" 字节\n仅发送已获同意的录音。请校正每段开始时间，未识别时默认为现在。");
+        info.setText("到 "+server.address+"，共 "+bytes+" 字节\n网络中断后最多重试两次。确认新批次会替换本页待传列表。仅发送已获同意的录音。请校正每段开始时间，未识别时默认为现在。");
         box.addView(info);
         List<EditText> inputs=new ArrayList<>();
         for (Item item:items) {
@@ -228,16 +267,26 @@ public final class AudioPanel {
             dialog.dismiss();
             run(db->{
                 if (!endpoint.equals(db.endpoint()) || !token.equals(db.token(endpoint))) return "配对已更改，请重新选择";
+                pairedWith=identity(token);
+                pending=new ArrayList<>(items);
                 total=items.size();
                 MediaUpload.serial(total,i->{
                     check();
                     Item item=items.get(i);
                     try {
-                        item.file.send(server,token,JSONObject.quote(item.title),item.stamp,p->{
+                        Transport.retry(()->{
                             check();
-                            if (p>=0) statusMessage("第 "+(i+1)+"/"+total+" 段 · "+(p==100?"正在校验":p+"%"));
-                        });
+                            if (!endpoint.equals(db.endpoint()) || !token.equals(db.token(endpoint)))
+                                throw new InterruptedException();
+                        },()->{
+                            item.file.send(server,token,JSONObject.quote(item.title),item.stamp,p->{
+                                check();
+                                if (p>=0) statusMessage("已确认 "+i+" · 待传 "+(total-i)+" · "+(p==100?"正在校验":p+"%"));
+                            });
+                            return true;
+                        },n->statusMessage("第 "+(i+1)+" 段连接中断，重新核对断点 "+n+"/2"));
                         confirmed++;
+                        pending=new ArrayList<>(items.subList(confirmed,total));
                     } catch (InterruptedException e) {
                         if (cancelled && active && !paused) item.file.cancel(server,token);
                         throw e;
@@ -295,6 +344,7 @@ public final class AudioPanel {
                     ok=true;
                 } catch (Exception ignored) {}
                 db.clear();
+                pending=Collections.emptyList();
                 return ok?"已解除配对":"手表已清除配对，请在电脑上撤销设备";
             })).show();
     }

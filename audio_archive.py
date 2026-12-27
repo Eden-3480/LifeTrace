@@ -33,11 +33,15 @@ def _aad(salt, digest):
     return CONTEXT + salt + bytes.fromhex(digest)
 
 
+class MissingRecording(ValueError):
+    """A required encrypted clip is absent or malformed."""
+
+
 def verify(disk, cipher, salt, rows, ids):
     """Authenticate the complete source before writing a single restored file."""
     index = _index(rows, ids)
     if set(index.values()) != {i for i, in disk.execute("SELECT i FROM clips")}:
-        raise ValueError("missing or extra recording")
+        raise MissingRecording("missing or extra recording")
     for digest,i in index.items():
         read(disk,cipher,salt,digest,i)
     return index
@@ -47,7 +51,7 @@ def read(disk,cipher,salt,digest,i):
     row = disk.execute("SELECT data FROM clips WHERE i=? AND length(data) BETWEEN 29 AND ?",
                        (i, MAX_SIZE+28)).fetchone()
     if not row:
-        raise ValueError("missing recording")
+        raise MissingRecording("missing recording")
     blob = row[0]
     raw = cipher.decrypt(blob[:12],blob[12:],_aad(salt,digest))
     if hashlib.sha256(raw).hexdigest() != digest:
@@ -98,7 +102,21 @@ def restore(store,disk,cipher,salt,current,incoming,index,merge):
             raw = read(disk,cipher,salt,digest,index[digest])
             atomic_write(path,protect(raw))
             staged.append((path,target))
+        installed=[]
         def install():
             for path,target in staged:
+                saved=None
+                if target.exists():
+                    saved=path.with_suffix(".previous")
+                    os.replace(target,saved)
+                installed.append((target,saved))
                 os.replace(path,target)
-        return merge(store.db,current,rows,install)
+        try:
+            return merge(store.db,current,rows,install)
+        except Exception:
+            for target,saved in reversed(installed):
+                if saved is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(saved,target)
+            raise

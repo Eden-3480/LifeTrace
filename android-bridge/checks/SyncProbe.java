@@ -62,8 +62,18 @@ public class SyncProbe {
                     throw new AssertionError();
                 } catch (InterruptedException expected) {}
                 boolean[] resumed={false};
-                upload.send(t,token,title,start,p->{ if(p>0 && p<100) resumed[0]=true; });
-                check(resumed[0]);
+                int[] attempts={0};
+                Transport.retry(()->{},()->{
+                    attempts[0]++;
+                    upload.send(t,token,title,start,p->{
+                        if(p>0 && p<100) resumed[0]=true;
+                        if(attempts[0]==2 && p>0) throw new AssertionError();
+                    });
+                    // Simulate a lost finish acknowledgement after Windows committed the WAV.
+                    if (attempts[0]==1) throw new java.net.SocketTimeoutException();
+                    return true;
+                },n->{},ms->{});
+                check(resumed[0] && attempts[0]==2);
                 upload.send(t,token,title,start,p->{ if(p>0) throw new AssertionError(); });
                 System.out.println("media resumed and deduplicated");
             }

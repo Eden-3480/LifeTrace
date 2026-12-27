@@ -31,6 +31,7 @@ class IndexDialog(QDialog):
         self.timer.timeout.connect(self.poll)
         self.parts=[]
         self.out=None
+        self.scanner=None
         layout=QVBoxLayout(self)
         self.info=QLabel()
         self.info.setTextFormat(Qt.PlainText)
@@ -47,9 +48,12 @@ class IndexDialog(QDialog):
             d.dateChanged.connect(self.reset)
             self.dates.append(d)
             bar.addWidget(d)
-        self.plan=QPushButton("预览新增分段")
+        self.plan=QPushButton("检查覆盖并预览")
         self.plan.clicked.connect(self.prepare)
         bar.addWidget(self.plan)
+        self.coverage=QLabel()
+        self.coverage.setWordWrap(True)
+        layout.addWidget(self.coverage)
         self.batches=QComboBox()
         self.batches.currentIndexChanged.connect(self.preview)
         layout.addWidget(self.batches)
@@ -65,6 +69,9 @@ class IndexDialog(QDialog):
         self.purge.clicked.connect(self.erase)
         buttons.addWidget(self.purge)
         buttons.addStretch()
+        self.cancel=QPushButton("取消更新")
+        self.cancel.clicked.connect(self.cancel_work)
+        buttons.addWidget(self.cancel)
         cancel=QPushButton("关闭并停止")
         cancel.clicked.connect(self.reject)
         buttons.addWidget(cancel)
@@ -76,6 +83,11 @@ class IndexDialog(QDialog):
 
     def reset(self,*args):
         self.timer.stop()
+        if self.scanner is not None:
+            self.scanner.close()
+            self.scanner=None
+        self.cancel.setEnabled(False)
+        self.coverage.clear()
         self.out=None
         self.offset=0
         self.parts=[]
@@ -89,20 +101,36 @@ class IndexDialog(QDialog):
         for w in [*self.dates,self.plan,self.purge]:
             w.setEnabled(True)
 
+    def cancel_work(self):
+        n=self.offset
+        self.reset()
+        self.status.setText(f"已取消，保留本次完成的 {n} 段。在途请求无法撤回，返回结果将被放弃。")
+
     def prepare(self):
         self.reset()
+        self.scanner=ix.scan(self.store.db,self.sources,*(d.text() for d in self.dates))
+        self.cancel.setEnabled(True)
+        for w in [*self.dates,self.plan,self.purge]:
+            w.setEnabled(False)
+        self.advance()
+
+    def advance(self):
         try:
-            room=ix.MAX_CHUNKS-ix.count(self.store.db)
-            if room<=0:
-                self.status.setText("索引已满，请清理后按需要的范围重建。")
+            report=next(self.scanner)
+            if not report.complete:
+                self.status.setText(f"正在检查覆盖，已扫描 {report.records:,} 条。此步骤不会发送数据。")
+                self.timer.start(5)
                 return
-            self.parts=ix.plan(self.store.db,self.sources,*(d.text() for d in self.dates),limit=min(512,room))
+            self.reset()
+            self.coverage.setText(report.summary())
+            self.parts=report.pending
             for i in range(0,len(self.parts),ix.BATCH):
                 self.batches.addItem(f"预览第 {i//ix.BATCH+1} 批    ·    分段 {i+1} – {min(i+ix.BATCH,len(self.parts))}")
             self.go.setEnabled(bool(self.parts))
             self.status.setText(f"将发送 {len(self.parts)} 段。请从下拉框逐批核对完整请求。" if self.parts else
-                                "范围内没有需要更新的记录。")
+                                ("索引已满。" if report.total>report.indexed else "范围内没有需要更新的记录。"))
         except (ValueError,sqlite3.Error):
+            self.reset()
             self.status.setText("请检查日期、来源和本机库。")
 
     def raw(self,offset):
@@ -115,6 +143,7 @@ class IndexDialog(QDialog):
     def start(self):
         if not self.parts or self.out is not None:
             return
+        self.cancel.setEnabled(True)
         for w in [*self.dates,self.go,self.plan,self.purge]:
             w.setEnabled(False)
         self.dispatch()
@@ -139,6 +168,12 @@ class IndexDialog(QDialog):
         self.timer.start(120)
 
     def poll(self):
+        if self.scanner is not None:
+            if not windows.unlocked():
+                self.reject()
+                return
+            self.advance()
+            return
         if self.out is None:
             return
         try:
@@ -178,8 +213,5 @@ class IndexDialog(QDialog):
             self.status.setText("清理未能保存，请检查磁盘。")
 
     def done(self,result):
-        self.timer.stop()
-        self.out=None
-        self.parts=[]
-        self.content.clear()
+        self.reset()
         super().done(result)

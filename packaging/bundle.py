@@ -15,13 +15,13 @@ def digest(path):
 
 def package(android):
     suffix="Windows-Android" if android else "Windows-x64"
-    output=OUT/f"LifeTrace-v1.7.1-{suffix}.zip"
+    output=OUT/f"LifeTrace-v1.8-{suffix}.zip"
     members={name: OUT/name for name in ["LifeTrace.exe","LifeTrace-Setup.exe"]}
     if android:
         for name in ("LifeTrace-Bridge-debug.apk","LifeTrace-Watch-debug.apk"):
             members[name]=OUT/name
     for name in ("README.md","CHANGELOG.md","API.md","DATABASE.md","ARCHITECTURE.md","ROADMAP.md",
-                 "memory_guide.md","entities_guide.md","storage_guide.md","audio_evidence.md","audio.md","数据中心接入与联调.md","adapters.md","android-bridge/README.md",
+                 "memory_guide.md","capture_guide.md","migration_guide.md","recall_guide.md","entities_guide.md","storage_guide.md","audio_evidence.md","audio.md","数据中心接入与联调.md","adapters.md","android-bridge/README.md",
                  "examples/windows-activity.v1.jsonl","examples/hub/events.jsonl","examples/hub/phone.csv",
                  "examples/hub/health.csv","packaging/prepare-speech.ps1","packaging/先读我.md"):
         members[name.removeprefix("packaging/")]=ROOT/name

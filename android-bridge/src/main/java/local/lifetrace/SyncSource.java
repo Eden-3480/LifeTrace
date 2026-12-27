@@ -76,9 +76,11 @@ final class SyncSource {
         }
     }
 
+    static final class Unavailable extends Exception {}
     <T extends Record> void read(Sink out, Class<T> type, Instant begin, Instant end)
             throws Exception {
         HealthConnectManager manager = context.getSystemService(HealthConnectManager.class);
+        if (manager==null) throw new Unavailable();
         long token = -1;
         do {
             if (!active.getAsBoolean()) throw new InterruptedException();

@@ -89,7 +89,7 @@ public final class SyncService extends Service {
                     if (keys.stream().noneMatch(k->prefs.getBoolean(k,false) && source.granted(k))) {
                         end=true;
                         result="已无授权项目，后台同步已停止";
-                    } else SyncPanel.sync(db,source,prefs,keys,true);
+                    } else SyncPanel.sync(db,source,prefs,keys,true,n->{});
                 } catch (Transport.Failure e) {
                     if (e.status!=401) throw e;
                     db.clear();

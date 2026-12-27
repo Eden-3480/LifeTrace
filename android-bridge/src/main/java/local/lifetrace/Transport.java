@@ -84,6 +84,35 @@ final class Transport {
         Failure(int status) { super("HTTP "+status); this.status = status; }
     }
 
+    interface Guard { void check() throws Exception; }
+    interface Work<T> { T run() throws Exception; }
+    interface Pause { void sleep(long millis) throws InterruptedException; }
+    interface RetryNotice { void show(int attempt); }
+
+    // Retry only idempotent operations. Media restarts at /open to recover a lost ACK.
+    static <T> T retry(Guard allowed, Work<T> work, RetryNotice notice) throws Exception {
+        return retry(allowed,work,notice,Thread::sleep);
+    }
+    static <T> T retry(Guard allowed, Work<T> work, RetryNotice notice, Pause pause) throws Exception {
+        for (int attempt=0;;attempt++) {
+            allowed.check();
+            try { return work.run(); }
+            catch (IOException e) {
+                boolean transientError = e instanceof SocketTimeoutException || e instanceof SocketException
+                    || e instanceof UnknownHostException || e instanceof NetworkEOF
+                    || (e instanceof Failure http && (http.status==408 || http.status==502
+                                                  || http.status==503 || http.status==504));
+                if (attempt>=2 || !transientError) throw e;
+                notice.show(attempt+1);
+                for (int i=0;i<(attempt==0?4:12);i++) {
+                    allowed.check();
+                    pause.sleep(250);
+                }
+            }
+        }
+    }
+    private static final class NetworkEOF extends IOException {}
+
     String post(String path,String token,String body) throws IOException {
         return request(path,token,body.getBytes(StandardCharsets.UTF_8));
     }
@@ -140,6 +169,8 @@ final class Transport {
                 }
                 return out.toString("UTF-8");
             }
+        } catch (EOFException e) {
+            throw new NetworkEOF();
         } finally { c.disconnect(); }
     }
 }

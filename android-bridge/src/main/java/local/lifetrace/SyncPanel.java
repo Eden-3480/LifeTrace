@@ -22,7 +22,7 @@ final class SyncPanel {
     private final TextView state;
     private final Button find,pair,now,forget,background;
     private final TextView backgroundState;
-    private volatile boolean active;
+    private volatile boolean active,stopped;
     private String target;
     private boolean busy,paired,initializing=true;
     private final Runnable tick = () -> { if (active && !busy && paired && enabled()) start(this::sync); };
@@ -50,7 +50,7 @@ final class SyncPanel {
         if ("后台同步已开启".equals(message)) message="上次后台同步已结束";
         backgroundState.setText(SyncService.running()?"后台同步中 · 新健康记录需前台读取":message);
     }
-    void pause() { prefs.unregisterOnSharedPreferenceChangeListener(changes); active=false; handler.removeCallbacks(tick); }
+    void pause() { stopped=true; prefs.unregisterOnSharedPreferenceChangeListener(changes); active=false; handler.removeCallbacks(tick); }
 
     private Button button(LinearLayout box,String label,Runnable action) {
         Button b = new Button(main);
@@ -105,6 +105,13 @@ final class SyncPanel {
         });
         box.addView(auto);
         now = button(box,"立即同步勾选项",() -> start(this::sync));
+        button(box,"停止事件同步和自动重试",()->{
+            stopped=true;
+            auto.setChecked(false);
+            SyncService.stop();
+            handler.removeCallbacks(tick);
+            showStop();
+        });
         background = button(box,"开启 1 小时后台同步",this::offerBackground);
         button(box,"停止后台同步",()->SyncService.stop());
         backgroundState=new TextView(main);
@@ -116,6 +123,10 @@ final class SyncPanel {
             new android.app.AlertDialog.Builder(main).setMessage("清除待发事件和配对信息？已导入电脑的记录会保留。")
                 .setPositiveButton("解除",(d,w) -> { SyncService.stop(); start(this::disconnect); }).setNegativeButton("取消",null).show());
         start(db -> prefs.getString("last",""));
+    }
+
+    private void showStop() {
+        state.setText("自动同步已关闭，等待在途请求结束。未确认的事件保留在队列。");
     }
 
     private void offerBackground() {
@@ -159,6 +170,7 @@ final class SyncPanel {
 
     private void start(Job task) {
         if (busy) return;
+        stopped=false;
         busy=true;
         controls();
         handler.removeCallbacks(tick);
@@ -182,7 +194,7 @@ final class SyncPanel {
                     };
                 } catch (SSLException e) { message = "证书或安全连接异常，已停止发送，请核对电脑"; }
                 catch (IOException e) { message = "连接中断或未发现电脑，请检查网络和接收服务后重试"; }
-                catch (InterruptedException e) { message = "已暂停，回到前台可续传"; }
+                catch (InterruptedException e) { message = "已停止或权限已变更，未确认的事件保留在队列"; }
                 catch (Exception e) { message = "操作未完成，请检查授权与存储后重试 "+e.getClass().getSimpleName(); }
                 String endpoint = db.endpoint();
                 if (endpoint!=null) {
@@ -242,41 +254,67 @@ final class SyncPanel {
     }
 
     private String sync(SyncStore db) throws Exception {
-        return sync(db,new SyncSource(main,device,()->active),prefs,choices.keySet(),false);
+        return sync(db,new SyncSource(main,device,()->active && !stopped),prefs,choices.keySet(),false,
+            n->handler.post(()->{ if (active && !stopped) state.setText("连接暂时中断 · 正在重试 "+n+"/2"); }));
     }
 
-    static String sync(SyncStore db,SyncSource source,SharedPreferences prefs,Collection<String> keys,boolean background) throws Exception {
+    private static String label(String key) {
+        return switch (key) {
+            case "STEPS" -> "步数";
+            case "ACTIVE_CALORIES_BURNED" -> "活动热量";
+            case "SLEEP" -> "睡眠";
+            case "EXERCISE" -> "运动";
+            case "HEART_RATE" -> "心率";
+            case "OXYGEN_SATURATION" -> "血氧";
+            default -> "应用使用";
+        };
+    }
+
+    static String sync(SyncStore db,SyncSource source,SharedPreferences prefs,Collection<String> keys,
+                       boolean background,Transport.RetryNotice retry) throws Exception {
         String device=source.device;
         String endpoint = db.endpoint();
         if (endpoint==null) return "请重新配对";
         Transport t = new Transport(endpoint);
         String token = db.token(endpoint);
         List<String> categories = new ArrayList<>();
-        int skipped=0, failed=0;
+        List<String> skipped=new ArrayList<>(), failed=new ArrayList<>(), empty=new ArrayList<>();
         for (String key : keys) {
             if (!source.active.getAsBoolean()) throw new InterruptedException();
             if (!prefs.getBoolean(key,false)) continue;
             SyncPolicy policy=SyncPolicy.mode(key,prefs.getBoolean(key,false),source.granted(key),background);
-            if (policy==SyncPolicy.SKIP) { skipped++; continue; }
+            if (policy==SyncPolicy.SKIP) { skipped.add(label(key)); continue; }
             categories.add(key);
             if (policy==SyncPolicy.RETRY) continue;
             SyncStore.Batch batch = db.new Batch(key,device);
+            boolean[] any={false};
             try {
                 source.collect(key,event -> {
+                    any[0]=true;
                     if (!source.active.getAsBoolean()) throw new InterruptedException();
                     batch.add(event);
                 });
-            } catch (ExecutionException | TimeoutException | SecurityException e) {
-                failed++;
+                if (!any[0]) empty.add(label(key));
+            } catch (ExecutionException | TimeoutException | SecurityException | SyncSource.Unavailable e) {
+                failed.add(label(key));
             }
             batch.flush();
         }
-        if (background && categories.isEmpty()) return "没有已授权并勾选的项目";
+        String read = (skipped.isEmpty()?"":"\n未授权 · "+String.join("、",skipped))
+            +(failed.isEmpty()?"":"\n读取失败 · "+String.join("、",failed)+"，检查系统服务与权限")
+            +(empty.isEmpty()?"":"\n近 7 天读取为空 · "+String.join("、",empty)+"，请核对时间范围与来源写入");
+        if (categories.isEmpty()) return "没有已授权并勾选的项目"+read;
+        Transport.Guard active=()->{
+            if (!source.active.getAsBoolean()) throw new InterruptedException();
+        };
         int[] counts = new int[3];
         for (String key : categories) {
             db.drain(key,body -> {
-                if (!source.active.getAsBoolean() || !source.granted(key) || !prefs.getBoolean(key,false)) throw new InterruptedException();
-                JSONObject reply = new JSONObject(t.post("sync/events",token,body));
+                String response=Transport.retry(()->{
+                    active.check();
+                    if (!source.granted(key) || !prefs.getBoolean(key,false)) throw new InterruptedException();
+                },()->t.post("sync/events",token,body),retry);
+                JSONObject reply = new JSONObject(response);
                 if (!reply.getBoolean("ok")) throw new IOException();
                 int n = reply.getInt("inserted"), d = reply.getInt("duplicates"), x = reply.getInt("expired");
                 if (n<0 || d<0 || x<0 || n+d+x!=new JSONObject(body).getJSONArray("events").length())
@@ -286,13 +324,12 @@ final class SyncPanel {
         }
         if (counts[0]+counts[1]+counts[2]==0) {
             if (!source.active.getAsBoolean()) throw new InterruptedException();
-            if (!device.equals(new JSONObject(t.status(token)).getString("device"))) throw new IOException();
+            String response=Transport.retry(active,()->t.status(token),retry);
+            if (!device.equals(new JSONObject(response).getString("device"))) throw new IOException();
         }
-        if (categories.isEmpty()) return "电脑在线，请勾选并授权要同步的项目";
         String result = (background?"后台 · ":"")+LocalDateTime.now().withNano(0)+" 检查完成\n新增 "+counts[0]+" · 重复 "+counts[1]
-            +" · 过期 "+counts[2]+" · 未授权跳过 "+skipped+" 项"
-            +(failed>0 ? " · 读取失败 "+failed+" 项，请检查系统授权与数据来源后重试" : "");
+            +" · 过期 "+counts[2]+" · 已确认 "+(counts[0]+counts[1]+counts[2])+" 条";
         prefs.edit().putString("last",result).apply();
-        return result;
+        return result+read;
     }
 }

@@ -88,10 +88,13 @@ class SyncPage(QWidget):
         self.count = label("")
         self.remove = button("撤销选中设备", self.revoke, "danger")
         layout.addLayout(row(self.count, None, button("联调报告",self.show_diagnostics), self.remove))
-        self.devices = table(["设备名称", "设备编号", "最近上报", "累计新增", "重复跳过", "过期跳过"])
+        self.devices = table(["设备名称", "设备编号", "最近确认", "累计新增", "重复跳过", "过期跳过", "本次异常"])
         self.devices.setSelectionMode(QAbstractItemView.SingleSelection)
         self.devices.itemSelectionChanged.connect(self.selection)
         layout.addWidget(self.devices, 1)
+        self.hint = label("")
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.generate.setEnabled(False)
@@ -106,7 +109,7 @@ class SyncPage(QWidget):
         live = self.listener is not None
         discovery = live and self.listener.udp is not None
         history = self.core.history
-        lines = ["LifeTrace 1.7.1  /  Windows 联调报告",
+        lines = ["LifeTrace 1.8  /  Windows 联调报告",
                  "局域网接收  " + ("已开启" if live else "未开启"),
                  "设备发现  " + ("已开启" if discovery else "未开启"),
                  "录音原件  " + ("允许接收" if live and self.core.media.enabled else "未开启"),
@@ -262,19 +265,31 @@ class SyncPage(QWidget):
                 self.window.hub.reload()
 
     def selection(self):
-        self.remove.setEnabled(bool(self.devices.selectedItems()))
+        index = self.devices.currentRow()
+        chosen = bool(self.devices.selectedItems()) and 0 <= index < len(self.ids)
+        self.remove.setEnabled(chosen)
+        hint = "选择设备查看待处理问题。仅显示本次运行已收到的请求。"
+        if chosen:
+            hint = self.core.advice(self.ids[index]) or "本次运行没有待处理的上传错误。离线队列请在设备端查看。"
+        self.hint.setText(hint)
 
     def refresh(self):
         self.version = self.core.version
+        index = self.devices.currentRow()
+        previous = self.ids[index] if self.devices.selectedItems() and 0 <= index < len(self.ids) else None
         self.ids = list(self.core.devices)
         cells = []
         for key in self.ids:
             d = self.core.devices[key]
             last = datetime.fromisoformat(d["last"]).astimezone().strftime("%m-%d %H:%M:%S") if d["last"] else "等待同步"
-            cells.append((d["name"], key, last, d["inserted"], d["duplicates"], d["expired"]))
+            cells.append((d["name"], key, last, d["inserted"], d["duplicates"], d["expired"],
+                          "需处理" if self.core.advice(key) else "—"))
         self.fill(self.devices, cells)
         for i, key in enumerate(self.ids):
             self.devices.item(i, 1).setToolTip(key)
+            self.devices.item(i, 6).setToolTip(self.core.advice(key))
+        if previous in self.ids:
+            self.devices.selectRow(self.ids.index(previous))
         self.count.setText(f"已配对 {len(cells)} 台   ·   撤销会立即阻止后续上传，保留已导入的记录。")
         self.selection()
 

@@ -101,6 +101,7 @@ class SyncCore:
         self.version = 0
         self.history = deque(maxlen=50)
         self._failures = deque(maxlen=50)
+        self.feedback = {}  # Last unresolved upload problem by authenticated device and channel.
 
     def issue(self, watch=False):
         self.watch = watch
@@ -119,8 +120,20 @@ class SyncCore:
         self.store.flush()
         self.version += 1
 
+    def _confirm(self,device):
+        # A failed durable write must not appear as the last confirmed upload.
+        previous = device["last"]
+        device["last"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        try:
+            self.save()
+        except (OSError,sqlite3.Error):
+            device["last"] = previous
+            self.store.set(sync_devices=self.devices)
+            raise
+
     def revoke(self, device):
         entry = self.devices.pop(device)
+        self.feedback.pop(device,None)
         with self.store.db as db:
             db.execute("DELETE FROM sync_receipts WHERE owner=?", (entry["owner"],))
         self.save()
@@ -165,11 +178,43 @@ class SyncCore:
         self._trace(method,path,auth,data,*result)
         return result
 
+    def advice(self,device):
+        return "   ·   ".join(self.feedback.get(device,{}).values())
+
+    def _delivery(self,auth,channel,status,answer):
+        if status==401:
+            return
+        device = self._authorized(auth)
+        if not device:
+            return
+        key = device["device"]
+        if status>=400:
+            hint = {403:"检查接收开关和设备权限",409:"核对设备和原记录，勿更改发送时间",
+                    413:"减小文件或批次",415:"选择 WAV 或 M4A",422:"核对原件",
+                    503:"检查磁盘，稍后重试",507:"释放空间后重试"}.get(status,"核对来源、日期和版本")
+            if answer.get("error")=="outside_retention":
+                hint = "核对录音日期和保留期"
+            stamp = datetime.now().strftime("%H:%M")
+            self.feedback.setdefault(key,{})[channel] = f"{stamp} {channel} {status} · {hint}"
+            self.version += 1
+        elif channel=="数据" or answer.get("done"):
+            if self.feedback.get(key,{}).pop(channel,None):
+                self.version += 1
+                if not self.feedback[key]:
+                    del self.feedback[key]
+
+    def _authorized(self,auth):
+        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", auth)
+        digest = hashlib.sha256(match[1].encode()).hexdigest() if match else ""
+        return next((d for d in self.devices.values() if hmac.compare_digest(d["digest"], digest)), None)
+
     def _trace(self,method,path,auth,data,status,answer):
         """Bounded, in-memory history. Never keep raw input, endpoint or credential."""
         channel = ("录音" if path.startswith("/api/v1/media/") else
                    "配对" if path=="/api/v1/devices/pair" else
                    "数据" if path[8:] in ROUTES else "状态")
+        if method=="POST" and channel in ("数据","录音") and (status>=400 or self.feedback):
+            self._delivery(auth,channel,status,answer)
         failed = status>=400
         resumed = (path=="/api/v1/media/open" and not failed and
                    not answer.get("done") and answer.get("offset",0)>0)
@@ -199,15 +244,13 @@ class SyncCore:
         route = path[8:]
         if method == "POST" and route == "devices/pair":
             return self.pair(data)
-        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", auth)
-        digest = hashlib.sha256(match[1].encode()).hexdigest() if match else ""
-        d = next((d for d in self.devices.values() if hmac.compare_digest(d["digest"], digest)), None)
+        d = self._authorized(auth)
         if not d:
             return error(401, "unauthorized")
         if method == "POST" and route.startswith("media/"):
             status, answer = self.media.request(route[6:], d, data)
             if status == 200 and answer.get("done"):
-                self.save()
+                self._confirm(d)
             return status, answer
         if d.get("watch") and route not in ("devices/unpair", "sync/status"):
             return error(403, "recordings_only")
@@ -248,8 +291,7 @@ class SyncCore:
         counts = dict(inserted=inserted, duplicates=len(events)-expired-inserted, expired=expired)
         for key, n in counts.items():
             d[key] += n
-        d["last"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        self.save()
+        self._confirm(d)
         return 200, dict(ok=True, **counts)
 
 

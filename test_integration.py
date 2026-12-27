@@ -105,7 +105,13 @@ class Integration(unittest.TestCase):
             self.assertEqual(page.secret.text(),"")
             store.delete()
             page.secret.setText(password)
-            page.run(True)
+            from PySide6.QtWidgets import QMessageBox
+            with patch.object(QMessageBox,"question",return_value=QMessageBox.No) as ask:
+                page.run(True)
+                self.assertIn("新增",ask.call_args.args[2])
+                self.assertIsNone(store.db.execute("SELECT body FROM notes").fetchone())
+            with patch.object(QMessageBox,"question",return_value=QMessageBox.Yes):
+                page.run(True)
             self.assertEqual(store.db.execute("SELECT body FROM notes").fetchone()[0],"sample-note")
             window.close()
             s=Vault(root)

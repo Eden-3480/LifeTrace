@@ -115,6 +115,10 @@ class Cases(unittest.TestCase):
             return {"embeddings":[[1,0] if "异地副本" in x else [0,1] for x in json.loads(raw)["input"]]}
         with patch("windows.unlocked",return_value=True),patch("assistant_page.request_model",side_effect=reply) as post:
             dialog.prepare()
+            scan_deadline=time.monotonic()+5
+            while dialog.scanner is not None and time.monotonic()<scan_deadline:
+                dialog.poll()
+            self.assertIsNone(dialog.scanner)
             self.assertEqual(dialog.batches.count(),2)
             post.assert_not_called()
             dialog.start()

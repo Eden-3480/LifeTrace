@@ -5,7 +5,7 @@ import os
 import sqlite3
 import tempfile
 import audio_archive
-import retention
+import migration
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -21,13 +21,28 @@ NAME = "LifeTrace.lta"
 FORMAT = b"LifeTrace snapshot 1"
 
 
-def tables(include_audio):
-    return dict(TABLES,media_links=1) if include_audio else TABLES
+def filename(include_audio=False,include_links=False):
+    if include_links:
+        return "LifeTrace-Media-Links.lta" if include_audio else "LifeTrace-Links.lta"
+    return audio_archive.NAME if include_audio else NAME
 
 
-def snapshot(db,include_audio=False):
-    return {(table, *row[:n]): tuple(row) for table, n in tables(include_audio).items()
-            for row in db.execute(f"SELECT * FROM {table}")}
+def tables(include_audio,include_links=False):
+    result = dict(TABLES)
+    if include_audio:
+        result["media_links"]=1
+    if include_links:
+        result[migration.LINKS]=5
+    return result
+
+
+def snapshot(db,include_audio=False,include_links=False):
+    rows={(table, *row[:n]): tuple(row) for table, n in tables(include_audio).items()
+          for row in db.execute(f"SELECT * FROM {table}")}
+    if include_links:
+        for row in migration.confirmed_rows(db):
+            rows[(migration.LINKS,*row[:5])] = row
+    return rows
 
 
 def seal(cipher, context, value):
@@ -47,37 +62,44 @@ def digest(blocks):
     return h.digest()
 
 
-def backup(store, directory, password, expected=None, restore=False, records=None, include_audio=False):
+def backup(store, directory, password, expected=None, restore=False, records=None, include_audio=False, include_links=False, *, confirmed=None):
     """Return number changed and archive identity. Pin identity between timer ticks."""
-    path = Path(directory) / (audio_archive.NAME if include_audio else NAME)
+    path = Path(directory).resolve() / filename(include_audio,include_links)
     if not restore and expected is None and not path.exists():
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             fresh=Path(tmp)/path.name
             fresh.touch(exist_ok=False)
-            result=_write(store,fresh,password,expected,restore,records,include_audio,True)
+            result=_write(store,fresh,password,expected,restore,records,include_audio,True,include_links=include_links)
             # Publish only a complete first snapshot, never overwrite a concurrent creator.
             if os.name=="nt":
                 os.rename(fresh,path)
             else:
                 os.link(fresh,path)
             return result
-    return _write(store,path,password,expected,restore,records,include_audio,False)
+    return _write(store,path,password,expected,restore,records,include_audio,False,include_links=include_links,confirmed=confirmed)
 
 
-def rehearse(directory,password,expected=None,include_audio=False,records=None):
+def preview(store,directory,password,include_audio=False,include_links=False):
+    path=Path(directory).resolve()/filename(include_audio,include_links)
+    return _write(store,path,password,None,True,None,include_audio,False,
+                  include_links=include_links,preview_only=True)
+
+
+def rehearse(directory,password,expected=None,include_audio=False,records=None,include_links=False):
     """Authenticate the whole portable file, reconstruct in memory, and optionally compare the source."""
     from activity import Store
-    path = Path(directory)/(audio_archive.NAME if include_audio else NAME)
+    path = Path(directory).resolve()/filename(include_audio,include_links)
     target = Store(":memory:")
     with closing(target.db) as db:
         db.execute("PRAGMA temp_store=MEMORY")
-        result = _write(target,path,password,expected,True,None,include_audio,False,rehearsal=True)
-        if records is not None and snapshot(db,include_audio)!=records:
+        result = _write(target,path,password,expected,True,None,include_audio,False,rehearsal=True,include_links=include_links)
+        if records is not None and snapshot(db,include_audio,include_links)!=records:
             raise ValueError("restored rows differ")
         return result
 
 
-def _write(store,path,password,expected,restore,records,include_audio,create,rehearsal=False):
+def _write(store,path,password,expected,restore,records,include_audio,create,rehearsal=False,
+           include_links=False,preview_only=False,confirmed=None):
     mode = "ro" if restore else "rw"
     with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=1)) as disk, disk:
         disk.execute("PRAGMA trusted_schema=OFF")
@@ -97,28 +119,54 @@ def _write(store,path,password,expected,restore,records,include_audio,create,reh
         blocks = dict(disk.execute("SELECT i,data FROM blocks"))
         previous, ids, old_clips = {}, {}, {}
         header = b"media-header" if include_audio else b"header"
+        if include_links:
+            header += b"-reviewed-links-v1"
         if not create:
             owner = unseal(cipher, header + digest(blocks), proof)
             if not restore and owner != store.device:
                 raise PermissionError("other device")
             for i, blob in blocks.items():
                 table, row = unseal(cipher, b"row" + i.to_bytes(8), blob)
-                k = (table, *row[:tables(include_audio)[table]])
+                k = (table, *row[:tables(include_audio,include_links)[table]])
+                if k in previous:
+                    raise ValueError("duplicate archive identity")
                 previous[k], ids[k] = tuple(row), i
             if include_audio:
                 old_clips=audio_archive.verify(disk,cipher,salt,previous,ids)
-        current = snapshot(store.db,include_audio) if records is None else records
+        current = snapshot(store.db,include_audio,include_links) if records is None else records
         if restore:
             if rehearsal:
                 count = merge(store.db,current,previous)
-                if (count!=len(blocks) or snapshot(store.db,include_audio)!=previous
+                if (count!=len(blocks) or snapshot(store.db,include_audio,include_links)!=previous
                         or store.db.execute("PRAGMA quick_check").fetchone()[0]!="ok"):
                     raise ValueError("recovery mismatch")
                 return count,salt
-            previous = retention.retained(store,previous)
-            if include_audio:
-                return audio_archive.restore(store,disk,cipher,salt,current,previous,old_clips,merge),salt
-            return merge(store.db, current, previous), salt
+            rows=migration.retained(store,previous)
+            plan=migration.plan(store,current,previous,rows,proof,disk,old_clips)
+            if preview_only:
+                return plan
+            if confirmed is not None and confirmed!=plan:
+                raise ValueError("preview changed")
+            if plan.conflicts:
+                raise ValueError("conflicting records")
+            if not plan.ready:
+                raise OSError("insufficient free space")
+            if store.db.in_transaction:
+                raise ValueError("pending database transaction")
+            before=store.db.serialize()
+            def apply(db,existing,incoming,install=None):
+                count=merge(db,existing,incoming,install)
+                store.flush()
+                return count
+            try:
+                if include_audio:
+                    return audio_archive.restore(store,disk,cipher,salt,current,rows,old_clips,apply),salt
+                return apply(store.db,current,rows), salt
+            except Exception:
+                # A failed DPAPI/atomic file write must not leave a live, partially restored library.
+                if hasattr(store,'path'):
+                    store.db.deserialize(before)
+                raise
         removed = previous.keys() - current.keys()
         for k in removed:
             disk.execute("DELETE FROM blocks WHERE i=?", (ids[k],))
@@ -148,6 +196,8 @@ def merge(db, current, incoming, install=None):
     count = 0
     with db:
         for k, row in incoming.items():
+            if k[0]==migration.LINKS:
+                continue
             old = current.get(k)
             if old == row:
                 continue
@@ -165,6 +215,9 @@ def merge(db, current, incoming, install=None):
                     continue
             db.execute(f"INSERT OR REPLACE INTO {table} VALUES({','.join('?' for _ in row)})", row)
             count += 1
+        for k,row in incoming.items():
+            if k[0]==migration.LINKS and current.get(k)!=row:
+                count+=int(migration.install_link(db,row))
         if install:
             install()
     return count
@@ -181,8 +234,9 @@ class Writer(QThread):
         if hasattr(store,"path"):
             target.path=store.path
         self.check_only = check_only
+        self.links=page.links.isChecked()
         self.params = (target, page.path.text(), page.secret.text(), page.identity, False,
-                       None if check_only else snapshot(store.db,include), include)
+                       None if check_only else snapshot(store.db,include,self.links), include)
         self.result = None
         self.generation = page.generation
         self.changes = store.db.total_changes
@@ -191,10 +245,10 @@ class Writer(QThread):
         try:
             _,directory,password,expected,_,records,include = self.params
             if self.check_only:
-                self.result = rehearse(directory,password,expected,include)
+                self.result = rehearse(directory,password,expected,include,include_links=self.links)
             else:
-                result = backup(*self.params)
-                rehearse(directory,password,result[1],include,records)
+                result = backup(*self.params,include_links=self.links)
+                rehearse(directory,password,result[1],include,records,self.links)
                 self.result = result
         except Exception:
             self.result = None
@@ -219,10 +273,13 @@ class ArchivePage(QWidget):
                       "默认包含活动、笔记、标签、健康、账单及录音路径和转写。请另存口令，遗失后无法恢复。")
         info.setWordWrap(True)
         layout.addWidget(info)
-        self.media=QCheckBox("包含无线接收的录音原件   ·   使用独立文件 LifeTrace-Media.lta")
+        self.media=QCheckBox("包含无线接收的录音原件   ·   使用独立录音归档")
         self.media.setEnabled(hasattr(w.store,"path"))
         self.media.toggled.connect(self.mode)
         layout.addWidget(self.media)
+        self.links=QCheckBox("包含已确认的人物、项目、地点与待办关联   ·   使用单独的关联归档")
+        self.links.toggled.connect(self.mode)
+        layout.addWidget(self.links)
         hint=QLabel("手动导入的外部音频只备份路径。恢复时请选择与备份一致的选项。录音越多，完整校验需要的时间越长。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -249,7 +306,7 @@ class ArchivePage(QWidget):
         layout.addWidget(warning)
         actions = QHBoxLayout()
         for title, fn in (("立即归档", self.save), ("只读恢复演练", self.check),
-                          ("合并恢复", self.restore), ("清除口令", self.lock)):
+                          ("预览并合并恢复", self.restore), ("清除口令", self.lock)):
             button = QPushButton(title)
             button.clicked.connect(fn)
             actions.addWidget(button)
@@ -262,7 +319,7 @@ class ArchivePage(QWidget):
 
     def mode(self,enabled):
         self.disarm()
-        self.heading.setText("便携归档   /   "+(audio_archive.NAME if enabled else NAME))
+        self.heading.setText("便携归档   /   "+filename(self.media.isChecked(),self.links.isChecked()))
         self.status.setText("已切换归档文件，自动归档已关闭")
 
     def choose(self):
@@ -315,10 +372,7 @@ class ArchivePage(QWidget):
         if self.busy():
             return
         self.disarm()
-        if QMessageBox.question(self, "合并恢复", "归档活动将并入本机活动，同编号活动保留较长时段。"
-                                "同编号笔记和标签将由归档覆盖。恢复后会按本机各来源保留期清理。继续吗？",
-                                QMessageBox.Yes|QMessageBox.No,QMessageBox.No) == QMessageBox.Yes:
-            self.run(True)
+        self.run(True)
 
     def check(self):
         self.run(False,check_only=True)
@@ -342,12 +396,35 @@ class ArchivePage(QWidget):
                 self.worker.finished.connect(self.written)
                 self.worker.start()
                 return
+            if not self.w.library.discard():
+                return
+            generation=self.generation
+            media,links=self.media.isChecked(), self.links.isChecked()
+            self.status.setText("正在核对口令、记录、录音和目标磁盘空间。")
+            plan=preview(self.w.store,self.path.text(),self.secret.text(),media,links)
+            if not plan.ready:
+                self.status.setText("存在冲突或空间不足，已停止。"+plan.summary())
+                return
+            if QMessageBox.question(self,"合并恢复预览",plan.summary()+
+                        "\n继续将暂停采集，按本机期限清理并合并。是否继续？",
+                        QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                self.status.setText("已取消合并，本机记录未改动。")
+                return
+            if generation!=self.generation:
+                return
+            # Stopping an active interval can alter the target. Require another preview then.
             self.w.stop()
-            count, self.identity = backup(self.w.store, self.path.text(), self.secret.text(),
-                                          self.identity, restore, include_audio=self.media.isChecked())
-            if restore:
-                self.w.load_config()
-                self.w.store.flush()
+            if self.w.store.db.total_changes!=plan.stamp[1]:
+                self.status.setText("本机记录有变化，已暂停采集，请重新预览。")
+                return
+            count,self.identity=backup(self.w.store,self.path.text(),self.secret.text(),
+                            restore=True,include_audio=media,include_links=links,confirmed=plan)
+            self.w.load_config()
+            self.w.store.flush()
+        except audio_archive.MissingRecording:
+            self.disarm()
+            self.status.setText("录音原件缺失或归档内容不匹配，已取消恢复。请使用完整的归档副本。")
+            return
         except Exception:
             self.disarm()
             self.status.setText("操作失败，自动归档已关闭。请检查移动盘、空间、口令、归档完整性和来源设备。")
@@ -356,6 +433,7 @@ class ArchivePage(QWidget):
         self.status.setText(f"{datetime.now():%H:%M:%S}   {action}，变更 {count} 条")
         if restore:
             self.identity = None
+            self.status.setText(self.status.text()+"。向量不随归档迁移。可在「记忆问答 → 向量索引」预览并确认重建。")
             self.w.assistant_page.invalidate()
             self.w.memory_page.reload()
             self.w.refresh()

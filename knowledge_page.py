@@ -179,6 +179,7 @@ class KnowledgePage(QWidget):
         self.query.setMaxLength(240)
         self.query.setClearButtonEnabled(True)
         self.query.setPlaceholderText("上周和本周 #星桥 有哪些进展？")
+        self.query.setToolTip("支持上周三、12月8日和完整年月日。用中文双引号限定必须出现的词组。")
         self.range=QComboBox()
         for n in (30,7,90,365):
             self.range.addItem(f"近 {n} 天",n)
@@ -379,7 +380,7 @@ class KnowledgePage(QWidget):
     def follow(self,index):
         tag=self.links.itemData(index)
         if tag and self.valid():
-            times=[m[0] for m in kb.REL.finditer(self.query.text())] or kb.ISO.findall(self.query.text())
+            times=kb.date_terms(self.query.text())
             self.query.setText(" ".join([*times,kb.marker(tag)]))
             self.search()
 

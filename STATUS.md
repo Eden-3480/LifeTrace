@@ -2,6 +2,13 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
+## v1.8 · 验收范围
+
+[任务 #6](https://github.com/Eden-3480/LifeTrace/issues/6) 的集成基线为 [40b5a8a](https://github.com/Eden-3480/LifeTrace/commit/40b5a8a4d7913fdb3d500e1fb0dafcaf63727362)。以任务及 PR 状态判断是否合入。
+
+- 合成验证覆盖采集跨日和中断、移动端有界重试、迁移预览和失败回滚、中文检索基准。见[采集检查](capture_guide.md)、[手机联调](android-bridge/README.md)、[迁移](migration_guide.md)和[检索评估](recall_guide.md)。
+- 真机验收待补充 Windows 登录、睡眠及连续运行，OPPO 手表录音、Health Connect 授权撤销及弱网续传，跨电脑恢复和移动盘意外拔出。不要使用个人库做破坏性演练。
+
 ## v1.7.1 · 集成采集与记忆管理
 
 [集成任务 #4](https://github.com/Eden-3480/LifeTrace/issues/4) 合并 77cdf6c 与 a155c4f，覆盖普通启动、永久和按来源保留、断点续传、语义检索与归档演练。手机和手表版本保持 1.7。
