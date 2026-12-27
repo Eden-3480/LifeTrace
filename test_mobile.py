@@ -27,5 +27,5 @@ class MobileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out:
             subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", "-d", out,
                             SRC / "Transport.java", SRC / "MediaUpload.java", SRC / "SyncPolicy.java",
-                            ROOT / "checks/MobileCheck.java"], check=True, timeout=45)
+                            SRC / "AudioQueue.java", ROOT / "checks/MobileCheck.java"], check=True, timeout=45)
             subprocess.run(["java", "-cp", out, "local.lifetrace.MobileCheck"], check=True, timeout=20)

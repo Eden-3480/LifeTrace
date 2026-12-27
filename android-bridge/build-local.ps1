@@ -22,7 +22,7 @@ $manifest=(Get-Content "$project\src\main\AndroidManifest.xml" -Raw -Encoding UT
 Invoke-BuildTool "$tools\aapt2.exe" @("link","-I","$tools\android.jar","--manifest","$target\AndroidManifest.xml","--min-sdk-version","$min","--target-sdk-version","34","-o","$target\unsigned.apk")
 $src=(Get-ChildItem "$project\src\main\java" -Recurse -Filter "*.java").FullName
 if($Watch){
-    $src=@($src)+@("Transport","MediaUpload","SyncStore","AudioPanel" | ForEach-Object {"src\main\java\local\lifetrace\$_.java"})
+    $src=@($src)+@("Transport","MediaUpload","SyncStore","AudioPanel","AudioQueue" | ForEach-Object {"src\main\java\local\lifetrace\$_.java"})
 }
 Invoke-BuildTool javac (@("-encoding","UTF-8","--release","17","-cp","$tools\android.jar","-d","$target\classes") + @($src))
 Invoke-BuildTool jar @("cf","$target\classes.jar","-C","$target\classes",".")

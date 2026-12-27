@@ -112,3 +112,77 @@ def summary(anchor, matches) -> str:
                 line += f" · {gap} · {evidence}"
             lines.append(line)
     return "\n".join(lines)
+
+
+
+class FullStats:
+    """One scan; keep clipped intervals, not source records/transcripts."""
+
+    def __init__(self, anchor):
+        self.start = anchor.start.astimezone(timezone.utc)
+        self.end = anchor.end.astimezone(timezone.utc)
+        self.counts = dict.fromkeys(("之前", "当中", "之后"), 0)
+        self.apps = {device: defaultdict(list) for device in DEVICES}
+        self.duration = anchor.kind != "notes" and self.start < self.end
+
+    def add(self, match):
+        phase = "当中" if match.relation in ("同时", "重叠") else match.relation
+        self.counts[phase] += 1
+        item = match.item
+        if phase != "当中" or not self.duration or item.kind not in FRONT:
+            return
+        lo = max(self.start, item.start.astimezone(timezone.utc))
+        hi = min(self.end, item.end.astimezone(timezone.utc))
+        if lo < hi:
+            self.apps[FRONT[item.kind]][item.app].append(
+                ((lo - self.start) // MICROSECOND, (hi - self.start) // MICROSECOND)
+            )
+
+    @staticmethod
+    def _union(intervals):
+        """Merge sorted half-open intervals, keeping only disjoint spans."""
+        merged = []
+        for lo, hi in intervals:
+            if merged and lo <= merged[-1][1]:
+                if hi > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], hi)
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    @staticmethod
+    def _duration(intervals):
+        return sum(hi - lo for lo, hi in intervals)
+
+    def text(self):
+        from heapq import merge
+
+        before, current, after = self.counts.values()
+        lines = [
+            f"全部附近记录 {before + current + after} 条"
+            f"（参照前 {before} 条 · 参照内 {current} 条 · 参照后 {after} 条）"
+        ]
+        if not self.duration:
+            return "\n".join(lines)
+        per_device = {}
+        rankings = {}
+        for device in DEVICES:
+            groups = self.apps[device]
+            for name, intervals in groups.items():
+                intervals.sort()
+                groups[name] = self._union(intervals)
+            per_device[device] = self._union(merge(*groups.values()))
+            rankings[device] = sorted(
+                (-self._duration(intervals), app) for app, intervals in groups.items() if app.strip()
+            )[:APP_LIMIT]
+        computer, phone = (self._duration(per_device[device]) for device in DEVICES)
+        combined = self._duration(self._union(merge(*per_device.values())))
+        lines.extend([
+            f"全部前台（去重）  电脑 {_clock(computer)} · 手机 {_clock(phone)}",
+            f"同时前台 {_clock(computer + phone - combined)} · 任一前台 {_clock(combined)}",
+        ])
+        for device, apps in rankings.items():
+            if apps:
+                value = "、".join(f"{_app_label(app)} {_clock(-d)}" for d, app in apps)
+                lines.append(f"主要应用（{device}）  {value}")
+        return "\n".join(lines)

@@ -20,6 +20,7 @@ import recap
 from knowledge_page import KnowledgePage
 from entities_page import EntitiesPage
 from cross_review_page import CrossReview
+from event_memory_page import EventMemoryPage
 import recording_review
 import windows
 
@@ -175,7 +176,7 @@ class MemoryPage(QWidget):
             QListWidget::item:selected {background:#def3ef;color:#11695e}
         """)
         tabs = self.tabs = QTabWidget()
-        daily, audio = QWidget(), QWidget()
+        self.daily, self.audio = daily, audio = QWidget(), QWidget()
         tabs.addTab(daily, "每日总结")
         self.knowledge = KnowledgePage(window)
         tabs.addTab(self.knowledge, "记忆问答")
@@ -188,6 +189,8 @@ class MemoryPage(QWidget):
         tabs.addTab(audio, "录音转写")
         self.cross_review=CrossReview(window,self.persist)
         tabs.addTab(self.cross_review, "跨设备回顾")
+        self.event_memory = EventMemoryPage(window, self.persist)
+        tabs.addTab(self.event_memory, "事件草稿")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
         layout.addWidget(tabs)
@@ -418,6 +421,7 @@ class MemoryPage(QWidget):
             self.report.document().setModified(False)
 
     def reload(self):
+        self.event_memory.reload()
         self.cross_review.validate()
         self.entities.reload()
         self.knowledge.valid()
@@ -630,6 +634,7 @@ class MemoryPage(QWidget):
         return self.active is not None or (self.dialog is not None and self.dialog.job is not None)
 
     def stop(self):
+        self.event_memory.lock()
         self.cross_review.lock()
         self.entities.lock()
         self.knowledge.lock()

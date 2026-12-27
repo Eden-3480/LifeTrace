@@ -24,6 +24,7 @@ from sync_page import SyncPage
 from storage_page import StoragePage
 from home_page import HomePage
 from memory_page import MemoryPage
+from navigation import Navigation
 from vault import Vault
 from archive_page import ArchivePage
 from assistant_page import AssistantPage
@@ -143,14 +144,13 @@ class Window(QWidget):
         self.resize(1140,800)
         self.setMinimumSize(900,640)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(26,22,26,20)
-        outer.setSpacing(14)
+        outer.setContentsMargins(20,16,20,16)
+        outer.setSpacing(10)
         self.status = label("")
         self.toggle = button("", self.switch, "primary")
         self.icon_off, self.icon_on, self.icon_error = [icon(c) for c in ("#59718c","#0a987b","#bd3746")]
         outer.addLayout(row(label("LifeTrace","brand"),label(f"个人数据中心   /   {VERSION}"),None,self.status,self.toggle))
         self.tabs = QTabWidget()
-        outer.addWidget(self.tabs,1)
         page = self.activity_page = QWidget()
         self.tabs.addTab(page,"活动概览")
         body = QVBoxLayout(page)
@@ -203,6 +203,8 @@ class Window(QWidget):
         self.tabs.addTab(self.storage_page,"存储管理")
         self.tabs.insertTab(0,self.home,"首页")
         self.tabs.insertTab(1,self.memory_page,"AI 记忆")
+        self.navigation = Navigation(self)
+        outer.addWidget(self.navigation,1)
         self.tabs.currentChanged.connect(self.change_page)
         self.disk_status=label("本机加密   ·   Windows 当前账户" if isinstance(store,Vault) else "演示环境   ·   无持久化")
         outer.addLayout(row(self.disk_status,None,
@@ -255,6 +257,7 @@ class Window(QWidget):
         self.health_details.open()
 
     def lock_tools(self):
+        self.navigation.close_picker()
         if self.health_details is not None:
             self.health_details.reject()
         self.memory_page.lock()
@@ -726,6 +729,7 @@ class Window(QWidget):
                 self.day = today
                 self.calendar.setMaximumDate(QDate.currentDate())
                 self.memory_page.until.setMaximumDate(QDate.currentDate())
+                self.memory_page.event_memory.end.setMaximumDate(QDate.currentDate())
                 self.memory_page.cross_review.day.setMaximumDate(QDate.currentDate())
                 if follow:
                     self.calendar.setDate(QDate.currentDate())
@@ -856,10 +860,19 @@ def main(*, trial=False):
             window = Window(Vault(root))
             window.timer.stop()
             assert window.tabs.currentWidget()==window.home
+            assert window.navigation.active.key == "home" and not window.recording
             window.home.mode.setChecked(True)
             window.home.reload()
             window.home.mode.setChecked(False)
             period = window.memory_page
+            window.navigation.go("event-drafts")
+            event = period.event_memory
+            assert window.tabs.currentWidget() is period and period.tabs.currentWidget() is event
+            assert not event.draft
+            event.demo.setChecked(True)
+            assert event.events.count() > 1 and not event.save.isEnabled()
+            window.lock_tools()
+            assert not event.draft and not event.demo.isChecked()
             review = period.cross_review
             review.demo.setChecked(True)
             assert len(review.matches)==4 and not review.save.isEnabled()

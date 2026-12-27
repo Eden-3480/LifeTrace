@@ -62,7 +62,10 @@ public class Main extends Activity {
         box.addView(status);
         sync = new SyncPanel(this,box,device);
         audio = new AudioPanel(this,box,false);
+        audio.bindPairingChanged(sync::pairingChanged);
     }
+
+    void refreshAudioQueue() { if (audio!=null) audio.refreshQueue(); }
 
     @Override protected void onResume() {
         super.onResume();

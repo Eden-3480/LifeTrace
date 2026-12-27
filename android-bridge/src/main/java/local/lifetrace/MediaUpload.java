@@ -31,17 +31,24 @@ final class MediaUpload {
     final int size;
     final String hash;
 
+    private final List<byte[]> blocks=new ArrayList<>();
+
     MediaUpload(Source source, Progress check) throws Exception {
         this.source = source;
         MessageDigest sha = MessageDigest.getInstance("SHA-256");
-        byte[] buf = new byte[65536];
+        MessageDigest chunk = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[BLOCK];
         int total = 0;
         try (InputStream in = source.open()) {
-            for (int n; (n=in.read(buf))!=-1;) {
+            while (true) {
                 check.report(-1);
+                int n=readBlock(in,buf,buf.length);
+                if (n==0) break;
                 total+=n;
                 if (total>MAX) throw new IllegalArgumentException("size");
                 sha.update(buf,0,n);
+                chunk.update(buf,0,n);
+                blocks.add(chunk.digest());
             }
         }
         if (total<1) throw new IllegalArgumentException("empty");
@@ -49,6 +56,26 @@ final class MediaUpload {
         StringBuilder h = new StringBuilder();
         for (byte b:sha.digest()) h.append(Integer.toHexString(256+(b&255)),1,3);
         hash=h.toString();
+    }
+
+    private static int readBlock(InputStream in,byte[] buffer,int count) throws IOException {
+        int used=0;
+        while (used<count) {
+            int n=in.read(buffer,used,count-used);
+            if (n<0) break;
+            if (n==0) {
+                int next=in.read();
+                if (next<0) break;
+                buffer[used++]=(byte)next;
+            } else used+=n;
+        }
+        return used;
+    }
+
+    private void verifyBlock(int pos,byte[] buffer,int count,MessageDigest check) throws IOException {
+        check.update(buffer,0,count);
+        if (!MessageDigest.isEqual(blocks.get(pos/BLOCK),check.digest()))
+            throw new IOException("Recording changed since preview");
     }
 
     private int offset(String reply) throws IOException {
@@ -60,37 +87,45 @@ final class MediaUpload {
     }
 
     void send(Transport server,String token,String quotedTitle,String start,Progress progress) throws Exception {
+        send(server,token,quotedTitle,start,progress,()->{});
+    }
+
+    void send(Transport server,String token,String quotedTitle,String start,Progress progress,
+              Transport.Guard guard) throws Exception {
         String key="{\"sha256\":\""+hash+"\"";
         String manifest=key+",\"size\":"+size+",\"v\":1,\"title\":"+quotedTitle+",\"start\":\""+start+"\"}";
         progress.report(0);
+        guard.check();
         String response=server.post("media/open",token,manifest);
         int pos=offset(response);
         if (response.contains("\"done\":true") && pos==size) return;
         try (InputStream in=source.open()) {
             byte[] buf=new byte[BLOCK];
+            MessageDigest check=MessageDigest.getInstance("SHA-256");
             for (int skipped=0;skipped<pos;) {
                 progress.report(-1);
-                int n=in.read(buf,0,Math.min(pos-skipped,BLOCK));
-                if (n<0) throw new EOFException();
+                int expected=Math.min(pos-skipped,BLOCK);
+                int n=readBlock(in,buf,expected);
+                if (n!=expected) throw new EOFException();
+                verifyBlock(skipped,buf,n,check);
                 skipped+=n;
             }
             while (pos<size) {
                 progress.report((int)(pos*100L/size));
                 int count=Math.min(BLOCK,size-pos);
-                for (int used=0;used<count;) {
-                    int n=in.read(buf,used,count-used);
-                    if (n<0) throw new EOFException();
-                    used+=n;
-                }
+                if (readBlock(in,buf,count)!=count) throw new EOFException();
+                verifyBlock(pos,buf,count,check);
                 String content=Base64.getEncoder().encodeToString(count==BLOCK ? buf : Arrays.copyOf(buf,count));
                 String body=key+",\"offset\":"+pos+",\"content\":\""+content+"\"}";
                 progress.report(-1);
+                guard.check();
                 if (offset(server.post("media/chunk",token,body))!=pos+count) throw new IOException("bad ack");
                 pos+=count;
             }
             if (in.read()!=-1) throw new IOException("source changed");
         }
         progress.report(100);
+        guard.check();
         response=server.post("media/finish",token,key+"}");
         if (offset(response)!=size || !response.contains("\"done\":true")) throw new IOException("bad finish");
     }

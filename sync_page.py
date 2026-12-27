@@ -7,7 +7,7 @@ import qrcode
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame, QCheckBox, QMessageBox,
-                               QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLayout, QWidget)
 from sync_server import SyncCore, Listener, addresses
 
 
@@ -38,8 +38,16 @@ class SyncPage(QWidget):
         self.ids = []
         self.copied = None
         self.version = -1
-        layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setAccessibleName("设备同步操作和配对设备")
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setSpacing(8)
+        self.scroll.setWidget(panel)
+        outer.addWidget(self.scroll)
         self.address = QComboBox()
         self.address.setMinimumWidth(170)
         self.scan = button("刷新地址", self.scan_hosts)

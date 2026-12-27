@@ -39,6 +39,10 @@ final class SyncPanel {
         if (!busy) start(db->prefs.getString("last",""));
         schedule(1500);
     }
+    void pairingChanged() {
+        SyncService.stop();
+        if (!busy && active) start(db->prefs.getString("last",""));
+    }
     private final SharedPreferences.OnSharedPreferenceChangeListener changes=(settings,key)->{
         if ("service".equals(key)) {
             refreshBackground();
@@ -120,7 +124,7 @@ final class SyncPanel {
         state.setTextIsSelectable(true);
         box.addView(state);
         forget = button(box,"解除配对并清空手机队列",() ->
-            new android.app.AlertDialog.Builder(main).setMessage("清除待发事件和配对信息？已导入电脑的记录会保留。")
+            new android.app.AlertDialog.Builder(main).setMessage("清除待发事件、录音待传列表和配对信息？原件和已导入电脑的记录会保留。")
                 .setPositiveButton("解除",(d,w) -> { SyncService.stop(); start(this::disconnect); }).setNegativeButton("取消",null).show());
         start(db -> prefs.getString("last",""));
     }
@@ -207,6 +211,8 @@ final class SyncPanel {
             boolean connected = address!=null;
             String result = (connected ? "已配对 "+address+" · 待发 "+pending+" 条" : "未配对")+"\n"+message;
             handler.post(() -> {
+                if (main.isDestroyed() || main.isFinishing()) return;
+                if (paired!=connected) main.refreshAudioQueue();
                 target=destination;
                 paired=connected;
                 busy=false;
@@ -279,14 +285,17 @@ final class SyncPanel {
         String token = db.token(endpoint);
         List<String> categories = new ArrayList<>();
         List<String> skipped=new ArrayList<>(), failed=new ArrayList<>(), empty=new ArrayList<>();
+        Transport.Guard active=()->{
+            if (!source.active.getAsBoolean() || !db.samePair(endpoint,token)) throw new InterruptedException();
+        };
         for (String key : keys) {
-            if (!source.active.getAsBoolean()) throw new InterruptedException();
+            active.check();
             if (!prefs.getBoolean(key,false)) continue;
             SyncPolicy policy=SyncPolicy.mode(key,prefs.getBoolean(key,false),source.granted(key),background);
             if (policy==SyncPolicy.SKIP) { skipped.add(label(key)); continue; }
             categories.add(key);
             if (policy==SyncPolicy.RETRY) continue;
-            SyncStore.Batch batch = db.new Batch(key,device);
+            SyncStore.Batch batch = db.new Batch(key,device,endpoint,token);
             boolean[] any={false};
             try {
                 source.collect(key,event -> {
@@ -304,12 +313,9 @@ final class SyncPanel {
             +(failed.isEmpty()?"":"\n读取失败 · "+String.join("、",failed)+"，检查系统服务与权限")
             +(empty.isEmpty()?"":"\n近 7 天读取为空 · "+String.join("、",empty)+"，请核对时间范围与来源写入");
         if (categories.isEmpty()) return "没有已授权并勾选的项目"+read;
-        Transport.Guard active=()->{
-            if (!source.active.getAsBoolean()) throw new InterruptedException();
-        };
         int[] counts = new int[3];
         for (String key : categories) {
-            db.drain(key,body -> {
+            db.drain(key,endpoint,token,body -> {
                 String response=Transport.retry(()->{
                     active.check();
                     if (!source.granted(key) || !prefs.getBoolean(key,false)) throw new InterruptedException();
@@ -323,12 +329,13 @@ final class SyncPanel {
             });
         }
         if (counts[0]+counts[1]+counts[2]==0) {
-            if (!source.active.getAsBoolean()) throw new InterruptedException();
+            active.check();
             String response=Transport.retry(active,()->t.status(token),retry);
             if (!device.equals(new JSONObject(response).getString("device"))) throw new IOException();
         }
         String result = (background?"后台 · ":"")+LocalDateTime.now().withNano(0)+" 检查完成\n新增 "+counts[0]+" · 重复 "+counts[1]
             +" · 过期 "+counts[2]+" · 已确认 "+(counts[0]+counts[1]+counts[2])+" 条";
+        active.check();
         prefs.edit().putString("last",result).apply();
         return result+read;
     }

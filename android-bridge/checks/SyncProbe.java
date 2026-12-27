@@ -76,6 +76,31 @@ public class SyncProbe {
                 check(resumed[0] && attempts[0]==2);
                 upload.send(t,token,title,start,p->{ if(p>0) throw new AssertionError(); });
                 System.out.println("media resumed and deduplicated");
+
+                // An opted-in document provider could change a source between preview and send.
+                // Use a new synthetic source and mutate the first block after fingerprinting.
+                byte[] expectedBytes=java.nio.file.Files.readAllBytes(file.toPath());
+                expectedBytes[80]^=1;
+                byte[] changed=expectedBytes.clone();
+                changed[81]^=1;
+                int[] opens={0};
+                MediaUpload changedSource=new MediaUpload(()->new ByteArrayInputStream(
+                    opens[0]++==0 ? expectedBytes : changed),p->{});
+                try {
+                    changedSource.send(t,token,title,start,p->{});
+                    throw new AssertionError();
+                } catch (IOException expected) {
+                    check(expected.getMessage().contains("changed since preview"));
+                }
+                String manifest="{\"sha256\":\""+changedSource.hash+"\",\"size\":"+changedSource.size+
+                    ",\"v\":1,\"title\":"+title+",\"start\":\""+start+"\"}";
+                check(t.post("media/open",token,manifest).contains("\"offset\":0"));
+                changedSource.cancel(t,token);
+                try {
+                    changedSource.send(t,token,title,start,p->{},()->{throw new InterruptedException();});
+                    throw new AssertionError();
+                } catch (InterruptedException expected) { check(opens[0]==2); }
+                System.out.println("changed source and revoked local send guard blocked");
             }
         } finally { t.post("devices/unpair",token,"{}"); }
         try { t.status(token); throw new AssertionError(); }
