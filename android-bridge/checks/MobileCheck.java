@@ -20,6 +20,32 @@ public class MobileCheck {
                 check(SyncPolicy.mode("STEPS",selected,allowed,true) == (enabled ? SyncPolicy.RETRY : SyncPolicy.SKIP));
                 check(SyncPolicy.mode("STEPS",selected,allowed,false) == (enabled ? SyncPolicy.COLLECT : SyncPolicy.SKIP));
             }
+        int[] calls={0}, waits={0};
+        String done=Transport.retry(()->{},()->{
+            if (++calls[0]==1) throw new java.net.SocketTimeoutException();
+            if (calls[0]==2) throw new Transport.Failure(503);
+            return "ack";
+        }, n->waits[0]++, ms->{});
+        check("ack".equals(done) && calls[0]==3 && waits[0]==2);
+        calls[0]=0;
+        try {
+            Transport.retry(()->{},()->{ calls[0]++; throw new java.net.ConnectException(); },n->{},ms->{});
+            throw new AssertionError();
+        } catch (java.net.ConnectException expected) { check(calls[0]==3); }
+        for (IOException failure : new IOException[]{new javax.net.ssl.SSLHandshakeException("test"),
+                new Transport.Failure(401),new Transport.Failure(409),new Transport.Failure(507),new IOException()}) {
+            try {
+                Transport.retry(()->{},()->{ throw failure; },n->{throw new AssertionError();},ms->{});
+                throw new AssertionError();
+            } catch (IOException expected) { check(expected==failure); }
+        }
+        calls[0]=0;
+        try {
+            Transport.retry(()->{if (calls[0]>0) throw new InterruptedException();},()->{
+                calls[0]++; throw new java.net.ConnectException();
+            },n->{},ms->{});
+            throw new AssertionError();
+        } catch (InterruptedException expected) { check(calls[0]==1); }
         String name = "Watch_20261219_030405_1.m4a";
         OffsetDateTime start = OffsetDateTime.parse("2026-12-19T03:04:05Z");
         check(MediaUpload.suggest(name,start.plusDays(1),ZoneOffset.UTC).equals(start));

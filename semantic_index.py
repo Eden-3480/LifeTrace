@@ -1,9 +1,10 @@
 """Optional chunk vectors inside the existing encrypted SQLite snapshot. No secondary files."""
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import heapq
 import json
 import math
+from time import monotonic
 
 import knowledge as kb
 
@@ -60,11 +61,34 @@ class Segment:
     text: str
 
 
-def plan(db,sources,first,last,limit=512):
+@dataclass
+class Coverage:
+    room: int
+    records: int = 0
+    total: int = 0
+    indexed: int = 0
+    pending: list = field(default_factory=list)
+    complete: bool = False
+
+    def summary(self):
+        if not self.total:
+            return "所选日期和来源没有可索引的记录。"
+        left=self.total-self.indexed
+        details=(f"所选 {self.records:,} 条 · 分段覆盖 {self.indexed:,} / {self.total:,} "
+                 f"({100*self.indexed/self.total:.1f}%) · 待补 {left:,} 段")
+        if left>self.room:
+            details+=f" · 容量缺口 {left-self.room:,} 段，请缩小范围或清空后重建。"
+        return details
+
+
+def scan(db,sources,first,last,limit=512,*,full=True):
+    """Yield after 128 records or a time slice. Only retain the next preview."""
     init(db)
     if not sources or first>last:
         raise ValueError("请选择来源并检查起止日期。")
-    result=[]
+    report=Coverage(max(0,MAX_CHUNKS-count(db)))
+    capacity=min(limit,report.room)
+    deadline=monotonic()+.025
     for kind in kb.SOURCES:
         if kind not in sources:
             continue
@@ -72,14 +96,31 @@ def plan(db,sources,first,last,limit=512):
             rev=kb.revision(item)
             done={r[0] for r in db.execute("""SELECT pos FROM semantic_vectors
                   WHERE kind=? AND source_id=? AND device=? AND revision=?""",(*key(item),rev))}
-            for pos in range(0,max(1,len(item.body)-WIDTH+STEP),STEP):
+            positions=range(0,max(1,len(item.body)-WIDTH+STEP),STEP)
+            report.records+=1
+            report.total+=len(positions)
+            report.indexed+=sum(pos in positions for pos in done)
+            for pos in positions:
+                if len(report.pending)>=capacity:
+                    break
                 if pos in done:
                     continue
                 text=f"{kb.SOURCES[kind]}  {item.title[:160]}\n{item.body[pos:pos+WIDTH]}"
-                result.append(Segment(kind,item.uid,item.day,rev,pos,text))
-                if len(result)>=limit:
-                    return result
-    return result
+                report.pending.append(Segment(kind,item.uid,item.day,rev,pos,text))
+            if not full and len(report.pending)>=capacity:
+                yield report
+                return
+            if report.records%128==0 or monotonic()>=deadline:
+                yield report
+                deadline=monotonic()+.025
+    report.complete=True
+    yield report
+
+
+def plan(db,sources,first,last,limit=512):
+    for report in scan(db,sources,first,last,limit,full=False):
+        pass
+    return report.pending
 
 
 def valid(db,segments):
@@ -134,16 +175,23 @@ def hybrid(db,result,sources,vector):
     ranked=[]
     for i,g in enumerate(result.groups):
         top=[]
+        def offer(candidate):
+            if candidate is not None:
+                heapq.heappush(top,candidate)
+                if len(top)>64:
+                    heapq.heappop(top)
         serial=0
         for kind in kb.SOURCES:
             if kind not in sources:
                 continue
             rows=db.execute("""SELECT * FROM semantic_vectors WHERE kind=? AND day BETWEEN ? AND ?
                     ORDER BY source_id,device,pos""",(kind,g.first,g.last))
-            previous=item=match=None
+            previous=item=match=best=None
             for _,uid,device,day,rev,pos,raw in rows:
                 identity=(uid,device)
                 if identity!=previous:
+                    offer(best)
+                    best=None
                     previous=identity
                     ids=(device,uid) if kind=="archive" else (uid,)
                     item=next(kb.records(db,kind,(day,day),ids),None)
@@ -160,13 +208,17 @@ def hybrid(db,result,sources,vector):
                 cosine=sum(a*b for a,b in zip(q,v))
                 score,entities,_=match
                 chunk=item.body[pos:pos+WIDTH]
+                normalized=kb.norm(chunk)
+                if any(p not in normalized and p not in kb.norm(item.title) for p in result.query.phrases):
+                    continue
                 # Bounded keyword bonus never removes semantically relevant older records.
-                bonus=min(.10,score*.002) + (.045 if any(t in kb.norm(chunk) for t in result.query.direct) else 0)
+                bonus=min(.10,score*.002) + (.045 if any(t in normalized for t in result.query.direct) else 0)
                 serial+=1
                 hit=kb.Hit(kind,item.uid,day,item.stamp,item.title[:120],chunk,entities,rev,i,score)
-                heapq.heappush(top,(cosine+bonus,serial,cosine,hit))
-                if len(top)>64:
-                    heapq.heappop(top)
+                candidate=(cosine+bonus,serial,cosine,hit)
+                if best is None or candidate>best:
+                    best=candidate
+            offer(best)  # One best excerpt per source record before applying the heap bound.
         # Preserve recall for recent records that have not yet been embedded.
         used=set()
         selection=[]

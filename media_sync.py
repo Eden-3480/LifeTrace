@@ -1,7 +1,7 @@
 """Opt-in recording transfers. Server-generated names and DPAPI at rest, including partial data."""
 from collection import retention_start
 import base64
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 import hashlib
 import io
 import json
@@ -241,7 +241,6 @@ class Media:
             db.execute("INSERT OR REPLACE INTO media_links VALUES(?,?,?)", (row[0],digest,job["ext"]))
         device["inserted"] += int(not previous)
         device["duplicates"] += int(bool(previous))
-        device["last"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.discard(owner)
         self.progress = "录音校验通过，已加密保存"
         return result(job["size"], True, inserted=int(not previous))

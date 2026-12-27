@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 import windows
 import workspace
+import capture_health
 import memory
 from hub_page import HubPage
 from sync_page import SyncPage
@@ -134,6 +135,8 @@ class Window(QWidget):
         self.app_info = {}
         self.icon_provider = QFileIconProvider()
         self.tracker = Tracker(store)
+        self.session = capture_health.Session(store)
+        self.health_details = None
         self.recording = self.blocked = self.ready = False
         self.day = date.today()
         self.setWindowTitle(f"LifeTrace   /   个人数据中心   {VERSION}")
@@ -212,7 +215,7 @@ class Window(QWidget):
         self.menu.addAction("彻底退出",self.quit_app)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self.tray_click)
-        self.set_status("已暂停")
+        self.set_status("上次中断 · 请手动开始" if self.session.interrupted else "已暂停")
         self.tray.show()
         self.calendar.dateChanged.connect(self.refresh)
         self.filter.currentIndexChanged.connect(self.refresh)
@@ -243,7 +246,17 @@ class Window(QWidget):
             self.disk_status.setText("写入失败   ·   请检查磁盘空间")
             self.fail(exc)
 
+    def show_health(self,day):
+        if self.health_details is not None:
+            self.health_details.reject()
+        self.health_details = capture_health.Details(self,day)
+        self.health_details.setAttribute(Qt.WA_DeleteOnClose)
+        self.health_details.finished.connect(lambda *_: setattr(self,"health_details",None))
+        self.health_details.open()
+
     def lock_tools(self):
+        if self.health_details is not None:
+            self.health_details.reject()
         self.memory_page.lock()
         if self.hub.review is not None:
             self.hub.review.reject()
@@ -562,6 +575,7 @@ class Window(QWidget):
             self.stop()
             self.memory_page.lock()
             self.store.delete(when)
+            self.session.changes.clear()
             self.assistant_page.invalidate()
             self.load_config()
             self.library.search()
@@ -651,6 +665,8 @@ class Window(QWidget):
             self.start_recording()
 
     def start_recording(self, *, automatic=False):
+        if automatic and self.session.interrupted:
+            return
         if self.tracker.mode==SELECTED and not self.tracker.allowed:
             if not automatic:
                 self.reveal()
@@ -662,8 +678,14 @@ class Window(QWidget):
         if not automatic and not self.store.get("started_once",False):
             self.store.set(started_once=True)
             self.store.flush()
+        try:
+            self.session.start()
+        except (OSError,sqlite3.Error,ValueError) as exc:
+            self.fail(exc)
+            return
         self.recording = True
         self.poll()
+        self.home.update_capture()
 
     def stop(self):
         self.capture_page.stop()
@@ -673,7 +695,9 @@ class Window(QWidget):
                 self.track(None,0)
         self.tracker.discard()
         self.session_paused = False
+        self.session.finish()
         self.set_status("已暂停")
+        self.home.update_capture()
         self.refresh()
 
     def track(self,app,idle):
@@ -685,6 +709,7 @@ class Window(QWidget):
         self.tracker.discard()
         self.recording = False
         self.session_paused = False
+        self.session.mark("计时或存储异常")
         msg = str(exc) if isinstance(exc,ValueError) else "本地存储异常，请检查磁盘后重启"
         self.set_status("已停止 · "+msg,True)
         if not self.isVisible():
@@ -715,7 +740,10 @@ class Window(QWidget):
             self.track(app,idle)
             if self.tracker.app and self.tracker.app not in self.app_info:
                 self.remember_app(self.tracker.app,windows.foreground_path())
-            self.set_status("记录中" if self.tracker.app else "空闲中" if idle>=self.tracker.limit else "等待可记录的应用")
+            reason = ("记录中" if self.tracker.app else "空闲中" if idle>=self.tracker.limit
+                      else "应用不在范围内" if app else "前台不可用")
+            self.session.mark(reason)
+            self.set_status(reason)
             if self.isVisible() and self.tabs.currentWidget()==self.activity_page and not QApplication.activeModalWidget():
                 self.refresh()
         except (sqlite3.Error,OSError,ValueError) as exc:
@@ -728,6 +756,9 @@ class Window(QWidget):
             self.session_paused = True
         if not self.store.get("resume_session",True):
             self.recording = False
+        self.session.mark("锁定或睡眠")
+        if not self.recording:
+            self.session.finish("解锁后需手动开始")
         self.set_status("锁定、睡眠或会话不可用")
 
     def nativeEvent(self,event_type,message):
@@ -915,7 +946,7 @@ def main(*, trial=False):
 
     sys.excepthook = handle_error
     window.show()
-    if store.get("auto_start",False) and store.get("started_once",False):
+    if not window.session.interrupted and store.get("auto_start",False) and store.get("started_once",False):
         QTimer.singleShot(0,lambda:window.start_recording(automatic=True) if window.ready else None)
     return app.exec()
 

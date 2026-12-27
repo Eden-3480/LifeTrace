@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 import hub
 import memory
 import quality
+import capture_health
 
 
 LANES = {
@@ -350,6 +351,10 @@ class HomePage(QWidget):
         layout.addLayout(line(self.date, action("今天", lambda: self.date.setDate(QDate.currentDate()), ""),
                               self.context, None, self.mode, action("刷新", self.reload, ""), self.memory))
 
+        self.capture=label()
+        self.capture.setStyleSheet("color:#155f55; font-size:13px")
+        self.inspect=action("检查空白与趋势  →",lambda:self.w.show_health(self.date.date().toPython()))
+        layout.addLayout(line(self.capture,None,self.inspect))
         top = panel(layout, 5)
         self.info = label()
         self.all = action("查看当天记录  →", self.records)
@@ -413,6 +418,22 @@ class HomePage(QWidget):
             self.reload()
         elif not self.mode.isChecked():
             self.devices(False)
+            self.update_capture()
+
+    def update_capture(self):
+        live=not self.mode.isChecked() and hasattr(self.w,"session")
+        self.capture.setVisible(live)
+        self.inspect.setVisible(live)
+        if not live:
+            return
+        day=self.date.date().toPython()
+        stats=capture_health.daily(self.w.store.db,day)
+        last=capture_health.clock(stats.last) if stats.last else "—"
+        scope=capture_health.SCOPE[self.w.tracker.mode]
+        session=self.w.session
+        reason=("上次中断，请手动开始" if session.interrupted else
+                session.changes[-1][1] if session.changes else "已暂停")
+        self.capture.setText(f"当前  {scope} · {reason}     当日前台覆盖  {stats.coverage}    最后记录  {last}    空白  {len(stats.gaps)} 段")
 
     def reload(self):
         demo = self.w.hub.demo
@@ -449,6 +470,7 @@ class HomePage(QWidget):
         self.health.display([r for r in week if r["kind"] == "health"], first, last)
         self.bills.display([r for r in week if r["kind"] == "bill"], first, last)
         self.devices(demo)
+        self.update_capture()
 
     def devices(self, demo):
         self.manage.setEnabled(not demo)
