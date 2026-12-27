@@ -726,6 +726,7 @@ class Window(QWidget):
                 self.day = today
                 self.calendar.setMaximumDate(QDate.currentDate())
                 self.memory_page.until.setMaximumDate(QDate.currentDate())
+                self.memory_page.cross_review.day.setMaximumDate(QDate.currentDate())
                 if follow:
                     self.calendar.setDate(QDate.currentDate())
                 self.load_config()
@@ -859,6 +860,13 @@ def main(*, trial=False):
             window.home.reload()
             window.home.mode.setChecked(False)
             period = window.memory_page
+            review = period.cross_review
+            review.demo.setChecked(True)
+            assert len(review.matches)==4 and not review.save.isEnabled()
+            review.apply_selection(2)
+            assert len(review.selected())==2 and "00:13:30" in review.analysis.text()
+            review.lock()
+            assert not review.timeline.lanes and not review.preview.toPlainText()
             desk = period.knowledge
             desk.demo.setChecked(True)
             assert desk.refs.count()==3 and not desk.ask.isEnabled()

@@ -2,6 +2,13 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
+## v1.9 · 跨设备回顾验收范围
+
+[任务 #10](https://github.com/Eden-3480/LifeTrace/issues/10) 以 v1.8 主线 225f82a 为基线，包含 [#9](https://github.com/Eden-3480/LifeTrace/pull/9) 的 6cf2d0b。合入状态以 PR 为准。
+
+- 合成测试覆盖同名记录直达、正文查找与翻页、区间去重、批量勾选、点图回看、原件核验、取消试听、独立保存、锁屏和删除失效。按[回顾说明](memory_guide.md#跨设备回顾)复测。
+- 实际手机与手表的时钟差、记录缺失、长转写定位及音频硬件效果待实测。移动应用保持 1.8（9）。
+
 ## v1.8 · 验收范围
 
 [任务 #6](https://github.com/Eden-3480/LifeTrace/issues/6) 的集成基线为 [40b5a8a](https://github.com/Eden-3480/LifeTrace/commit/40b5a8a4d7913fdb3d500e1fb0dafcaf63727362)。以任务及 PR 状态判断是否合入。
