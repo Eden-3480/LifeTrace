@@ -121,6 +121,18 @@ final class Transport {
         return request("sync/status",token,null);
     }
 
+    /** Device clock minus server clock, conservatively including timestamp resolution and RTT. */
+    static long[] clockEstimate(long before,long after,long elapsedMillis,long serverSeconds) {
+        // Reject long round trips, clock adjustments during the request and impossible timestamps.
+        if (serverSeconds<=0 || serverSeconds>253402300799L || before<0 || before>253402300799999L ||
+            after<before || after-before>5250 || elapsedMillis<0 || elapsedMillis>5000 ||
+            Math.abs(after-before-elapsedMillis)>250) return null;
+        long low=before-(serverSeconds*1000+999), high=after-serverSeconds*1000;
+        long center=low+(high-low)/2, uncertainty=(high-low+1)/2+1;
+        if (Math.abs(center)>365L*86400*1000 || uncertainty>3500) return null;
+        return new long[]{center,uncertainty};
+    }
+
     static String diagnostics(String expected, String device, Boolean audio, int days, long server, long now) {
         if (expected == null || !expected.equals(device))
             return "设备标识不匹配，请核对配对电脑";

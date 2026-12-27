@@ -22,6 +22,8 @@ def package(android):
             members[name]=OUT/name
     for name in ("README.md","CHANGELOG.md","API.md","DATABASE.md","ARCHITECTURE.md","ROADMAP.md",
                  "memory_guide.md","capture_guide.md","migration_guide.md","recall_guide.md","entities_guide.md","storage_guide.md","audio_evidence.md","audio.md","数据中心接入与联调.md","adapters.md","android-bridge/README.md",
+                 "navigation_guide.md","event_memory_guide.md","review_sources_guide.md","memory_tasks_guide.md",
+                 "long_memory_alpha2_guide.md","sync_device_guide.md","search_theme_guide.md","ui_beta_guide.md",
                  "examples/windows-activity.v1.jsonl","examples/hub/events.jsonl","examples/hub/phone.csv",
                  "examples/hub/health.csv","packaging/prepare-speech.ps1","packaging/先读我.md"):
         members[name.removeprefix("packaging/")]=ROOT/name

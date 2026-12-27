@@ -7,7 +7,7 @@ from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QFileInfo, QDate, QTimer, QLockFile, QSaveFile, QIODevice
+from PySide6.QtCore import Qt, QFileInfo, QDate, QTimer, QLockFile, QSaveFile, QIODevice, QSignalBlocker
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QFileDialog, QFileIconProvider, QFrame,
@@ -25,6 +25,8 @@ from storage_page import StoragePage
 from home_page import HomePage
 from memory_page import MemoryPage
 from navigation import Navigation
+from content_search_page import ContentSearch
+from theme import Theme
 from vault import Vault
 from archive_page import ArchivePage
 from assistant_page import AssistantPage
@@ -130,6 +132,7 @@ class Window(QWidget):
     def __init__(self, store, *, startup_name=None):
         super().__init__()
         self.store = store
+        self.confirmations = set()
         self.startup_name = startup_name
         self.exit_requested = False
         self.session_paused = False
@@ -203,11 +206,25 @@ class Window(QWidget):
         self.tabs.addTab(self.storage_page,"存储管理")
         self.tabs.insertTab(0,self.home,"首页")
         self.tabs.insertTab(1,self.memory_page,"AI 记忆")
+        self.content_search = ContentSearch(self)
+        self.tabs.addTab(self.content_search,"内容搜索")
         self.navigation = Navigation(self)
+        self.theme = Theme(self, STYLE)
+        dark = self.store.get("night_theme", False) is True
+        with QSignalBlocker(self.navigation.theme):
+            self.navigation.theme.setChecked(dark)
+        self.navigation.theme.setText("浅色" if dark else "深色")
+        self.theme.apply(dark)
         outer.addWidget(self.navigation,1)
         self.tabs.currentChanged.connect(self.change_page)
         self.disk_status=label("本机加密   ·   Windows 当前账户" if isinstance(store,Vault) else "演示环境   ·   无持久化")
-        outer.addLayout(row(self.disk_status,None,
+        self.privacy_state=label("")
+        self.privacy_state.setWordWrap(True)
+        self.privacy_state.setAccessibleName("前台采集及接收授权状态")
+        self.privacy_state.setToolTip("前台采集与局域网接收是独立开关。录音接收须另外允许；模型外发需核对确认，本提示不判断已发出请求是否完成。")
+        self.sync_page.toggle.clicked.connect(self.refresh_privacy)
+        self.sync_page.audio.toggled.connect(self.refresh_privacy)
+        outer.addLayout(row(self.disk_status,self.privacy_state,None,
                             button("示例周报",self.demo),
                             button("最小化到托盘",self.to_tray),button("退出",self.quit_app)))
         self.tray = QSystemTrayIcon(self)
@@ -257,16 +274,29 @@ class Window(QWidget):
         self.health_details.open()
 
     def lock_tools(self):
-        self.navigation.close_picker()
+        # A native session lock can interrupt the nested event loop of confirm().
+        for box in tuple(self.confirmations):
+            box.setText("")
+            box.setWindowTitle("")
+            box.reject()
+        actions = [self.navigation.close_picker,self.content_search.lock,self.memory_page.lock,
+                   self.sync_page.stop,self.capture_page.lock,self.assistant_page.lock,self.archive_page.lock]
         if self.health_details is not None:
-            self.health_details.reject()
-        self.memory_page.lock()
+            actions.append(self.health_details.reject)
         if self.hub.review is not None:
-            self.hub.review.reject()
-        self.sync_page.stop()
-        self.capture_page.lock()
-        self.assistant_page.lock()
-        self.archive_page.lock()
+            actions.append(self.hub.review.reject)
+        error = None
+        # A failure in one tool must not leave other sensitive pages open.
+        for action in actions:
+            try:
+                action()
+            except (OSError,sqlite3.Error,ValueError) as exc:
+                error = error or exc
+        if error is not None:
+            self.session.interrupted = True
+            self.fail(error)
+        self.refresh_privacy()
+        return error is None
 
     def demo(self):
         from datetime import timedelta
@@ -299,7 +329,69 @@ class Window(QWidget):
         finally:
             db.db.close()
 
+    def change_theme(self, dark):
+        # Explicit per-library preference; this does not modify Windows settings.
+        try:
+            self.store.set(night_theme=bool(dark))
+        except (OSError,sqlite3.Error,ValueError):
+            with QSignalBlocker(self.navigation.theme):
+                self.navigation.theme.setChecked(self.theme.active)
+            self.navigation.theme.setToolTip("无法保存主题设置，请检查本机存储")
+            return
+        self.theme.apply(dark)
+        self.navigation.theme.setText("浅色" if dark else "深色")
+        self.navigation.theme.setToolTip("切换本应用外观")
+
+    def open_content_record(self, record):
+        """Navigate to the exact rechecked record, without asking any model."""
+        if self.content_search.current() != record:
+            return False
+        day = QDate.fromString(record.day, "yyyy-MM-dd")
+        if record.kind == "notes":
+            if not self.library.discard() or self.content_search.current() != record:
+                return False
+            note = self.store.db.execute("SELECT id,title,body FROM notes WHERE id=?", record.key).fetchone()
+            if note is None:
+                return False
+            self.library.populate(note["id"],note["title"],note["body"])
+            self.library.find.clear()
+            self.navigation.go("notes")
+            self.library.list_notes()
+            return True
+        if record.kind == "local":
+            self.calendar.setDate(day)
+            self.filter.setCurrentIndex(0)
+            self.navigation.go("timeline")
+            self.refresh()
+            pos = next((i for i,r in enumerate(self.displayed) if (r["id"],)==record.key),-1)
+            if pos < 0:
+                return False
+            self.lines.setCurrentCell(pos,0)
+            self.views.setCurrentWidget(self.lines)
+            self.lines.scrollToItem(self.lines.item(pos,0))
+            return True
+        if self.hub.busy():
+            return False
+        self.hub.mode.setChecked(False)
+        with QSignalBlocker(self.hub.start_day), QSignalBlocker(self.hub.end_day):
+            self.hub.start_day.setDate(day)
+            self.hub.end_day.setDate(day)
+        self.navigation.go("hub")
+        self.hub.reload()
+        if record.kind == "archive":
+            rows = [r for r in self.hub.rows if r["kind"]=="windows"
+                    and (r["event"]["device"],r["event"]["id"])==record.key]
+        else:
+            rows = [r for r in self.hub.rows if r["kind"]==record.kind and (r["uid"],)==record.key]
+        if len(rows)!=1:
+            return False
+        self.hub.locate(rows,"内容搜索")
+        self.hub.grid.setCurrentCell(0,0)
+        return True
+
     def change_page(self,*args):
+        if self.tabs.currentWidget() is self.content_search:
+            self.content_search.reload()
         if self.tabs.currentWidget() in (self.home,self.memory_page):
             self.tabs.currentWidget().reload()
         if self.tabs.currentWidget()==self.sync_page and not self.sync_page.listener:
@@ -524,7 +616,19 @@ class Window(QWidget):
         self.library.list_notes()
 
     def confirm(self,title,msg):
-        return QMessageBox.question(self,title,msg,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.PlainText)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(title)
+        box.setText(msg)
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        self.confirmations.add(box)
+        try:
+            return box.exec() == QMessageBox.Yes
+        finally:
+            self.confirmations.discard(box)
+            box.deleteLater()
 
     def save_config(self,start=False):
         preset = self.retention.currentData()
@@ -548,6 +652,8 @@ class Window(QWidget):
                     retention.impact(self.store,policy,today)!=counts or self.archive_page.busy() or self.hub.busy()):
                 self.set_status("数据或配置已变更，请重新保存")
                 return
+        if self.stop() is False:
+            return
         requested = self.startup.isChecked()
         if self.startup_name and requested!=self.startup_current:
             try:
@@ -556,9 +662,9 @@ class Window(QWidget):
             except OSError:
                 QMessageBox.warning(self,"无法保存登录启动设置","Windows 拒绝了此次更改，请检查当前账户权限。")
                 return
-        self.stop()
         if shorter:
             self.memory_page.lock()
+            self.content_search.lock()
             self.assistant_page.invalidate()
         self.store.set(capture_mode=self.scope.currentData(),
                        allowed=sorted(self.rules[SELECTED]), excluded=sorted(self.rules[EXCLUDE]),
@@ -575,8 +681,10 @@ class Window(QWidget):
     def remove(self,all_days):
         when = None if all_days else self.selected()
         if self.confirm("删除记录",f"将暂停采集并永久删除{when or '全部日期'}的本机活动、标注、导入记录、笔记和数据中心记录（包括账单、健康和录音转写）。不删除外部原件。确定？"):
-            self.stop()
+            if self.stop() is False:
+                return
             self.memory_page.lock()
+            self.content_search.lock()
             self.store.delete(when)
             self.session.changes.clear()
             self.assistant_page.invalidate()
@@ -592,7 +700,8 @@ class Window(QWidget):
         if self.recording:
             if not self.confirm("结束当前片段","导出前将暂停记录，请在完成后手动恢复。继续？"):
                 return
-            self.stop()
+            if self.stop() is False:
+                return
         events = self.store.events(day)
         if not events:
             QMessageBox.information(self,"导出","当天没有记录。")
@@ -650,8 +759,21 @@ class Window(QWidget):
         self.notice.setText((f"共 {len(rows)} 段   ·   最新在前   ·   无输入 {self.tracker.limit//60} 分钟后停止计时，阅读和视频可能低估"
                              if rows else "暂无记录。开始记录后，在采集范围内的前台应用停留几秒。"))
 
+    def refresh_privacy(self,*_):
+        if not hasattr(self,"privacy_state"):
+            return
+        active = self.recording and not self.session_paused and not self.blocked
+        receiving = self.sync_page.listener is not None
+        text = ("采集开启" if active else "采集暂停") + " · " + (
+            ("接收含录音" if self.sync_page.core.media.enabled else "仅数据接收")
+            if receiving else "接收关闭")
+        text += " · 模型需确认"
+        if self.privacy_state.text()!=text:
+            self.privacy_state.setText(text)
+
     def set_status(self,text,error=False):
         self.status.setText(text)
+        self.refresh_privacy()
         image = self.icon_error if error else self.icon_on if self.recording else self.icon_off
         self.tray.setIcon(image)
         self.setWindowIcon(image)
@@ -678,30 +800,63 @@ class Window(QWidget):
             return
         if self.recording:
             return
-        if not automatic and not self.store.get("started_once",False):
-            self.store.set(started_once=True)
-            self.store.flush()
+        if self.session.active and self.stop() is False:
+            return
+        previous = None
         try:
+            previous = self._capture_flags()
+            if not automatic and not self.store.get("started_once",False):
+                self.store.set(started_once=True)
+            # The session writes its open marker and flushes both flags together.
             self.session.start()
         except (OSError,sqlite3.Error,ValueError) as exc:
+            self.session.active = False
+            if previous is not None and not self._restore_capture_flags(previous):
+                self.session.interrupted = True
             self.fail(exc)
             return
         self.recording = True
         self.poll()
         self.home.update_capture()
 
+    def _capture_flags(self):
+        return [tuple(row) for row in self.store.db.execute(
+            "SELECT k,v FROM settings WHERE k IN ('started_once','capture_open')")]
+
+    def _restore_capture_flags(self, previous):
+        try:
+            with self.store.db:
+                self.store.db.execute("DELETE FROM settings WHERE k IN ('started_once','capture_open')")
+                self.store.db.executemany("INSERT INTO settings VALUES(?,?)",previous)
+            self.store.flush()
+            return True
+        except (OSError,sqlite3.Error,ValueError):
+            return False
+
     def stop(self):
-        self.capture_page.stop()
-        if self.recording:
-            self.recording = False
-            if not self.session_paused and not self.blocked and windows.unlocked():
+        was_recording = self.recording
+        self.recording = False
+        previous = None
+        try:
+            self.capture_page.stop()
+            if was_recording and not self.session_paused and not self.blocked and windows.unlocked():
                 self.track(None,0)
-        self.tracker.discard()
-        self.session_paused = False
-        self.session.finish()
-        self.set_status("已暂停")
-        self.home.update_capture()
-        self.refresh()
+            self.tracker.discard()
+            self.session_paused = False
+            previous = self._capture_flags() if self.session.active else None
+            self.session.finish()
+            # From this point a successful stop is durable; errors in the
+            # read-only refresh below must not restore the open-session flag.
+            previous = None
+            self.set_status("已暂停")
+            self.home.update_capture()
+            self.refresh()
+            return True
+        except (OSError,sqlite3.Error,ValueError) as exc:
+            if previous is not None and not self._restore_capture_flags(previous):
+                self.session.interrupted = True
+            self.fail(exc)
+            return False
 
     def track(self,app,idle):
         dt = datetime.now().astimezone()
@@ -720,6 +875,7 @@ class Window(QWidget):
 
     def poll(self):
         try:
+            self.refresh_privacy()
             today = date.today()
             if today!=self.day:
                 import retention
@@ -763,7 +919,14 @@ class Window(QWidget):
             self.recording = False
         self.session.mark("锁定或睡眠")
         if not self.recording:
-            self.session.finish("解锁后需手动开始")
+            previous = self._capture_flags() if self.session.active else None
+            try:
+                self.session.finish("解锁后需手动开始")
+            except (OSError,sqlite3.Error,ValueError):
+                if previous is not None:
+                    self._restore_capture_flags(previous)
+                self.session.interrupted = True
+                raise
         self.set_status("锁定、睡眠或会话不可用")
 
     def nativeEvent(self,event_type,message):
@@ -775,10 +938,21 @@ class Window(QWidget):
             if sleeping or awake:
                 self.blocked = sleeping
             if session_lost or sleeping:
-                if self.recording:
-                    self.pause_for_session()
-                self.lock_tools()
-                self.store.flush()
+                fault = None
+                try:
+                    if self.recording:
+                        self.pause_for_session()
+                except (OSError,sqlite3.Error,ValueError) as exc:
+                    fault = exc
+                finally:
+                    self.lock_tools()
+                try:
+                    self.store.flush()
+                except (OSError,sqlite3.Error,ValueError) as exc:
+                    fault = fault or exc
+                if fault is not None:
+                    self.session.interrupted = True
+                    self.fail(fault)
             elif awake or (msg.message==0x2b1 and msg.wParam==8):
                 self.tracker.discard()
         return False,0
@@ -824,14 +998,16 @@ class Window(QWidget):
         if not self.library.discard():
             event.ignore()
             return
+        paused = self.stop()
         try:
-            self.stop()
-            self.store.flush()
+            if paused is not False:
+                self.store.flush()
         except (sqlite3.Error,ValueError,OSError) as exc:
             self.fail(exc)
-            if not self.confirm("未能保存","写入失败，强制退出可能丢失最近的修改。仍要退出？"):
-                event.ignore()
-                return
+            paused = False
+        if paused is False and not self.confirm("未能保存","暂停或写入失败，强制退出可能丢失最近修改。仍要退出？"):
+            event.ignore()
+            return
         self.ready = False
         self.timer.stop()
         self.maintenance.stop()
@@ -839,6 +1015,7 @@ class Window(QWidget):
         self.library.delay.stop()
         self.hub.delay.stop()
         self.home.timer.stop()
+        self.theme.close()
         if self.registered:
             windows.unregister(int(self.winId()))
         self.tray.hide()

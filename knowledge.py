@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import hashlib
+import calendar
 import heapq
 import json
 import math
@@ -32,14 +33,41 @@ DIGITS = str.maketrans("零〇一二两三四五六七八九","001223456789")
 CHINESE_DATE = re.compile(
     r"(?<![0-9零〇一二三四五六七八九])(?:([0-9零〇一二三四五六七八九]{4})年)?"
     r"([0-9一二两三四五六七八九十]{1,3})月([0-9一二两三四五六七八九十]{1,3})[日号]")
-REL = re.compile(r"前天|昨天|今天|[上这本](?:周|星期|礼拜)(?:一(?!共|起)|[二三四五六日天])?|上个月|上月|这个月|本月|"
-                 r"(?:最近|过去|近)(\d{1,4}|[一二两三四五六七八九十]{1,3})(天|周)")
+REL = re.compile(r"前天|昨天|今天|[上这本](?:周|星期|礼拜)(?:一(?!共|起)|[二三四五六日天])?|上个月|上月|这个月|本月|今年|本年|去年|上年|前年|"
+                 r"(?:最近|过去|近)(\d{1,4}|[一二两三四五六七八九十]{1,3})(天|周|个月|月|年)")
 PHRASE = re.compile(r'“([^”]+)”|"([^"]+)"')
 LITERAL = re.compile("|".join([PHRASE.pattern,TAG.pattern,LABEL.pattern]))
 CONCEPT = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9][a-z0-9._-]*")
 FILL = re.compile(r"最近|比较|对比|这段时间|我们|帮我|查一下|查找|有关|关于|哪些|什么|多少|多久|什么时候|有没有|怎么样|做了|用了|事情|发生|进展|情况|相关|记录|总结|分别|一起|提到|以及|[的呢吗和跟我与了在有什么是]")
 LIMIT = 120
 SCAN_LIMIT = 200000
+SCAN_TEXT_LIMIT = 50_000_000
+MAX_RANGE_DAYS = 1096
+CALENDAR_SPAN = re.compile(
+    r"(?<!\d)(?:([0-9零〇一二三四五六七八九]{4})年(?:([0-9一二两三四五六七八九十]{1,3})月)?"
+    r"|(\d{4})-(\d\d)(?![-\d]))"
+)
+
+
+def month_span(year, month):
+    first = date(year, month, 1)
+    return first, first.replace(day=calendar.monthrange(year, month)[1])
+
+
+def year_span(year):
+    return date(year, 1, 1), date(year, 12, 31)
+
+
+def shift_month(day, count):
+    year, month = divmod(day.year * 12 + day.month - 1 + count, 12)
+    month += 1
+    return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+
+
+
+def display_text(text):
+    """Source strings must not create visually misleading reference links."""
+    return text.replace("[","［").replace("]","］")
 
 
 def norm(text):
@@ -91,7 +119,7 @@ def calendar_dates(question,today):
 def date_terms(question):
     plain=LITERAL.sub(" ",question)
     return [m[0] for m in REL.finditer(plain)] or [m[0] for m in re.finditer(
-        ISO.pattern+"|"+CHINESE_DATE.pattern,plain)]
+        ISO.pattern+"|"+CHINESE_DATE.pattern+"|"+CALENDAR_SPAN.pattern,plain)]
 
 
 def periods(question, today, fallback=30):
@@ -106,6 +134,33 @@ def periods(question, today, fallback=30):
         return re.sub(token,lambda _:next(literals),plain).strip()
     question=calendar_dates(question,today)
     dates = ISO.findall(question)
+    spans = list(CALENDAR_SPAN.finditer(question))
+    if spans:
+        if dates or REL.search(question) or len(spans)>2:
+            raise ValueError("请使用一个完整年月/年份或两个同类时段；混合范围请写完整起止日期。")
+        try:
+            ranges = []
+            for match in spans:
+                year, month, iso_year, iso_month = match.groups()
+                y = number(year or iso_year)
+                ranges.append(month_span(y, number(month or iso_month)) if month or iso_month else year_span(y))
+        except ValueError:
+            raise ValueError("年月无效，请核对日期。") from None
+        if len(ranges)==2:
+            middle=question[spans[0].end():spans[1].start()].strip()
+            if middle in ("至","到","-","~","～","—"):
+                ranges=[(ranges[0][0],ranges[1][1])]
+            elif middle not in ("和","与","及","对比","比较","、"):
+                raise ValueError("请用“至”指定范围，或用“和”对比两个时段。")
+        ranges.sort()
+        if any(a>b or (b-a).days>=MAX_RANGE_DAYS for a,b in ranges) or (
+            len(ranges)==2 and ranges[0][1]>=ranges[1][0]
+        ):
+            raise ValueError("时段须按先后且不重叠；单段最多 1096 天。")
+        cleaned=CALENDAR_SPAN.sub(" ",question)
+        # Connectors are syntax, not retrieval keywords.
+        cleaned=re.sub(r"\s+(?:至|到|和|与|及|对比|比较|、|~|～|—|-)\s+"," ",cleaned)
+        return ranges,restore(cleaned)
     if dates:
         if len(dates)>2 or REL.search(question):
             raise ValueError("请用一个日期或两个起止日期。")
@@ -113,8 +168,8 @@ def periods(question, today, fallback=30):
             a,b = date.fromisoformat(dates[0]),date.fromisoformat(dates[-1])
         except ValueError:
             raise ValueError("日期无效，请使用 YYYY-MM-DD。") from None
-        if a>b or (b-a).days>=365:
-            raise ValueError("请按先后顺序输入日期，范围最多 365 天。")
+        if a>b or (b-a).days>=MAX_RANGE_DAYS:
+            raise ValueError("请按先后顺序输入日期，范围最多 1096 天。")
         rest = re.sub(r"\d{4}-\d\d-\d\d\s*(?:至|到|~|～|—|-)\s*(?=\d{4}-)"," ",question)
         return [(a,b)], restore(ISO.sub(" ",rest))
     ranges = []
@@ -122,24 +177,32 @@ def periods(question, today, fallback=30):
     month = today.replace(day=1)
     prev = month-timedelta(days=1)
     fixed = {"今天":(today,today),"本周":(monday,today),"上周":(monday-timedelta(days=7),monday-timedelta(days=1)),
-             "本月":(month,today),"上月":(prev.replace(day=1),prev)}
+             "本月":(month,today),"上月":(prev.replace(day=1),prev),
+             "今年":(today.replace(month=1,day=1),today),
+             "去年":year_span(today.year-1),"前年":year_span(today.year-2)}
     for i,name in enumerate(("昨天","前天"),1):
         day = today-timedelta(days=i)
         fixed[name]=(day,day)
     for m in REL.finditer(question):
         if m[1]:
             n = number(m[1])
-            n *= 7 if m[2]=="周" else 1
-            if not 1<=n<=365:
-                raise ValueError("请使用 1 到 365 天的时间范围。")
-            span = today-timedelta(days=n-1),today
+            if m[2] in ("月","个月","年"):
+                months=n*(12 if m[2]=="年" else 1)
+                if not 1<=months<=36:
+                    raise ValueError("请使用近 1 至 36 个月或近 1 至 3 年。")
+                span=shift_month(today+timedelta(days=1),-months),today
+            else:
+                n *= 7 if m[2]=="周" else 1
+                if not 1<=n<=365:
+                    raise ValueError("请使用 1 到 365 天的时间范围。")
+                span = today-timedelta(days=n-1),today
         else:
             name=m[0].replace("星期","周").replace("礼拜","周").replace("这周","本周")
             if name[:2] in ("上周","本周") and len(name)==3:
                 day=fixed[name[:2]][0]+timedelta(days="一二三四五六日".index(name[2].replace("天","日")))
                 span=(day,day)
             else:
-                span=fixed[{"上个月":"上月","这个月":"本月"}.get(name,name)]
+                span=fixed[{"上个月":"上月","这个月":"本月","本年":"今年","上年":"去年"}.get(name,name)]
         if span not in ranges:
             ranges.append(span)
     if len(ranges)>2:
@@ -147,6 +210,8 @@ def periods(question, today, fallback=30):
     ranges.sort()
     if len(ranges)==2 and ranges[0][1]>=ranges[1][0]:
         raise ValueError("两个时段重叠，请换用分开的时间范围。")
+    if not 1<=fallback<=MAX_RANGE_DAYS:
+        raise ValueError("默认时间范围无效。")
     return ranges or [(today-timedelta(days=fallback-1),today)], restore(REL.sub(" ",question))
 
 
@@ -262,6 +327,12 @@ class Query:
     def score(self,item,confirmed=()):
         if self.bills and item.expense is None or self.duration and not item.interval:
             return None
+        # Literal-negative records cannot qualify. Reject these before the
+        # expensive extraction of all names/tags from long unrelated bodies.
+        title_only = norm(item.title)
+        body = norm(item.body)
+        if self.phrases and any(p not in body and p not in title_only for p in self.phrases):
+            return None
         entities = set(tags(item.title+"\n"+item.body)) if item.kind in ("notes","audio") else set()
         if item.project:
             entities.add("#"+item.project)
@@ -269,13 +340,11 @@ class Query:
         if self.required and not self.required.issubset({norm(e) for e in entities}):
             return None
         title = norm(SOURCES[item.kind]+" "+item.title)
-        body = norm(item.body)
-        if self.phrases and any(p not in body and p not in norm(item.title) for p in self.phrases):
-            return None
-        def weight(t):
-            return 2 if t in title else 1 if t in body else 0
-        hits = [(weight(t)*w,t) for group,w in ((self.direct,12),(self.related,4),(self.pairs,1))
-                for t in group if t in title or t in body]
+        terms = self.direct | self.related | self.pairs | set(self.phrases)
+        positions = {t:body.find(t) for t in terms}
+        weights = {t:2 if t in title else 1 if v>=0 else 0 for t,v in positions.items()}
+        hits = [(weights[t]*w,t) for group,w in ((self.direct,12),(self.related,4),(self.pairs,1))
+                for t in group if weights[t]]
         score = sum(s for s,_ in hits)
         if self.action and ACTION.search(item.body+" "+item.title):
             score += 7
@@ -287,8 +356,8 @@ class Query:
             combined=title+"\n"+body
             if negative in combined and positive not in combined.replace(negative,""):
                 score=min(1,score)
-        matches = [(w, -body.index(t)) for w,t in hits if t in body]
-        matches.extend((100,-body.index(p)) for p in self.phrases if p in body)
+        matches = [(w,-positions[t]) for w,t in hits if positions[t]>=0]
+        matches.extend((100,-positions[p]) for p in self.phrases if positions[p]>=0)
         pos = -max(matches)[1] if matches else 0
         start = max(0,pos-64)
         snippet = ("…" if start else "")+item.body[start:start+300]+("…" if start+300<len(item.body) else "")
@@ -323,7 +392,7 @@ class Result:
             chosen = [(j,h) for j,h in enumerate(self.hits,1) if h.period==i]
             lines.append(g.bounds()+f"    ·    匹配 {g.count} 条")
             if not chosen:
-                lines.append("所选来源没有匹配的记录。")
+                lines.append("证据不足：所选来源没有匹配记录，不能据此断定事情没有发生，也不作推测。")
             elif self.query.bills:
                 lines.append("匹配支出合计 "+hub.money(g.expenses)+"（未扣退款）")
             elif self.query.duration:
@@ -335,10 +404,10 @@ class Result:
                         if norm(tag) not in self.query.required:
                             links[tag].append(f"[{n}]")
                 lines.append("同条记录提及（不推断职责）")
-                lines.extend([tag+" "+"".join(indices) for tag,indices in list(links.items())[:12]]
+                lines.extend([display_text(tag)+" "+"".join(indices) for tag,indices in list(links.items())[:12]]
                              or ["列出的记录中没有其他明确标记。"])
             for j,h in chosen[:4]:
-                lines.append(f"[{j}]  {h.day}  {h.title}\n{h.snippet[:180]}".rstrip())
+                lines.append(f"[{j}]  {h.day}  {display_text(h.title)}\n{display_text(h.snippet[:180])}".rstrip())
             lines.append("")
         return "\n".join(lines).rstrip()
 
@@ -379,6 +448,7 @@ def search(db,question,sources,today=None,fallback=30,context=()):
     query = Query(plain)
     groups = [Group(a.isoformat(),b.isoformat()) for a,b in ranges]
     scanned = 0
+    scanned_text=0
     links=associations(db)
     for i,g in enumerate(groups):
         for kind in SOURCES:
@@ -386,8 +456,11 @@ def search(db,question,sources,today=None,fallback=30,context=()):
                 continue
             for item in records(db,kind,(g.first,g.last)):
                 scanned += 1
+                scanned_text+=len(item.title)+len(item.body)
                 if scanned>SCAN_LIMIT:
                     raise ValueError("超过 20 万条记录，请缩短时段或减少来源。")
+                if scanned_text>SCAN_TEXT_LIMIT:
+                    raise ValueError("超过 5000 万字检索预算，请缩短时段或减少来源。未返回部分结果。")
                 match = query.score(item,confirmed(links,item))
                 if match is None:
                     continue
@@ -453,6 +526,8 @@ NUMBER=re.compile(r"\d+(?:[.,]\d+)*")
 
 def verify(text,hits):
     """Require an exact evidence span per claim; reject unsupported figures and obvious polarity changes."""
+    if isinstance(text,str) and text.strip() in ("证据不足","证据不足。","「证据不足」"):
+        return {}
     cited(text,len(hits))
     quotes={}
     for line in text.splitlines():
@@ -488,7 +563,7 @@ def conflicts(hits):
                 key=(tag,negative)
                 polarity=negative in text
                 if key in seen and seen[key][0]!=polarity:
-                    return f"{tag} 的状态表述不同 [{seen[key][1]}] [{i}]，可能有进展或冲突，请按日期核对。"
+                    return f"{display_text(tag)} 的状态表述不同 [{seen[key][1]}] [{i}]，可能有进展或冲突，请按日期核对。"
                 seen[key]=(polarity,i)
     return ""
 

@@ -5,6 +5,7 @@ import shutil
 
 import entities
 import knowledge as kb
+import evidence_migration as evidence
 
 LINKS = "reviewed_links"
 
@@ -51,6 +52,10 @@ class Preview:
     needed: int
     free: int | None = field(compare=False)
     stamp: tuple = field(repr=False)
+    evidence_indexes: int = 0
+    evidence_refs: int = 0
+    evidence_unavailable: int = 0
+    include_refs: bool = False
 
     @property
     def ready(self):
@@ -59,17 +64,19 @@ class Preview:
     def summary(self):
         space = "" if self.free is None else (
             f"\n预计至少预留 {self.needed/1048576:.1f} MiB，当前可用 {self.free/1048576:.1f} MiB。")
+        references = (f"\n证据笔记索引 {self.evidence_indexes} 份，共 {self.evidence_refs} 条引用；其中 {self.evidence_unavailable} 条不可核验。"
+                      if self.include_refs else "")
         return (f"新增 {self.added} 行，已有相同 {self.identical} 行，保留较长 {self.kept} 行，更新或覆盖 {self.overwrites} 行。"
                 f"\n按本机期限跳过 {self.expired} 行，无法合并的冲突 {self.conflicts} 行。"
                 f"\n有效期内含确认关联 {self.links} 条，未随包携带原件的录音记录 {self.without_audio} 条。"
-                +space+
+                +references+space+
                 "\n同编号笔记、标签及同原称的关联按归档更新，活动取较长时段。"
                 "原文版本不符的关联跳过，替换原文会清除对应本机关联和向量。")
 
 
 def retained(store, previous):
     import retention
-    ordinary = {k:v for k,v in previous.items() if k[0]!=LINKS}
+    ordinary = {k:v for k,v in previous.items() if k[0]!=LINKS and k[0] not in evidence.TABLES}
     rows = retention.retained(store,ordinary)
     for key,row in previous.items():
         if key[0]==LINKS:
@@ -81,7 +88,7 @@ def retained(store, previous):
     return rows
 
 
-def plan(store, current, previous, rows, proof, disk, clips):
+def plan(store, current, previous, rows, proof, disk, clips, *, include_refs=False):
     added = identical = kept = overwrites = conflicts = links = without_audio = 0
     for key,row in rows.items():
         table=key[0]
@@ -90,7 +97,9 @@ def plan(store, current, previous, rows, proof, disk, clips):
             links+=1
         if table=="hub_events" and row[2]=="audio" and ("media_links",key[1]) not in rows:
             without_audio+=1
-        if old is None:
+        if table in evidence.TABLES and evidence.conflict(table,key,row,current,rows):
+            conflicts+=1
+        elif old is None:
             added+=1
         elif old==row:
             identical+=1
@@ -115,4 +124,4 @@ def plan(store, current, previous, rows, proof, disk, clips):
         needed=pages*size+2*blocks+media+8*1048576
         free=shutil.disk_usage(store.path.parent).free
     return Preview(added,identical,kept,overwrites,conflicts,len(previous)-len(rows),links,without_audio,
-                   needed,free,(proof,store.db.total_changes,date.today()))
+                   needed,free,(proof,store.db.total_changes,date.today()),*evidence.summary(rows),include_refs)

@@ -109,6 +109,7 @@ final class SyncPanel {
         });
         box.addView(auto);
         now = button(box,"立即同步勾选项",() -> start(this::sync));
+        button(box,"查看近期同步检查",this::showHistory);
         button(box,"停止事件同步和自动重试",()->{
             stopped=true;
             auto.setChecked(false);
@@ -127,6 +128,27 @@ final class SyncPanel {
             new android.app.AlertDialog.Builder(main).setMessage("清除待发事件、录音待传列表和配对信息？原件和已导入电脑的记录会保留。")
                 .setPositiveButton("解除",(d,w) -> { SyncService.stop(); start(this::disconnect); }).setNegativeButton("取消",null).show());
         start(db -> prefs.getString("last",""));
+    }
+
+    private static List<String> history(SharedPreferences prefs) {
+        List<String> entries=new ArrayList<>();
+        try {
+            JSONArray previous=new JSONArray(prefs.getString("history","[]"));
+            for (int i=Math.max(0,previous.length()-12); i<previous.length(); i++) {
+                String value=previous.optString(i,"");
+                if (!value.isEmpty() && value.length()<=240) entries.add(value);
+            }
+        } catch (JSONException ignored) {}
+        return entries;
+    }
+
+    private void showHistory() {
+        List<String> entries=history(prefs);
+        Collections.reverse(entries);
+        String message=entries.isEmpty()?"尚无已完成的同步检查":String.join("\n\n",entries);
+        new android.app.AlertDialog.Builder(main).setTitle("最近完成的同步检查（本机）")
+            .setMessage(message+"\n\n仅记录检查时间及确认条数。离线、被拒绝或未完成的请求不能当作成功。")
+            .setPositiveButton("关闭",null).show();
     }
 
     private void showStop() {
@@ -300,14 +322,23 @@ final class SyncPanel {
             try {
                 source.collect(key,event -> {
                     any[0]=true;
-                    if (!source.active.getAsBoolean()) throw new InterruptedException();
+                    active.check();
+                    SyncPolicy.requireRead(prefs.getBoolean(key,false),source.granted(key));
                     batch.add(event);
                 });
                 if (!any[0]) empty.add(label(key));
             } catch (ExecutionException | TimeoutException | SecurityException | SyncSource.Unavailable e) {
                 failed.add(label(key));
             }
-            batch.flush();
+            // If permission changed during collection, drop only the unsaved
+            // buffer, retain already-authorized persisted entries, and do not send.
+            if (prefs.getBoolean(key,false) && source.granted(key)) {
+                active.check();
+                batch.flush();
+            } else {
+                categories.remove(key);
+                if (!skipped.contains(label(key))) skipped.add(label(key));
+            }
         }
         String read = (skipped.isEmpty()?"":"\n未授权 · "+String.join("、",skipped))
             +(failed.isEmpty()?"":"\n读取失败 · "+String.join("、",failed)+"，检查系统服务与权限")
@@ -336,7 +367,12 @@ final class SyncPanel {
         String result = (background?"后台 · ":"")+LocalDateTime.now().withNano(0)+" 检查完成\n新增 "+counts[0]+" · 重复 "+counts[1]
             +" · 过期 "+counts[2]+" · 已确认 "+(counts[0]+counts[1]+counts[2])+" 条";
         active.check();
-        prefs.edit().putString("last",result).apply();
+        db.whilePaired(endpoint,token,()->{
+            List<String> recent=history(prefs);
+            recent.add(result);
+            if (recent.size()>12) recent.remove(0);
+            prefs.edit().putString("last",result).putString("history",new JSONArray(recent).toString()).apply();
+        });
         return result+read;
     }
 }

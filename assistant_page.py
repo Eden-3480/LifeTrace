@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
     QLabel, QComboBox, QDateEdit, QCheckBox, QPushButton, QPlainTextEdit)
 import memory
 import hub
+from memory_digest import DAILY, PERIOD
 
 MODES = {
     "离线相关检索": ("", ""),
@@ -38,7 +39,8 @@ def documents(db, dates, sources):
     if sources[2]:
         for day, stamp, title, body, uid in db.execute(
                 """SELECT day,stamp,title,substr(body,1,400),id FROM notes
-                   WHERE day BETWEEN ? AND ? ORDER BY day DESC,stamp DESC LIMIT 100""", dates):
+                   WHERE day BETWEEN ? AND ? AND title NOT LIKE ? AND title NOT LIKE ?
+                   ORDER BY day DESC,stamp DESC LIMIT 100""", (*dates,DAILY+"%",PERIOD+"%")):
             docs.append(f"笔记 {day} {stamp} {title} #{uid[:8]} {body}")
     for enabled,kind in zip(sources[3:],("phone","health","bill","audio")):
         if not enabled:
@@ -158,7 +160,7 @@ class AssistantPage(QWidget):
         self.send = QPushButton("确认发送")
         self.send.setEnabled(False)
         row(self.query, self.prepare, self.send)
-        hint = QLabel("每类取最近 100 条，笔记和转写取前 400 字。问答最多发 10 条，语义检索使用全部候选。健康与账单属于敏感信息，请核对预览。")
+        hint = QLabel("每类取最近 100 条，笔记和转写取前 400 字。问答最多发 10 条，语义检索使用全部候选。生成的回顾和总结不作为原始笔记导出；健康、账单及录音请明确选择并核对预览。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.status = QLabel()
@@ -198,6 +200,8 @@ class AssistantPage(QWidget):
             self.discard = True
 
     def lock(self):
+        for field in self.sources[4:]:
+            field.setChecked(False)
         self.query.clear()
         self.key.clear()
         self.change()

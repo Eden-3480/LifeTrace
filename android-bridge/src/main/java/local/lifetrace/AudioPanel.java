@@ -186,11 +186,47 @@ public final class AudioPanel {
             check();
             String token=db.token(endpoint);
             try {
-                JSONObject data=new JSONObject(new Transport(endpoint).status(token));
+                Transport server=new Transport(endpoint);
+                JSONObject data=null;
+                int reported=0;
+                // Explicit tap only. Do not run this from startup or background upload.
+                for (int probe=0;probe<2;probe++) {
+                    check();
+                    if (!db.samePair(endpoint,token)) throw new InterruptedException();
+                    long start=System.currentTimeMillis(), tick=System.nanoTime();
+                    JSONObject current=new JSONObject(server.status(token));
+                    long elapsed=(System.nanoTime()-tick)/1_000_000, end=System.currentTimeMillis();
+                    check();
+                    if (!db.samePair(endpoint,token)) throw new InterruptedException();
+                    if (data==null) data=current;
+                    if (device==null || !device.equals(current.optString("device"))) break;
+                    if (current.optInt("clock_probe",0)!=1) break;
+                    long[] estimate=Transport.clockEstimate(start,end,elapsed,current.optLong("server_time",0));
+                    if (estimate!=null) {
+                        try {
+                            JSONObject sample=new JSONObject().put("offset_ms",estimate[0])
+                                .put("uncertainty_ms",estimate[1]);
+                            check();
+                            if (!db.samePair(endpoint,token)) throw new InterruptedException();
+                            JSONObject result=new JSONObject(server.post("sync/clock",token,sample.toString()));
+                            if (result.optBoolean("ok")) reported++;
+                        } catch (Transport.Failure e) {
+                            if (e.status==401) throw e;
+                            break; // Old/incompatible server: status check remains useful.
+                        } catch (IOException e) { break; }
+                    }
+                    if (probe==0) Thread.sleep(250);
+                }
                 check();
                 Boolean enabled=data.has("media_enabled") ? data.getBoolean("media_enabled") : null;
-                return Transport.diagnostics(device,data.getString("device"),enabled,
-                    data.optInt("retention_days",0),data.optLong("server_time",0),System.currentTimeMillis()/1000);
+                String confirmed=Transport.diagnostics(device,data.getString("device"),enabled,
+                    data.optInt("retention_days",0),0,0);
+                if (device!=null && device.equals(data.optString("device"))) {
+                    confirmed += reported==2 ? "\n已上报两次时钟估计，电脑可核对（不修改记录）" :
+                        reported==1 ? "\n仅一次时钟估计已上报，请再次检查" :
+                        "\n时钟未知：旧版或网络/设备时钟不适合估计";
+                }
+                return confirmed;
             } catch (Transport.Failure e) {
                 if (e.status==401) {
                     revoke(db,endpoint,token);

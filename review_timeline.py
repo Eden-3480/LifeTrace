@@ -3,7 +3,8 @@
 from datetime import datetime
 
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QPen
+from chart_theme import color as ink, accent
 from PySide6.QtWidgets import QWidget, QToolTip
 
 from cross_review import LABELS
@@ -15,13 +16,16 @@ class Timeline(QWidget):
     def __init__(self):
         super().__init__()
         self.setMouseTracking(True)
-        self.setAccessibleName("已选记录时间图，点色条查看原文，也可从左侧列表逐行查看")
+        self.setAccessibleName("已选记录时间图，方向键选择色条，回车查看原文，也可从左侧列表查看")
+        self.setFocusPolicy(Qt.StrongFocus)
         self.set_records(None, [], 0)
 
     def set_records(self, anchor, records, minutes):
         self.anchor = anchor
         self.lanes = {}
         self.targets = []
+        self.active = -1
+        self.setAccessibleDescription("暂无所选记录")
         self.setCursor(Qt.ArrowCursor)
         QToolTip.hideText()
         if anchor:
@@ -42,12 +46,13 @@ class Timeline(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(),ink(self,"surface"))
         zone = self.anchor.start.tzinfo
         begin, end = [datetime.fromtimestamp(t, zone) for t in (self.lo, self.hi)]
         fmt = "%H:%M:%S" if begin.date() == end.date() else "%m-%d %H:%M"
         left, right = 64, self.width() - 6
         span = right - left
-        painter.setPen(QColor("#526b80"))
+        painter.setPen(ink(self,"muted"))
         painter.drawText(left, 16, begin.strftime(fmt))
         last = end.strftime(fmt)
         x = right - painter.fontMetrics().horizontalAdvance(last)
@@ -59,20 +64,54 @@ class Timeline(QWidget):
 
         for n, (label, rows) in enumerate(self.lanes.items()):
             y = 26 + 19 * n
-            painter.setPen(QColor("#345168"))
+            painter.setPen(ink(self,"text"))
             painter.drawText(2, y + 10, label)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#e9f0f5"))
+            painter.setBrush(ink(self,"track"))
             painter.drawRoundedRect(QRectF(left, y, span, 11), 4, 4)
             for index, item in rows:
                 a, b = position(item.start), position(item.end)
                 rect = QRectF(min(a, right - 4), y, max(4, b - a), 11)
                 painter.setBrush(
-                    QColor("#177c70" if n == 0 else "#447aba" if item.start != item.end else "#b87521")
+                    accent(self,"#177c70" if n == 0 else "#447aba" if item.start != item.end else "#b87521")
                 )
                 painter.drawRoundedRect(rect, 3, 3)
                 self.targets.append((rect, index, item))
+        if self.hasFocus() and 0 <= self.active < len(self.targets):
+            rect,_,_=self.targets[self.active]
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(ink(self,"focus"),1.7))
+            painter.drawRoundedRect(rect.adjusted(-1,-1,1,1),3,3)
         painter.end()
+
+    def keyPressEvent(self,event):
+        if self.targets and event.key() in (Qt.Key_Left,Qt.Key_Right,Qt.Key_Up,Qt.Key_Down,Qt.Key_Home,Qt.Key_End):
+            if event.key()==Qt.Key_Home:
+                self.active=0
+            elif event.key()==Qt.Key_End:
+                self.active=len(self.targets)-1
+            else:
+                step=1 if event.key() in (Qt.Key_Right,Qt.Key_Down) else -1
+                self.active=((self.active if self.active>=0 else (-1 if step>0 else 0))+step)%len(self.targets)
+            _,_,item=self.targets[self.active]
+            self.setAccessibleDescription(item.when(self.anchor.start.tzinfo)+" "+item.title)
+            self.update()
+            event.accept()
+        elif self.targets and event.key() in (Qt.Key_Return,Qt.Key_Enter,Qt.Key_Space):
+            if self.active<0:
+                self.active=0
+            self.picked.emit(self.targets[self.active][1])
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def focusInEvent(self,event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self,event):
+        super().focusOutEvent(event)
+        self.update()
 
     def hit(self, position):
         return next(

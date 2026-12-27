@@ -1,6 +1,6 @@
 """Local, on-demand event drafts based on explicit source selections."""
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
@@ -117,39 +117,49 @@ def _convert(kind, row, zone):
     return _text_source(kind, (uid,), a, b, d["title"], d["transcript"], revision), d["transcript"]
 
 
-def _load(db, ref, zone):
-    if ref.kind in _PC:
-        select, where = _PC[ref.kind]
-        row = db.execute(f"{select} WHERE {where}", ref.key).fetchone()
-    elif ref.kind == "notes":
+def current_source(db, kind, key, zone=None):
+    """Lookup by full table-qualified key, never substitute a title match."""
+    if kind in _PC:
+        select, where = _PC[kind]
+        row = db.execute(f"{select} WHERE {where}", key).fetchone()
+    elif kind == "notes":
         row = db.execute(_NOTE + " WHERE id=? AND title NOT LIKE ? AND title NOT LIKE ?",
-                         (*ref.key, *_SKIP)).fetchone()
-    elif ref.kind in SOURCES:
-        row = db.execute(_HUB + " WHERE uid=? AND kind=?", (*ref.key, ref.kind)).fetchone()
+                         (*key, *_SKIP)).fetchone()
+    elif kind in SOURCES:
+        row = db.execute(_HUB + " WHERE uid=? AND kind=?", (*key, kind)).fetchone()
     else:
         row = None
-    if row:
-        current, body = _convert(ref.kind, row, zone)
-        if current.revision == ref.revision and current.start == ref.start and current.end >= ref.end:
-            return current, body
+    return _convert(kind, row, zone) if row else (None, "")
+
+
+def _load(db, ref, zone):
+    current, body = current_source(db, ref.kind, ref.key, zone)
+    if current and current.revision == ref.revision and current.start == ref.start and current.end >= ref.end:
+        return current, body
     raise ValueError("有依据已被修改或删除。请重新生成并核对。")
 
 
-def original(db, ref, zone=None):
-    current, body = _load(db, ref, zone)
-    details = [current.label(), current.title, current.start.isoformat(sep=" ")]
-    if current.end > current.start:
-        details.append("结束：" + current.end.isoformat(sep=" "))
-    if current.kind == "local" and current.end > ref.end:
-        details.append("当前活动已延长；草稿仍按生成时的快照计算。")
-    if current.project:
-        details.append("项目标记：" + current.project)
-    if current.kind in ("audio", "notes"):
+def original_text(item, body):
+    details = [item.label(), item.title, item.start.isoformat(sep=" ")]
+    if item.end > item.start:
+        details.append("结束：" + item.end.isoformat(sep=" "))
+    if item.project:
+        details.append("项目标记：" + item.project)
+    if item.kind in ("audio", "notes"):
         trimmed = body[:4000]
         details.extend(("", trimmed or "无正文或转写。"))
         if len(body) > len(trimmed):
             details.append("（仅展示前 4000 字）")
     return "\n".join(details)
+
+
+def original(db, ref, zone=None):
+    current, body = _load(db, ref, zone)
+    details = original_text(replace(current, end=ref.end), body)
+    if current.kind == "local" and current.end > ref.end:
+        details += "\n当前活动已延长；草稿仍按生成时的快照计算。"
+    return details
+
 
 
 def revalidate(db, refs, zone=None):
@@ -362,5 +372,5 @@ def render_period(events, first, last, *, zone=None, names=None):
     lines.extend(f"□ {task} ［第 {index} 组］" for task, index in list(tasks.items())[:12])
     if not tasks:
         lines.append("未提取到候选待办。")
-    lines.append("保存的是独立快照笔记；原件核验请在保存前进行。")
+    lines.append("保存的是独立快照笔记；确认保存后可在「已存事件」回查本机引用。")
     return "\n".join(lines)

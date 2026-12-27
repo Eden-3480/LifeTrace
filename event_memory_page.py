@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
 )
 
 import event_memory as engine
+import event_sources
+from event_library import EventLibrary
 
 
 def text(message):
@@ -60,12 +62,14 @@ class EventMemoryPage(QWidget):
         self.demo = QCheckBox("示例")
         self.generate_button = QPushButton("生成事件草稿")
         self.generate_button.setObjectName("primary")
+        self.library_button = QPushButton("已存事件")
         toolbar.addWidget(text("截至"))
         toolbar.addWidget(self.end)
         toolbar.addWidget(self.range)
         toolbar.addStretch()
         toolbar.addWidget(self.demo)
         toolbar.addWidget(self.generate_button)
+        toolbar.addWidget(self.library_button)
         layout.addLayout(toolbar)
         filters = QHBoxLayout()
         self.sources = {}
@@ -140,6 +144,8 @@ class EventMemoryPage(QWidget):
         self.split_button.clicked.connect(self.split_group)
         self.ignore_button.clicked.connect(self.ignore_group)
         self.save.clicked.connect(self.keep)
+        self.library = EventLibrary(lambda: self.host.store.db, lambda: not self.demo.isChecked(), self)
+        self.library_button.clicked.connect(self.open_library)
         self.reset()
 
     def showEvent(self, event):
@@ -160,7 +166,16 @@ class EventMemoryPage(QWidget):
     def _active(self):
         return [g for g in self.groups if not g.ignored]
 
-    def reset(self, *_):
+    def open_library(self):
+        if self.demo.isChecked():
+            return
+        self.library.clear()
+        self.library.open()
+
+    def reset(self, *_, preserve_library=False):
+        if not preserve_library:
+            self.library.lock()
+        self.library_button.setEnabled(not self.demo.isChecked())
         self.generation += 1
         self.draft = None
         self.groups.clear()
@@ -180,6 +195,7 @@ class EventMemoryPage(QWidget):
         self.reset()
         with QSignalBlocker(self.demo):
             self.demo.setChecked(False)
+        self.library_button.setEnabled(True)
         for key, box in self.sources.items():
             with QSignalBlocker(box):
                 box.setChecked(key in engine.DEFAULT)
@@ -348,11 +364,13 @@ class EventMemoryPage(QWidget):
             self.changed(self.events.currentRow())
 
     def stale(self):
-        self.reset()
+        self.reset(preserve_library=True)
         self.notice.setText("有来源记录已变更、删除或无法读取。草稿已清除，请重新生成。")
 
     def reload(self):
         # Reload is validation, never generation. Ignore harmless tracker extensions.
+        if self.library.isVisible():
+            self.library.validate()
         if not self.draft:
             return
         try:
@@ -378,12 +396,12 @@ class EventMemoryPage(QWidget):
         subject = (group.title or group.event.title) if group else (
             "日览" if self.draft.first == self.draft.last else "七日总览")
         title = engine.SAVED + stamp.date().isoformat() + " · " + subject[:96]
-        key = (title, body, stamp)
+        key = (title, body, stamp, tuple(g.event for g in groups))
         if self.saved == key:
             self.notice.setText("当前内容已保存。")
             return
         generation = self.generation
-        if not self.host.confirm("保存事件草稿", "将预览和用户说明保存为本机独立笔记？只保存快照，不复制录音原件。"):
+        if not self.host.confirm("保存事件草稿", "将预览、用户说明和原始记录引用保存为本机独立笔记？只保存快照和本机索引，不复制录音原件。"):
             return
         if generation != self.generation or self._chosen() is not group or self._body(group) != body:
             return
@@ -392,10 +410,16 @@ class EventMemoryPage(QWidget):
         except (sqlite3.Error, ValueError, OverflowError, KeyError, OSError):
             self.stale()
             return
-        error = self.persist(title, body, stamp)
-        if not error:
-            self.saved = key
-        self.notice.setText(error or "已保存。原记录不受影响，笔记沿用本机保留期。")
+        try:
+            event_sources.save(self.host.store, title, body, stamp, [g.event for g in groups])
+        except (ValueError, sqlite3.Error, OSError, OverflowError, KeyError):
+            self.notice.setText("未能保存事件及来源索引；请检查笔记保留期和磁盘后重试。")
+            return
+        self.saved = key
+        desk = getattr(self.host, "assistant_page", None)
+        if desk is not None:
+            desk.invalidate()
+        self.notice.setText("已保存。可在「已存事件」核对来源；笔记沿用本机保留期。")
 
 
 def demo(day):

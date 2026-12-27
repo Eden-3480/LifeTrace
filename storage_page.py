@@ -222,7 +222,9 @@ class StoragePage(QWidget):
                 or retention.impact(store,policy,today)!=counts or self.w.archive_page.busy()):
             self.notice.setText("数据或配置已变化，请刷新后重新预览。")
             return
-        self.w.stop()
+        if self.w.stop() is False:
+            self.notice.setText("无法确认暂停采集，已取消清理。请检查状态后重新预览。")
+            return
         if total:
             self.w.memory_page.lock()
             self.w.assistant_page.invalidate()

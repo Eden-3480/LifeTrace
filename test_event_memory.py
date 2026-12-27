@@ -11,6 +11,8 @@ from PySide6.QtWidgets import QApplication
 
 import activity
 import event_memory as em
+import event_sources as refs
+import sqlite3
 from event_memory_page import EventMemoryPage, demo
 import hub
 import memory
@@ -228,11 +230,16 @@ class EventPage(unittest.TestCase):
         self.host.confirm.return_value = True
         p.save.click()
         p.save.click()
-        self.persist.assert_called_once()
-        title, body, stamp = self.persist.call_args.args
-        self.assertTrue(title.startswith(em.SAVED))
-        self.assertEqual(stamp.date(), date.today())
-        self.assertIn("已确认的标题", body)
+        self.persist.assert_not_called()
+        d = date.today().isoformat()
+        notes = refs.search(self.store.db, d, d)
+        self.assertEqual(len(notes), 1)
+        saved = refs.load(self.store.db, notes[0].uid)
+        self.assertEqual(saved.status, "")
+        self.assertEqual(saved.note.day, d)
+        self.assertIn("已确认的标题", saved.body)
+        self.assertEqual(len(saved.refs), 3)
+        self.assertEqual({r.group for r in saved.refs}, {1, 2})
 
     def test_delete_during_confirm_rejects_stale_save(self):
         p = self.page
@@ -264,6 +271,136 @@ class EventPage(unittest.TestCase):
         self.assertEqual(p.events.count(), 3)
         self.assertTrue(p.save.isEnabled())
 
+
+    def test_saved_dialog_and_ignored_group_lock(self):
+        p = self.page
+        p.generate_button.click()
+        p.events.setCurrentRow(2)
+        p.ignore_button.click()
+        p.events.setCurrentRow(0)
+        p.save.click()
+        notes = refs.search(self.store.db, date.today().isoformat(), date.today().isoformat())
+        saved = refs.load(self.store.db, notes[0].uid)
+        self.assertEqual(len(saved.refs), 2)
+        self.assertNotIn(("example-event-c",), [r.key for r in saved.refs])
+        p.library_button.click()
+        library = p.library
+        library.search_button.click()
+        self.assertEqual(library.notes.count(), 1)
+        self.assertEqual(library.refs.count(), 2)
+        library.refs.setCurrentRow(0)
+        self.assertIn("已核对来源", library.original.toPlainText())
+        with self.store.db:
+            self.store.db.execute("UPDATE tags SET project='新项目' WHERE id='example-event-a'")
+        library.validate()
+        self.assertIn("旧引用失效", library.original.toPlainText())
+        self.assertNotIn("新项目", library.original.toPlainText())
+        p.lock()
+        self.assertFalse(library.isVisible())
+        self.assertFalse(library.note.toPlainText())
+        self.assertFalse(library.original.toPlainText())
+        self.assertEqual(library.notes.count(), 0)
+
+
+class SavedEventTests(unittest.TestCase):
+    def setUp(self):
+        self.store = demo(date.today())
+        self.db = self.store.db
+        self.addCleanup(self.db.close)
+        day = date.today()
+        self.stamp = datetime.combine(day, datetime.min.time())
+        self.title = em.SAVED + day.isoformat() + " · 示例"
+        self.events = em.generate(self.db, day, day, em.SOURCES).events
+        self.body = em.render_period(self.events, day, day)
+
+    def save(self, **kw):
+        return refs.save(self.store, kw.get("title",self.title), self.body, self.stamp, self.events)
+
+    def indexed(self):
+        return self.db.execute("SELECT count(*) FROM event_note_sources").fetchone()[0]
+
+    def test_legacy_and_missing_index_read_only(self):
+        memory.note(self.db, self.title, "旧草稿", self.stamp)
+        before = self.db.total_changes, self.db.execute("PRAGMA schema_version").fetchone()[0]
+        row = refs.search(self.db, self.stamp.date().isoformat(), self.stamp.date().isoformat())[0]
+        self.assertIn("没有本机引用", refs.load(self.db,row.uid).status)
+        self.assertEqual(before,(self.db.total_changes, self.db.execute("PRAGMA schema_version").fetchone()[0]))
+
+    def test_roundtrip_reopen_and_duplicate(self):
+        uid = self.save()
+        self.assertEqual(self.save(),uid)
+        self.assertEqual(self.indexed(),1)
+        other = activity.Store(":memory:")
+        self.addCleanup(other.db.close)
+        other.db.deserialize(self.db.serialize())
+        result = refs.load(other.db,uid)
+        self.assertEqual(result.body,self.body)
+        self.assertEqual(len(result.refs),6)
+        self.assertTrue(all(refs.resolve(other.db,r).original for r in result.refs))
+
+    def test_end_extension_and_edited_sources(self):
+        uid = self.save()
+        loaded = refs.load(self.db,uid)
+        r = next(r for r in loaded.refs if r.key == ("example-event-a",))
+        first = refs.resolve(self.db,r).original
+        with self.db:
+            self.db.execute("UPDATE activity_intervals SET end=end+42 WHERE id=?",r.key)
+        self.assertIn(first.split("\n\n")[0],refs.resolve(self.db,r).original)
+        self.assertIn("已延长",refs.resolve(self.db,r).original)
+        with self.db:
+            self.db.execute("UPDATE tags SET category='changed' WHERE id=?",r.key)
+        result = refs.resolve(self.db,r)
+        self.assertIn("旧引用失效",result.status)
+        self.assertFalse(result.original)
+        audio = next(r for r in loaded.refs if r.kind=="audio")
+        with self.db:
+            self.db.execute("DELETE FROM hub_events WHERE uid=?",audio.key)
+        self.assertIn("已删除",refs.resolve(self.db,audio).status)
+        self.assertEqual(refs.load(self.db,uid).body,self.body)
+
+    def test_note_edits_and_retention_delete_index(self):
+        uid = self.save()
+        with self.db:
+            self.db.execute("UPDATE notes SET body='人工改写' WHERE id=?",(uid,))
+        current = refs.load(self.db,uid)
+        self.assertEqual(current.refs,())
+        self.assertIn("已修改",current.status)
+        with self.db:
+            self.db.execute("DELETE FROM notes WHERE id=?",(uid,))
+        self.assertEqual(self.indexed(),0)
+        self.assertIsNone(refs.load(self.db,uid))
+
+    def test_expired_stamp_and_failed_flush_or_index_insert(self):
+        self.store.set(days=1)
+        with self.assertRaises(ValueError):
+            refs.save(self.store,self.title,self.body,self.stamp-timedelta(days=1),self.events)
+        self.assertFalse(refs._has(self.db))
+        with patch.object(self.store, "flush", side_effect=OSError("simulated")):
+            with self.assertRaises(OSError):
+                self.save()
+        self.assertEqual(self.indexed(),0)
+        self.assertFalse(refs.search(self.db,self.stamp.date().isoformat(),self.stamp.date().isoformat()))
+        with self.db:
+            self.db.execute("CREATE TRIGGER blocked BEFORE INSERT ON event_note_sources BEGIN SELECT RAISE(ABORT,'test'); END")
+        with self.assertRaises(sqlite3.Error):
+            self.save()
+        self.assertEqual(self.indexed(),0)
+        self.assertFalse(refs.search(self.db,self.stamp.date().isoformat(),self.stamp.date().isoformat()))
+
+    def test_archive_does_not_claim_portable_identity(self):
+        uid = self.save()
+        from archive_page import snapshot
+        records = snapshot(self.db)
+        self.assertFalse(any(key[0]==refs.TABLE for key in records))
+        other = activity.Store(":memory:")
+        self.addCleanup(other.db.close)
+        row = self.db.execute("SELECT * FROM notes WHERE id=?",(uid,)).fetchone()
+        with other.db:
+            other.db.execute("INSERT INTO notes VALUES(?,?,?,?,?)",tuple(row))
+        result=refs.load(other.db,uid)
+        self.assertEqual(result.body,self.body)
+        self.assertIn("没有本机引用",result.status)
+        self.assertFalse(result.refs)
 
 if __name__ == "__main__":
     unittest.main()

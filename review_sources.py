@@ -33,6 +33,7 @@ class Reference:
     key: tuple[str, ...]
     revision: str
     end: datetime
+    blocked: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,22 +79,26 @@ def _encode(items):
 
 def _decode(payload):
     data = json.loads(payload)
-    if data["version"] != 1 or not 2 <= len(data["items"]) <= review.MAX_BROWSE + 1:
+    if data["version"] not in (1, 2) or not 2 <= len(data["items"]) <= review.MAX_BROWSE + 1:
         raise ValueError("引用版本或条数不受支持。")
+    blocked = data.get("blocked", []) if data["version"] == 2 else []
+    if not isinstance(blocked, list) or any(type(i) is not int or not 0 <= i < len(data["items"]) for i in blocked):
+        raise ValueError("引用格式无效。")
+    blocked = set(blocked)
     refs = []
-    for kind, key, revision, stamp in data["items"]:
+    for index, (kind, key, revision, stamp) in enumerate(data["items"]):
         end = datetime.fromisoformat(stamp)
         if (
             kind not in review.LABELS
             or not isinstance(key, list)
             or len(key) != (2 if kind == "archive" else 1)
-            or not all(isinstance(k, str) and k for k in key)
+            or not all(isinstance(k, str) and 0 < len(k) <= 512 and chr(0) not in k for k in key)
             or not isinstance(revision, str)
             or len(bytes.fromhex(revision)) != 32
             or end.utcoffset() is None
         ):
             raise ValueError("引用版本或主键无效。")
-        refs.append(Reference(kind, tuple(key), bytes.fromhex(revision).hex(), end))
+        refs.append(Reference(kind, tuple(key), bytes.fromhex(revision).hex(), end, index in blocked))
     return tuple(refs)
 
 
@@ -139,16 +144,22 @@ def load(db, uid):
 
 def resolve(db, ref):
     """Never substitute a lookalike or expose the current body of an edited source."""
+    if ref.blocked:
+        return Resolved("归档迁移时来源缺失、过期或版本不符，旧引用不可核验。")
     try:
         item, row = review.source_row(db, ref.kind, ref.key)
         if item is None:
             return Resolved("来源已删除或不在本机")
         if item.revision.hex() != ref.revision or (
-            item.end < ref.end if item.kind == "local" else item.end != ref.end
+            item.end < ref.end if item.kind == "local" else item.kind != "notes" and item.end != ref.end
         ):
             return Resolved("来源已修改，旧引用已失效")
         if item.kind == "local":
             item = replace(item, end=ref.end)
+        elif item.kind == "notes":
+            # Raw note revision binds its original wall time; preserve the
+            # original interpretation when opening on a different time zone.
+            item = replace(item, start=ref.end, end=ref.end)
         return Resolved("已核对原件", item, review.source_body(item, row))
     except (sqlite3.Error, ValueError, TypeError, KeyError, OverflowError, OSError):
         return Resolved("来源无法读取")

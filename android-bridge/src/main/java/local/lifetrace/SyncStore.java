@@ -113,6 +113,13 @@ final class SyncStore extends SQLiteOpenHelper {
         }
     }
 
+    void whilePaired(String endpoint,String token,Runnable action) throws Exception {
+        synchronized (AUDIO_LOCK) {
+            requirePair(endpoint,token);
+            action.run();
+        }
+    }
+
     boolean clearIfPair(String endpoint,String token) throws Exception {
         synchronized (AUDIO_LOCK) {
             if (!samePair(endpoint,token)) return false;

@@ -6,6 +6,13 @@
 
 全局 days 为 0 表示永久。来源 retention 缺省或为 0 代表跟随全局，正数在全局永久时独立生效，全局有限时取较短者。
 
+## v2.0 Beta · 本地开发兼容说明
+
+- 已存事件与回顾的本机引用表分别是 event_note_sources、review_note_sources，列为 note_id（主键）、note_revision、payload。它们只保存精确笔记版本、来源类别/完整主键、版本摘要与时间快照，不复制原件正文、转写或路径。删除对应 notes 记录或到期清理触发索引删除；查询不复活旧来源。
+- 在原先普通、Media、Links、Media-Links 四种归档组合上新增显式勾选「包含已存事件与回顾的来源引用」。文件名在 .lta 前追加 -Evidence-v1，归档头使用专用 evidence-refs-v1 认证格式域；旧文件名、旧格式不变。证据索引仅随独立格式携带且只针对精确版本的已存笔记。版本2 payload 的 blocked 标记保存不可核验引用；导出缺失、原件编辑、目标机保留期筛除、身份冲突的依据不能因目标已有同名或同编号记录而解除。前台活动仅增长结束时间仍可核对原时间快照。见[迁移指南](migration_guide.md)。
+- 本机确认的待办/决定以 notes 中的派生「用户确认」快照作为创建日期保留期锚。首次明确确认保存才创建 memory_task_items(note_id 主键, kind, state, revision, note_revision, payload) 与 memory_task_history(note_id, seq, stamp, action, state, payload)，历史主键为 note_id,seq。记录用户确认状态、内容、历史版本和原件键/版本/结束时间；引用索引不复制原件文本。memory_task_cleanup 在删除 notes 后清理两表，旧库无需预建。普通及证据归档仅携带用户已确认的笔记快照，**待办/决定本机索引与状态历史均不迁移**；恢复无本机索引时只读已存正文，不假装可编辑任务。见[待办与决策](memory_tasks_guide.md)。
+- 用户主动开始采集先准备 started_once/capture_open 标记，持久保存成功后才采样；已知写盘异常恢复原标记行并停止、必要时保守标记异常中断。暂停或锁屏失败不得伪造活动、继续删除／恢复等后续操作。gap 原因只保留内存；时钟回退清旧状态，缺采样处保持未知。外观 night_theme 属本机偏好，不更改系统设置、不随归档迁移。
+
 ## 1.7 本机派生数据
 
 - `semantic_vectors(kind,source_id,device,day,revision,pos,vector)` 按来源、原始标识、设备及段起点唯一。首次预览建表，确认后保存归一化的单精度向量。正文按需从原记录读取。模型维度变化需清空后重建。

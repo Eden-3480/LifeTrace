@@ -67,6 +67,34 @@ public class MobileCheck {
             try { MediaUpload.serial(n,i->{throw new AssertionError();}); throw new AssertionError(); }
             catch (IllegalArgumentException expected) {}
         }
+        for (boolean selected:new boolean[]{true,false}) for (boolean granted:new boolean[]{true,false}) {
+            try {
+                SyncPolicy.requireRead(selected,granted);
+                check(selected && granted);
+            } catch (SecurityException expected) { check(!selected || !granted); }
+        }
+        var cursor=new SyncPolicy.PageCursor();
+        check(cursor.advance(11) && cursor.advance(22));
+        try { cursor.advance(11); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) {}
+        check(!cursor.advance(-1));
+        var clips=new ArrayList<String>();
+        Sessions sessions=new Sessions((app,a,b)->clips.add(app+":"+a+"-"+b));
+        sessions.resume("demo","A",1000);
+        sessions.resume("demo","A",2000);  // duplicate callback must not erase first boundary
+        sessions.pause("demo","A",5000);
+        sessions.resume("demo","B",6000);
+        sessions.clear();  // device shutdown/screen off, no invented tail
+        sessions.pause("demo","B",9000);
+        check(clips.equals(List.of("demo:1000-5000")));
+        long[] ahead=Transport.clockEstimate(1700000400000L,1700000400200L,200,1700000000L);
+        check(ahead!=null && ahead[0]-ahead[1]>300000 && ahead[1]>=500);
+        long[] behind=Transport.clockEstimate(1699999599000L,1699999599200L,200,1700000000L);
+        check(behind!=null && behind[0]+behind[1]<-300000);
+        check(Transport.clockEstimate(1700000000000L,1700000010000L,10000,1700000000L)==null);
+        check(Transport.clockEstimate(1700000003000L,1700000000000L,100,1700000000L)==null);
+        check(Transport.clockEstimate(1700000000000L,1700000002000L,100,1700000000L)==null);
+        check(Transport.clockEstimate(1700000000000L,1700000000100L,100,0)==null);
         checkQueue();
     }
 

@@ -9,7 +9,7 @@ final class Sessions {
     Sessions(Sink sink) { this.sink = sink; }
 
     void resume(String app, String activity, long time) {
-        open.computeIfAbsent(app, ignored -> new HashMap<>()).put(activity, time);
+        open.computeIfAbsent(app, ignored -> new HashMap<>()).merge(activity, time, Math::min);
     }
 
     void pause(String app, String activity, long time) throws Exception {

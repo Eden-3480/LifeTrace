@@ -1,5 +1,6 @@
 """Foreground coverage uses only local intervals. Gap explanations are volatile."""
-from collections import Counter, deque
+from collections import Counter, deque, defaultdict
+from time import monotonic
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -37,14 +38,14 @@ def daily(db, day, now=None):
     now = now or datetime.now()
     elapsed = wall(now) if day == now.date() else 86400 if day < now.date() else 0
     intervals=[]
-    apps=Counter()
+    by_app=defaultdict(list)
     for app,start,end,offset in db.execute(
             "SELECT app,start,end,offset FROM activity_intervals WHERE day=?", (day.isoformat(),)):
         a=(start+offset*60)%86400
         b=min(elapsed,a+end-start)
         if b>a:
             intervals.append((a,b))
-            apps[app]+=b-a
+            by_app[app].append((a,b))
     cursor=recorded=0
     gaps=[]
     for a,b in sorted(intervals):
@@ -54,6 +55,14 @@ def daily(db, day, now=None):
         cursor=max(cursor,b)
     if elapsed-cursor>=300:
         gaps.append((cursor,elapsed))
+    # Repeated displayed wall time (e.g. offset changes) and duplicate rows
+    # must not inflate the per-application ranking either.
+    apps=Counter()
+    for app, ranges in by_app.items():
+        end=0
+        for a,b in sorted(ranges):
+            apps[app]+=max(0,b-max(end,a))
+            end=max(end,b)
     return Report(elapsed,recorded,cursor or None,tuple(gaps),tuple(apps.most_common()))
 
 
@@ -64,12 +73,26 @@ class Session:
         self.interrupted=bool(store.get("capture_open",False))
         self.active=False
         self.changes=deque(maxlen=512)
+        self.observed_at=None
+        self.observed_tick=None
         self.mark("上次未正常停止" if self.interrupted else "尚未开始")
 
     def mark(self,reason,now=None):
-        if self.changes and self.changes[-1][1]==reason:
-            return
-        self.changes.append((now or datetime.now(),reason))
+        now=now or datetime.now()
+        tick=monotonic()
+        if self.changes and self.observed_at is not None:
+            wall_gap=(now-self.observed_at).total_seconds()
+            elapsed=tick-self.observed_tick
+            # On clock rollback or a large wall/monotonic discrepancy, do
+            # not attribute unrelated displayed wall time to past states.
+            if wall_gap < 0:
+                self.changes.clear()
+            elif self.changes[-1][1] in ("记录中","空闲中","应用不在范围内","前台不可用","等待采样") and (wall_gap>10 or abs(wall_gap-elapsed)>2):
+                # Only the last observation is known; missed polls are unknown.
+                self.changes.append((self.observed_at,"无状态记录"))
+        self.observed_at,self.observed_tick=now,tick
+        if not self.changes or self.changes[-1][1]!=reason:
+            self.changes.append((now,reason))
 
     def start(self):
         self.store.set(capture_open=True)
@@ -91,8 +114,12 @@ class Session:
         now=now or datetime.now()
         origin=datetime.combine(day,datetime.min.time())
         totals=Counter()
-        for (start,reason),stop in zip(events,[e[0] for e in events[1:]]+[now]):
-            if reason=="记录中":
+        last=now
+        if events and self.observed_at is not None and events[-1][1] in (
+                "记录中","空闲中","应用不在范围内","前台不可用","等待采样"):
+            last=min(now,self.observed_at+timedelta(seconds=2))
+        for (start,reason),stop in zip(events,[e[0] for e in events[1:]]+[last]):
+            if reason in ("记录中","无状态记录"):
                 continue
             seconds=min((stop-origin).total_seconds(),b)-max((start-origin).total_seconds(),a)
             if seconds>0:
