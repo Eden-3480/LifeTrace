@@ -2,6 +2,12 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
+## 2.0.0-rc.1 · 候选验收
+
+- [#11](https://github.com/Eden-3480/LifeTrace/pull/11)、[#13](https://github.com/Eden-3480/LifeTrace/pull/13)、[#15](https://github.com/Eden-3480/LifeTrace/pull/15) 已依次合入。主线 e528d6a、a633aed 和 1d85a4a 的 Windows 与 Android 检查逐次通过。RC 分支与审查状态见[任务 #16](https://github.com/Eden-3480/LifeTrace/issues/16)。
+- 以模拟 v1.1、v1.2 结构验证加密库升级、写入失败重试、保留期和归档往返。安装器自检覆盖部分写入、文件锁定、更新回滚、重试和卸载。Java 本机 HTTPS 联调覆盖事件、分片和完成确认中断，核对重复入库与录音原件。
+- 本地调试 APK 与上一版本机签名一致。实际覆盖安装、生产签名、Health Connect 授权、OPPO 手表真机、局域网和物理断电仍待[隔离复测](RC_CHECKLIST.md)。
+
 ## v2.0 Beta · 集成验收
 
 - 基于 [Alpha PR #13](https://github.com/Eden-3480/LifeTrace/pull/13) 的 40e9b9a，包含 Alpha2 和 Beta 的累计改动。正式版号不变。分支、CI 和合并状态见[任务 #14](https://github.com/Eden-3480/LifeTrace/issues/14)。

@@ -6,12 +6,13 @@ using System.Windows.Forms;
 using System.Runtime.InteropServices;
 
 [assembly: AssemblyTitle("LifeTrace Setup")]
-[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyVersion("2.0.0.1")]
+[assembly: AssemblyInformationalVersion("2.0.0-rc.1")]
 
 internal static class Setup {
     const string App = "LifeTrace.exe";
     const string Mark = "LifeTrace.installed";
-    const string Title = "LifeTrace 1.9";
+    const string Title = "LifeTrace 2.0.0-rc.1";
 
     static void EnsureLocal(string path) {
         if ((File.Exists(path) || Directory.Exists(path)) &&
@@ -23,7 +24,8 @@ internal static class Setup {
         using (var input = File.OpenRead(file))
             return BitConverter.ToString(sha.ComputeHash(input));
     }
-    static void Write(string folder) {
+    static void Write(string folder, Action<string,string> writeMarker = null) {
+        if (writeMarker == null) writeMarker = File.WriteAllText;
         EnsureLocal(folder);
         Directory.CreateDirectory(folder);
         string app = Path.Combine(folder,App), marker = Path.Combine(folder,Mark);
@@ -33,14 +35,20 @@ internal static class Setup {
             throw new IOException("目标位置已有其他或已改动的程序，已保留原文件。");
         var id = Guid.NewGuid().ToString("N");
         string tmp = Path.Combine(folder,id+".tmp"), previous = tmp+".old";
+        string stagedMarker = tmp+".marker";
         try {
             using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream(App))
             using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
                 source.CopyTo(output);
             string hash = Digest(tmp);
+            // Finish writing the new marker before touching either installed file.
+            writeMarker(stagedMarker,hash);
             if (File.Exists(app)) File.Replace(tmp,app,previous);
             else File.Move(tmp,app);
-            try { File.WriteAllText(marker,hash); }
+            try {
+                if (File.Exists(marker)) File.Replace(stagedMarker,marker,null);
+                else File.Move(stagedMarker,marker);
+            }
             catch {
                 if (File.Exists(previous)) File.Replace(previous,app,null);
                 else File.Delete(app);
@@ -48,7 +56,10 @@ internal static class Setup {
             }
             if (File.Exists(previous)) File.Delete(previous);
         }
-        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        finally {
+            if (File.Exists(tmp)) File.Delete(tmp);
+            if (File.Exists(stagedMarker)) File.Delete(stagedMarker);
+        }
     }
     static void Remove(string folder) {
         EnsureLocal(folder);
@@ -79,20 +90,56 @@ internal static class Setup {
             entry.Save();
         }
     }
+    static bool WriteFails(string folder, Action<string,string> writeMarker = null) {
+        try { Write(folder,writeMarker); }
+        catch (IOException) { return true; }
+        return false;
+    }
     static int Check() {
         string temp = Path.Combine(Path.GetTempPath(),"LifeTrace-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
+        string app = Path.Combine(temp,App), marker = Path.Combine(temp,Mark);
         string keep = Path.Combine(temp,"unrelated");
         try {
             File.WriteAllText(keep,"sample");
+            Directory.CreateDirectory(marker);
+            if (!WriteFails(temp) || File.Exists(app) || Directory.GetFileSystemEntries(temp).Length != 2)
+                return 9;
+            Directory.Delete(marker);
+
             Write(temp);
+            string nextHash = Digest(app);
+            if (File.ReadAllText(marker) != nextHash) return 2;
+            Remove(temp);
+            if (File.Exists(app) || File.Exists(marker)) return 3;
+
+            File.WriteAllText(app,"synthetic LifeTrace 1.9 program");
+            string oldHash = Digest(app);
+            File.WriteAllText(marker,oldHash,System.Text.Encoding.UTF8);
+            string oldMarkerHash = Digest(marker);
+            bool partialWrite = false;
+            if (!WriteFails(temp,(path,hash) => {
+                File.WriteAllText(path,hash.Substring(0,8));
+                partialWrite = true;
+                throw new IOException("Simulated incomplete marker write");
+            }) || !partialWrite || Digest(app) != oldHash || Digest(marker) != oldMarkerHash)
+                return 4;
+
+            using (File.Open(marker,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                if (!WriteFails(temp) || Digest(app) != oldHash || Digest(marker) != oldMarkerHash)
+                    return 5;
+            }
+            if (Directory.GetFileSystemEntries(temp).Length != 3) return 6;
+
+            Write(temp);
+            if (Digest(app) != nextHash || File.ReadAllText(marker) != nextHash) return 7;
             Write(temp);
             Remove(temp);
-            if (File.Exists(Path.Combine(temp,App)) || File.ReadAllText(keep)!="sample") return 2;
-            File.Delete(keep);
-            Directory.Delete(temp);
+            if (Directory.GetFileSystemEntries(temp).Length != 1 || File.ReadAllText(keep) != "sample")
+                return 8;
             return 0;
         } catch {return 1;}
+        finally { Directory.Delete(temp,true); }
     }
     [STAThread]
     static int Main(string[] args) {

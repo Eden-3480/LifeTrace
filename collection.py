@@ -5,7 +5,7 @@ ALL = "all"
 EXCLUDE = "exclude"
 SELECTED = "selected"
 MODES = (ALL, EXCLUDE, SELECTED)
-VERSION = "1.9"
+VERSION = "2.0.0-rc.1"
 TRIAL_PROFILE = "LifeTrace-1.6.1-Trial"
 
 

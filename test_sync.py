@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from activity import Store
 import hub
-from sync_server import Listener, SyncCore, identity
+from sync_server import Handler, Listener, SyncCore, identity
 from vault import Vault
 
 
@@ -317,8 +317,28 @@ class SyncTests(unittest.TestCase):
                            cwd=base, check=True, timeout=45)
             self.core.media.root=Path(output)/"recordings"
             self.core.media.allow(True)
-            listener = self.listen()
-            with subprocess.Popen(["java","-cp",output,"local.lifetrace.SyncProbe","--media",str(wav)],
+            dropped = set()
+
+            class TruncatedAckHandler(Handler):
+                def do_POST(self):
+                    route = self.path.rsplit("/", 1)[-1]
+                    if route not in ("events", "chunk", "finish") or route in dropped:
+                        return super().do_POST()
+                    status, response = self.request_json()
+                    body = hub.dump(response).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    # Lose the acknowledgement after accepting the events or audio bytes.
+                    if status == 200 and (route != "chunk" or response["offset"] == wav.stat().st_size):
+                        dropped.add(route)
+                        body = body[:-1]
+                    self.wfile.write(body)
+
+            with patch("sync_server.Handler", TruncatedAckHandler):
+                listener = self.listen()
+            with subprocess.Popen(["java","-cp",output,"local.lifetrace.SyncProbe","--media",str(wav),
+                                   "--truncated-acks"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
                 proc.stdin.write(listener.endpoint+"|"+self.core.issue()+"\n")
                 proc.stdin.close()
@@ -331,8 +351,10 @@ class SyncTests(unittest.TestCase):
                     self.fail("Java probe timed out")
                 result = proc.stdout.read()
                 self.assertEqual(proc.returncode, 0, result)
+                self.assertIn("event acknowledgement recovered", result)
                 self.assertIn("revoked 401", result)
                 self.assertIn("media resumed and deduplicated",result)
+            self.assertEqual(dropped, {"events", "chunk", "finish"})
             self.assertFalse(self.core.devices)
             self.assertEqual(self.store.db.execute("SELECT count(*) FROM hub_events").fetchone()[0], 3)
             digest=self.store.db.execute("SELECT digest FROM media_links").fetchone()[0]

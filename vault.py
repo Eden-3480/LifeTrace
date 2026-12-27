@@ -1,5 +1,6 @@
 """Profile-bound Windows Data Protection for an in-memory SQLite database."""
 import ctypes as c
+from contextlib import closing
 from ctypes import wintypes as w
 import os
 import sqlite3
@@ -59,16 +60,21 @@ class Vault(Store):
         legacy = root/"activity.sqlite3"
         self.migrated = False
         super().__init__(":memory:")
+        try:
+            self._load(legacy)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _load(self, legacy):
         self.db.execute("PRAGMA temp_store=MEMORY")
-        if self.path.exists():
+        existing = self.path.exists()
+        if existing:
             self.db.deserialize(protect(self.path.read_bytes(), True))
         elif legacy.exists():
-            old = sqlite3.connect(legacy.resolve().as_uri()+"?mode=ro",uri=True)
-            try:
+            with closing(sqlite3.connect(legacy.resolve().as_uri()+"?mode=ro", uri=True)) as old:
                 old.backup(self.db)
-                self.migrated = True
-            finally:
-                old.close()
+            self.migrated = True
         if self.db.execute("PRAGMA quick_check").fetchone()[0]!="ok":
             raise sqlite3.DatabaseError("数据库校验未通过")
         self.db.execute("PRAGMA trusted_schema=OFF")
@@ -76,11 +82,15 @@ class Vault(Store):
         self.device = self.get("device",None)
         if not self.device:
             raise sqlite3.DatabaseError("缺少设备标识")
+        self.checkpoint = self.db.total_changes if existing else -1
+        # SQLite total_changes does not count initialization that only creates schema objects.
+        schema = self.db.execute("PRAGMA schema_version").fetchone()[0]
         import memory
         memory.initialize(self.db)
         import hub
         hub.init(self.db)
-        self.checkpoint = self.db.total_changes if self.path.exists() else -1
+        if self.db.execute("PRAGMA schema_version").fetchone()[0] != schema:
+            self.checkpoint = -1
         self.flush()
 
     def flush(self):

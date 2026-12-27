@@ -51,9 +51,13 @@ public class SyncProbe {
             check(t.post("sync/clock",token,"{\"offset_ms\":400000,\"uncertainty_ms\":600}").contains("\"ok\":true"));
             Thread.sleep(250);
             check(t.post("sync/clock",token,"{\"offset_ms\":400100,\"uncertainty_ms\":650}").contains("\"ok\":true"));
-            for (String key : new String[]{"inserted","duplicates"}) {
-                String result = t.post("sync/events",token,body).replaceAll("\\s","");
-                check(result.contains("\"ok\":true") && result.contains("\""+key+"\":2"));
+            boolean truncatedAcks=args.length>2 && args[2].equals("--truncated-acks");
+            for (String key : new String[]{truncatedAcks?"duplicates":"inserted","duplicates"}) {
+                int[] retries={0};
+                String result = Transport.retry(()->{},()->t.post("sync/events",token,body),
+                    n->retries[0]++,ms->{}).replaceAll("\\s","");
+                check(result.endsWith("}") && result.contains("\"ok\":true") && result.contains("\""+key+"\":2"));
+                if (retries[0]>0) System.out.println("event acknowledgement recovered");
                 System.out.println(key+" 2");
             }
             if (args.length>0 && args[0].equals("--media")) {
@@ -71,13 +75,12 @@ public class SyncProbe {
                     attempts[0]++;
                     upload.send(t,token,title,start,p->{
                         if(p>0 && p<100) resumed[0]=true;
-                        if(attempts[0]==2 && p>0) throw new AssertionError();
+                        if(truncatedAcks && attempts[0]>=2 && p>0 && p<100) throw new AssertionError();
+                        if(truncatedAcks && attempts[0]==3 && p>0) throw new AssertionError();
                     });
-                    // Simulate a lost finish acknowledgement after Windows committed the WAV.
-                    if (attempts[0]==1) throw new java.net.SocketTimeoutException();
                     return true;
                 },n->{},ms->{});
-                check(resumed[0] && attempts[0]==2);
+                check(resumed[0] && attempts[0]==(truncatedAcks?3:1));
                 upload.send(t,token,title,start,p->{ if(p>0) throw new AssertionError(); });
                 System.out.println("media resumed and deduplicated");
 
