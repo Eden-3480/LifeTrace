@@ -5,7 +5,8 @@ from html import escape
 import json
 
 from PySide6.QtCore import QDate, QRectF, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QPen
+from chart_theme import color as ink, accent, night
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDateEdit, QFrame, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -167,20 +168,20 @@ class Timeline(QWidget):
         scale = (right - left) / 1440
         with QPainter(self) as p:
             p.setRenderHint(QPainter.Antialiasing)
-            p.fillRect(self.rect(), QColor("white"))
+            p.fillRect(self.rect(), ink(self,"surface"))
             for i, (kind, value, spans) in enumerate(self.lanes):
                 y = (i + .5) * step
-                color = QColor(LANES[kind])
+                color = accent(self,LANES[kind])
                 if i == self.active:
-                    p.fillRect(QRectF(0, i * step, self.width(), step), QColor("#edf6f8"))
+                    p.fillRect(QRectF(0, i * step, self.width(), step), ink(self,"selected"))
                 p.setPen(Qt.NoPen)
                 p.setBrush(color)
                 p.drawEllipse(QRectF(5, y - 4, 8, 8))
-                p.setPen(QColor("#263f57"))
+                p.setPen(ink(self,"text"))
                 p.drawText(QRectF(20, y - 10, 40, 20), Qt.AlignVCenter, hub.NAMES[kind])
                 p.drawText(QRectF(right + 4, y - 10, 86, 20), Qt.AlignRight | Qt.AlignVCenter, value)
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor("#eef3f8"))
+                p.setBrush(ink(self,"track"))
                 p.drawRoundedRect(QRectF(left, y - 5, right - left, 10), 5, 5)
                 p.setBrush(color)
                 for a, b in spans:
@@ -189,7 +190,7 @@ class Timeline(QWidget):
                     p.drawRoundedRect(QRectF(x, y - 6, width, 12), 2.5, 2.5)
             for hour in range(0, 25, 3):
                 x = left + hour * 60 * scale
-                p.setPen(QColor("#60768c"))
+                p.setPen(ink(self,"muted"))
                 p.drawText(QRectF(x - 25, bottom + 1, 50, 20), Qt.AlignCenter, f"{hour:02}:00")
 
 
@@ -244,20 +245,24 @@ class WeekChart(QWidget):
         width = min(32, step * .54)
         with QPainter(self) as p:
             p.setRenderHint(QPainter.Antialiasing)
-            p.fillRect(self.rect(), QColor("white"))
+            p.fillRect(self.rect(), ink(self,"surface"))
             for i, (day, value, _) in enumerate(self.points):
                 mid = step * (i + .5)
-                color = QColor(self.color)
-                if i != self.index:
+                color = accent(self,self.color)
+                if i != self.index and not night(self):
                     color.setAlpha(125)
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor("#f2f5f9"))
+                p.setBrush(ink(self,"track"))
                 p.drawRoundedRect(QRectF(mid - width / 2, 3, width, base - 3), 4, 4)
                 if value is not None:
                     h = max(3, (base - 3) * value / peak)
                     p.setBrush(color)
                     p.drawRoundedRect(QRectF(mid - width / 2, base - h, width, h), 3, 3)
-                p.setPen(self.color if i == self.index else QColor("#597086"))
+                if i == self.index and night(self):
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(ink(self,"focus"),1.5))
+                    p.drawRoundedRect(QRectF(mid-width/2-1,2,width+2,base-1),4,4)
+                p.setPen(accent(self,self.color,"surface") if i == self.index else ink(self,"muted"))
                 p.drawText(QRectF(mid - step / 2, base + 3, step, 20), Qt.AlignCenter, day[-2:] + "日")
 
 

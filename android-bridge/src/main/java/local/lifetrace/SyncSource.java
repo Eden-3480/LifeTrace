@@ -43,7 +43,13 @@ final class SyncSource {
     boolean granted(String category) {
         return category.equals("USAGE") ? usageAllowed() : allowed(category);
     }
+    private void requireAccess(String category) throws InterruptedException {
+        if (!active.getAsBoolean()) throw new InterruptedException();
+        SyncPolicy.requireRead(true,granted(category));
+    }
+
     void collect(String category,Sink out) throws Exception {
+        requireAccess(category);
         Instant end = Instant.now(), begin = end.minus(Duration.ofDays(7));
         if (category.equals("USAGE")) usage(out,begin,end);
         else for (var entry : TYPES.entrySet())
@@ -57,10 +63,14 @@ final class SyncSource {
             .put("id",id).put("start",iso(a)).put("end",iso(b)).put("data",data).toString());
     }
     void usage(Sink out, Instant begin, Instant end) throws Exception {
+        requireAccess("USAGE");
         UsageEvents events = context.getSystemService(UsageStatsManager.class)
             .queryEvents(begin.toEpochMilli(),end.toEpochMilli());
-        Sessions sessions = new Sessions((app,a,b) -> write(out,false,app+"-"+a+"-"+b,
-            Instant.ofEpochMilli(a), Instant.ofEpochMilli(b), new JSONObject().put("app",app)));
+        Sessions sessions = new Sessions((app,a,b) -> {
+            requireAccess("USAGE");
+            write(out,false,app+"-"+a+"-"+b,Instant.ofEpochMilli(a), Instant.ofEpochMilli(b),
+                new JSONObject().put("app",app));
+        });
         UsageEvents.Event e = new UsageEvents.Event();
         if (events==null) throw new SecurityException();
         while (events.getNextEvent(e)) {
@@ -82,8 +92,10 @@ final class SyncSource {
         HealthConnectManager manager = context.getSystemService(HealthConnectManager.class);
         if (manager==null) throw new Unavailable();
         long token = -1;
+        SyncPolicy.PageCursor cursor=new SyncPolicy.PageCursor();
+        String category=TYPES.get(type);
         do {
-            if (!active.getAsBoolean()) throw new InterruptedException();
+            requireAccess(category);
             var builder = new ReadRecordsRequestUsingFilters.Builder<>(type)
                 .setTimeRangeFilter(new TimeInstantRangeFilter.Builder().setStartTime(begin).setEndTime(end).build()).setPageSize(500);
             if (token != -1) builder.setPageToken(token);
@@ -94,9 +106,19 @@ final class SyncSource {
                     public void onError(HealthConnectException e) { future.completeExceptionally(e); }
                 });
             var page = future.get(60,TimeUnit.SECONDS);
-            for (T record : page.getRecords()) convert(out,record);
+            // Permission can change while waiting on the provider callback.
+            requireAccess(category);
+            for (T record : page.getRecords()) {
+                requireAccess(category);
+                convert(out,record);
+            }
             token = page.getNextPageToken();
-        } while (token != -1);
+            try {
+                if (!cursor.advance(token)) break;
+            } catch (IllegalArgumentException e) {
+                throw new Unavailable();
+            }
+        } while (true);
     }
 
     private void convert(Sink out, Record record) throws Exception {

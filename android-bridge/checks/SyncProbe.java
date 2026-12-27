@@ -47,6 +47,10 @@ public class SyncProbe {
             String status = t.status(token);
             check(status.contains(device) && status.contains("\"media_enabled\"")
                     && status.contains("\"server_time\"") && status.contains("\"retention_days\""));
+            check(status.contains("\"clock_probe\":1"));
+            check(t.post("sync/clock",token,"{\"offset_ms\":400000,\"uncertainty_ms\":600}").contains("\"ok\":true"));
+            Thread.sleep(250);
+            check(t.post("sync/clock",token,"{\"offset_ms\":400100,\"uncertainty_ms\":650}").contains("\"ok\":true"));
             for (String key : new String[]{"inserted","duplicates"}) {
                 String result = t.post("sync/events",token,body).replaceAll("\\s","");
                 check(result.contains("\"ok\":true") && result.contains("\""+key+"\":2"));
@@ -106,6 +110,8 @@ public class SyncProbe {
         try { t.status(token); throw new AssertionError(); }
         catch (Transport.Failure expected) { check(expected.status==401); }
         try { t.post("sync/events",token,body); throw new AssertionError(); }
+        catch (Transport.Failure expected) { check(expected.status==401); }
+        try { t.post("sync/clock",token,"{\"offset_ms\":0,\"uncertainty_ms\":500}"); throw new AssertionError(); }
         catch (Transport.Failure expected) { check(expected.status==401); }
         System.out.println("revoked 401");
     }

@@ -27,6 +27,9 @@ import retention
 from media_sync import Media
 
 MAX_BYTES = 1024 * 1024
+DELIVERY_HISTORY = 12
+CLOCK_MAX_AGE = 600
+CLOCK_MAX_OFFSET = 365 * 86400 * 1000
 NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
 ROUTES = {"sync/events": ("phone", "health", "audio"), "sync/usage": ("phone",),
           "sync/health": ("health",), "sync/audio": ("audio",)}
@@ -102,6 +105,8 @@ class SyncCore:
         self.history = deque(maxlen=50)
         self._failures = deque(maxlen=50)
         self.feedback = {}  # Last unresolved upload problem by authenticated device and channel.
+        self.failures = {}  # Bounded authenticated errors, local runtime only.
+        self.clocks = {}    # Explicit device estimates only; never infer from events.
 
     def issue(self, watch=False):
         self.watch = watch
@@ -120,20 +125,74 @@ class SyncCore:
         self.store.flush()
         self.version += 1
 
-    def _confirm(self,device):
-        # A failed durable write must not appear as the last confirmed upload.
-        previous = device["last"]
-        device["last"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    def _confirm(self, device, channel, counts=None):
+        # Persist bounded receipt summaries in the existing encrypted device setting.
+        # No event content or identifiers are copied into the summaries.
+        previous = dict(device)
+        at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        device["last"] = at
+        device["last_"+channel] = at
+        entry = dict(at=at, channel=channel)
+        if counts is not None:
+            entry.update(counts)
+            for key, n in counts.items():
+                device[key] += n
+        device["deliveries"] = (device.get("deliveries", []) + [entry])[-DELIVERY_HISTORY:]
         try:
             self.save()
-        except (OSError,sqlite3.Error):
-            device["last"] = previous
+        except (OSError, sqlite3.Error):
+            device.clear()
+            device.update(previous)
             self.store.set(sync_devices=self.devices)
             raise
+
+    def _clock(self, device, data):
+        # Capability is advertised in sync/status; only a foreground, explicitly
+        # initiated diagnostic should send this derived estimate.
+        if set(data) != {"offset_ms", "uncertainty_ms"}:
+            return error(400, "invalid_clock_estimate")
+        offset, uncertainty = data["offset_ms"], data["uncertainty_ms"]
+        if (type(offset) is not int or abs(offset) > CLOCK_MAX_OFFSET or
+                type(uncertainty) is not int or not 500 <= uncertainty <= 3500):
+            return error(400, "invalid_clock_estimate")
+        key = device["device"]
+        now = time.monotonic()
+        old = self.clocks.get(key, [])
+        old = [sample for sample in old if 0 <= now-sample[0] < CLOCK_MAX_AGE]
+        # Rapid repeated requests cannot count as a second estimate.
+        if not old or now-old[-1][0] >= .2:
+            old.append((now, offset, uncertainty))
+            self.clocks[key] = old[-2:]
+            self.version += 1
+        return 200, {"ok": True}
+
+    def clock_summary(self, key):
+        now = time.monotonic()
+        samples = [s for s in self.clocks.get(key, []) if 0 <= now-s[0] < CLOCK_MAX_AGE]
+        if not samples:
+            return "未知 · 在设备端检查电脑连接"
+        if len(samples) < 2:
+            return "单次估计 · 请再次检查"
+        (_, a, ua), (_, b, ub) = samples
+        low, high = max(a-ua, b-ub), min(a+ua, b+ub)
+        if low > high:
+            return "估计不一致 · 请检查时钟或网络"
+        if min(a-ua,b-ub) > 300000 or max(a+ua,b+ub) < -300000:
+            return ("设备钟偏快" if min(a-ua,b-ub)>300000 else "设备钟偏慢")+"超过 5 分钟 · 请核对系统时间"
+        if max(abs(low), abs(high)) <= 300000:
+            return "两次估计一致 · 未发现超过 5 分钟偏差"
+        return "接近 5 分钟阈值 · 需再次检查"
+
+    def device_history(self, key):
+        device = self.devices[key]
+        return sorted(list(reversed(device.get("deliveries", []))) + list(reversed(self.failures.get(key, ()))),
+                      key=lambda item: item["at"], reverse=True)[:DELIVERY_HISTORY]
 
     def revoke(self, device):
         entry = self.devices.pop(device)
         self.feedback.pop(device,None)
+        self.failures.pop(device,None)
+        self.clocks.pop(device,None)
         with self.store.db as db:
             db.execute("DELETE FROM sync_receipts WHERE owner=?", (entry["owner"],))
         self.save()
@@ -196,6 +255,11 @@ class SyncCore:
                 hint = "核对录音日期和保留期"
             stamp = datetime.now().strftime("%H:%M")
             self.feedback.setdefault(key,{})[channel] = f"{stamp} {channel} {status} · {hint}"
+            failed = self.failures.setdefault(key, deque(maxlen=DELIVERY_HISTORY))
+            entry = dict(at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                         channel="media" if channel=="录音" else "data", status=status, hint=hint)
+            if not failed or failed[-1] != entry:
+                failed.append(entry)
             self.version += 1
         elif channel=="数据" or answer.get("done"):
             if self.feedback.get(key,{}).pop(channel,None):
@@ -238,6 +302,40 @@ class SyncCore:
             self.history.append(Trace(datetime.now().strftime("%H:%M:%S"),channel,status,
                                       retry or resumed,reason))
 
+    def _mobile_replays(self, events):
+        """Treat only exact instant-equivalent mobile replays as duplicates.
+
+        Android encodes the currently selected time-zone offset when scanning
+        historical events. Travel/time-zone changes can thus produce a distinct
+        ISO string for the same event. Preserve the first stored representation;
+        never alter, merge or shift actual event times or payloads.
+        """
+        earliest={}
+        normalized=[]
+        for event in events:
+            if ((event["kind"],event.get("source")) not in
+                    (("phone","android_usage"),("health","health_connect"))):
+                normalized.append(event)
+                continue
+            uid=hub.validate(event)[0]
+            old=earliest.get(uid)
+            if old is None:
+                stored=self.store.db.execute("SELECT payload FROM hub_events WHERE uid=?",(uid,)).fetchone()
+                old=json.loads(stored[0]) if stored else event
+                earliest[uid]=old
+            # Canonical equality of all non-time fields, including units/origin.
+            # Only lexical ISO offset differences at the exact same two instants
+            # qualify; differing values or times continue through strict conflict validation.
+            former={k:v for k,v in old.items() if k not in ("start","end")}
+            current={k:v for k,v in event.items() if k not in ("start","end")}
+            if (hub.dump(former)==hub.dump(current) and
+                    hub.instant(old["start"])==hub.instant(event["start"]) and
+                    hub.instant(old["end"])==hub.instant(event["end"])):
+                normalized.append(old)
+            else:
+                normalized.append(event)
+        return normalized
+
     def route(self, method, path, auth, data):
         if not path.startswith("/api/v1/") or not isinstance(data, dict):
             return error(400, "invalid_request")
@@ -250,15 +348,19 @@ class SyncCore:
         if method == "POST" and route.startswith("media/"):
             status, answer = self.media.request(route[6:], d, data)
             if status == 200 and answer.get("done"):
-                self._confirm(d)
+                self._confirm(d, "media")
             return status, answer
-        if d.get("watch") and route not in ("devices/unpair", "sync/status"):
+        if d.get("watch") and route not in ("devices/unpair", "sync/status", "sync/clock"):
             return error(403, "recordings_only")
         if method == "GET" and route == "sync/status":
             result = {k: d[k] for k in ("device", "name", "last", "inserted", "duplicates", "expired")}
             result.update(media_enabled=self.media.enabled, retention_days=self.store.get("days", 30),
-                          server_time=int(time.time()))
+                          server_time=int(time.time()), clock_probe=1)
+            # Optional fields are understood by Alpha2 clients only.
+            result.update(last_data=d.get("last_data", ""), last_media=d.get("last_media", ""))
             return 200, result
+        if method == "POST" and route == "sync/clock":
+            return self._clock(d, data)
         if method == "GET" and route == "timeline":
             records = self.store.db.execute(
                 "SELECT payload FROM hub_events JOIN sync_receipts USING(uid) "
@@ -283,15 +385,13 @@ class SyncCore:
             return error(400, "wrong_device_or_kind")
         today = date.today()
         first = retention.cutoffs(retention.limits(self.store),today)
-        rows, expired = hub.stage(events, first, today.isoformat())
+        rows, expired = hub.stage(self._mobile_replays(events), first, today.isoformat())
         try:
             inserted = hub.commit(self.store.db, rows, owner=d["owner"])
         except ValueError:
             return error(409, "event_conflict")
         counts = dict(inserted=inserted, duplicates=len(events)-expired-inserted, expired=expired)
-        for key, n in counts.items():
-            d[key] += n
-        self._confirm(d)
+        self._confirm(d, "data", counts)
         return 200, dict(ok=True, **counts)
 
 
@@ -333,6 +433,8 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     allow_reuse_address = False
+    daemon_threads = True
+    block_on_close = False
 
     def verify_request(self, request, addr):
         return local_ip(addr[0]) and self.slots.acquire(blocking=False)
@@ -385,11 +487,14 @@ class Listener:
                 break
 
     def submit(self, *args):
+        if self.closed.is_set():
+            return error(503, "unavailable")
         result = Future()
         try:
             self.pending.put_nowait((result, args))
             if not self.closed.is_set():
                 return result.result(timeout=12)
+            result.cancel()
         except (queue.Full, TimeoutError):
             result.cancel()
         return error(503, "unavailable")
@@ -405,12 +510,16 @@ class Listener:
                 result.set_result(response)
 
     def close(self):
+        if self.closed.is_set():
+            return
         self.closed.set()
         self.core.media.allow(False)
         self.core.cancel()
         if self.udp:
             self.udp.close()
         self.server.shutdown()
-        self.server.server_close()
+        # Resolve waiting callers without executing queued requests. Closing
+        # on the UI owner thread must not wait for client network timeouts.
         while not self.pending.empty():
             self.pump()
+        self.server.server_close()

@@ -4,6 +4,7 @@ import re
 
 from PySide6.QtCore import Qt,QDate,QTimer,QThread,Signal,QBuffer,QIODevice,QRect,QSaveFile,QRectF
 from PySide6.QtGui import QImage,QPainter,QPen,QColor
+from chart_theme import color as ink, accent
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QLineEdit,
     QPlainTextEdit,QFileDialog,QMessageBox,QCheckBox,QDateEdit,QDialog,QComboBox,QFormLayout,
     QDialogButtonBox,QListWidget,QSplitter,QInputDialog)
@@ -153,26 +154,26 @@ class Trends(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(color))
             p.drawRoundedRect(QRectF(x,y,width,height),radius,radius)
-        def text(x,y,s,color="#526781",bold=False):
+        def text(x,y,s,color=None,bold=False):
             font=p.font()
             font.setPixelSize(14 if bold else 12)
             font.setBold(bold)
             p.setFont(font)
-            p.setPen(QColor(color))
+            p.setPen(ink(self,"muted") if color is None else QColor(color))
             p.drawText(int(x),int(y),s)
-        block(0,0,split-6,174,"white",10)
-        block(split+6,0,w-split-6,174,"white",10)
-        text(16,26,"每日活跃时间", "#19324a",True)
-        text(split+22,26,"用途分布", "#19324a",True)
+        block(0,0,split-6,174,ink(self,"surface"),10)
+        block(split+6,0,w-split-6,174,ink(self,"surface"),10)
+        text(16,26,"每日活跃时间", ink(self,"text"),True)
+        text(split+22,26,"用途分布", ink(self,"text"),True)
         peak=max(n for _,n in self.series)
         step=(split-38)/len(self.series)
         for i,(day,n) in enumerate(self.series):
             x=16+step*(i+0.5)
             h=n/peak*80
             width=min(step*0.65,40)
-            block(x-width/2,56,width,80,"#f2f6fa")
+            block(x-width/2,56,width,80,ink(self,"track"))
             if n:
-                block(x-width/2,136-h,width,h,"#128373" if n==peak else "#61bfb0")
+                block(x-width/2,136-h,width,h,accent(self,"#128373" if n==peak else "#61bfb0"))
             if step>47:
                 text(x-17,128-h,memory.fmt(n)[:5])
             if i%max(1,int(45/step)+1)==0:
@@ -182,8 +183,8 @@ class Trends(QWidget):
             x=split+22
             text(x,y,name if len(name)<=5 else name[:4]+"…")
             avail=w-x-153
-            block(x+68,y-10,avail,9,"#edf2f8")
-            block(x+68,y-10,avail*n/self.groups[0][1],9,["#128373","#5488cb","#e3a143","#9373bd"][i])
+            block(x+68,y-10,avail,9,ink(self,"track"))
+            block(x+68,y-10,avail*n/self.groups[0][1],9,accent(self,["#128373","#5488cb","#e3a143","#9373bd"][i]))
             text(w-72,y,memory.fmt(n))
         p.end()
 

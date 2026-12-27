@@ -47,8 +47,10 @@ def sections(window):
     w = window
     m = w.memory_page
     memory = (
+        Route("content-search", "内容搜索", w.content_search, aliases="统一搜索 原始记录 查找内容"),
         Route("daily", "每日总结", m, m.daily, "日报 daily"),
         Route("event-drafts", "事件草稿", m, m.event_memory, "事件整理 自动记忆 周草稿"),
+        Route("tasks", "待办与决策", m, m.tasks, "行动项 确认 状态 决定 任务"),
         Route("people", "人物与项目", m, m.entities, "关联 标签 project"),
         Route("period", "长期回顾", m, m.period, "复盘 历史 月报 周报"),
         Route("cross", "跨设备回顾", m, m.cross_review, "证据 原文 同时段"),
@@ -141,6 +143,7 @@ class Navigation(QWidget):
 
     def __init__(self, window):
         super().__init__(window)
+        self.window = window
         self.tabs = window.tabs
         self.memory_tabs = window.memory_page.tabs
         self.tabs.tabBar().hide()
@@ -171,7 +174,9 @@ class Navigation(QWidget):
             button = QPushButton(section.title)
             button.setCheckable(True)
             button.setAccessibleName(section.title)
-            button.setToolTip(section.title)
+            button.setToolTip(f"{section.title} · Ctrl+{index+1}")
+            button.setAccessibleDescription("上下键移动，回车打开当前分类")
+            button.installEventFilter(self)
             rail.addWidget(button)
             self.buttons.addButton(button, index)
         self.buttons.idClicked.connect(lambda index: self.go(self.last[index]))
@@ -195,12 +200,33 @@ class Navigation(QWidget):
         self.find.setAccessibleName("查找功能")
         self.find.clicked.connect(self.open_picker)
         bar.addWidget(self.find)
+        self.search = QPushButton("搜内容")
+        self.search.setAccessibleName("统一内容搜索")
+        self.search.setToolTip("统一内容搜索  Ctrl+Shift+F")
+        self.search.clicked.connect(self.open_search)
+        bar.addWidget(self.search)
+        self.theme = QPushButton("深色")
+        self.theme.setCheckable(True)
+        self.theme.setAccessibleName("切换浅色或深色主题")
+        self.theme.toggled.connect(window.change_theme)
+        bar.addWidget(self.theme)
         content.addLayout(bar)
         content.addWidget(self.tabs, 1)
         shell.addLayout(content, 1)
 
         self.shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         self.shortcut.activated.connect(self.open_picker)
+        self.search_shortcut = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
+        self.search_shortcut.activated.connect(self.open_search)
+        self.rail_shortcut = QShortcut(QKeySequence("F6"),self)
+        self.rail_shortcut.activated.connect(self.focus_rail)
+        self.content_shortcut = QShortcut(QKeySequence("Shift+F6"),self)
+        self.content_shortcut.activated.connect(self.focus_content)
+        self.category_shortcuts=[]
+        for index in range(len(self.sections)):
+            key=QShortcut(QKeySequence(f"Ctrl+{index+1}"),self)
+            key.activated.connect(lambda i=index:self.go(self.last[i]))
+            self.category_shortcuts.append(key)
         self.tabs.currentChanged.connect(self.sync)
         self.memory_tabs.currentChanged.connect(self.sync)
         self.compact(False)
@@ -218,6 +244,41 @@ class Navigation(QWidget):
         self.rail_caption.setVisible(not on)
         for index, section in enumerate(self.sections):
             self.buttons.button(index).setText(section.compact if on else section.title)
+
+    def open_search(self):
+        self.go("content-search")
+        self.window.content_search.query.setFocus(Qt.ShortcutFocusReason)
+        self.window.content_search.query.selectAll()
+
+    def focus_rail(self):
+        button=self.buttons.checkedButton()
+        if button:
+            button.setFocus(Qt.ShortcutFocusReason)
+
+    def focus_content(self):
+        if self.active is None:
+            return
+        page=self.active.subpage or self.active.page
+        for child in page.findChildren(QWidget):
+            if child.isVisible() and child.isEnabled() and child.focusPolicy() & Qt.TabFocus:
+                child.setFocus(Qt.ShortcutFocusReason)
+                return
+        if self.pages.isVisible():
+            self.pages.setFocus(Qt.ShortcutFocusReason)
+
+    def eventFilter(self, watched, event):
+        if event.type()==QEvent.KeyPress and watched in self.buttons.buttons():
+            index=self.buttons.id(watched)
+            key=event.key()
+            if key in (Qt.Key_Up,Qt.Key_Down,Qt.Key_Home,Qt.Key_End):
+                target=(0 if key==Qt.Key_Home else len(self.sections)-1 if key==Qt.Key_End
+                        else (index+(-1 if key==Qt.Key_Up else 1))%len(self.sections))
+                self.buttons.button(target).setFocus(Qt.ShortcutFocusReason)
+                return True
+            if key in (Qt.Key_Return,Qt.Key_Enter):
+                self.go(self.last[index])
+                return True
+        return super().eventFilter(watched,event)
 
     def select_page(self, index):
         key = self.pages.itemData(index)

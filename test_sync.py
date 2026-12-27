@@ -5,6 +5,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+import threading
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
@@ -66,6 +67,30 @@ class SyncTests(unittest.TestCase):
         self.store.delete()
         self.assertEqual(self.store.db.execute("SELECT count(*) FROM sync_receipts").fetchone()[0], 0)
 
+    def test_mobile_timezone_replay_preserves_first_representation(self):
+        from datetime import datetime,timezone
+        auth=self.pair()
+        start=datetime.combine(date.today(),datetime.min.time(),tzinfo=timezone.utc)+timedelta(hours=12)
+        for kind, source, content in (
+                ("health","health_connect",dict(metric="steps",origin="synthetic",value=12,unit="count")),
+                ("phone","android_usage",dict(app="demo.local"))):
+            event=dict(v=1,kind=kind,source=source,id="stable-id",device="a",
+                start=start.isoformat(),end=(start+timedelta(minutes=3)).isoformat(),data=content)
+            shifted=dict(event, start=start.astimezone(timezone(timedelta(hours=8))).isoformat(),
+                end=(start+timedelta(minutes=3)).astimezone(timezone(timedelta(hours=8))).isoformat())
+            body=dict(device="a",events=[event,shifted])
+            self.assertEqual(self.call("sync/events",body,auth),
+                dict(ok=True,inserted=1,duplicates=1,expired=0))
+            self.assertEqual(self.call("sync/events",dict(device="a",events=[shifted]),auth)["duplicates"],1)
+            uid=hub.validate(event)[0]
+            self.assertEqual(json.loads(self.store.db.execute("SELECT payload FROM hub_events WHERE uid=?",(uid,)).fetchone()[0]),event)
+            changed=dict(shifted,end=(start+timedelta(minutes=4)).isoformat())
+            self.call("sync/events",dict(device="a",events=[dict(event,id="new-id"),changed]),auth,409)
+            self.assertFalse(self.store.db.execute("SELECT 1 FROM hub_events WHERE uid=?",
+                (hub.validate(dict(event,id="new-id"))[0],)).fetchone())
+            changed_data=dict(content, **({"value":13} if kind=="health" else {"app":"other.local"}))
+            self.call("sync/events",dict(device="a",events=[dict(shifted,data=changed_data)]),auth,409)
+
     def test_scope_and_audio(self):
         auth = self.pair()
         other = self.pair("b")
@@ -108,17 +133,99 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(self.call("sync/status",auth=auth)["last"])
         self.assertFalse(self.core.feedback)
 
+    def test_confirm_history_and_errors_scope(self):
+        auth = self.pair()
+        other = self.pair("b")
+        data = dict(device="a", events=[self.event])
+        self.call("sync/events", data, auth)
+        d = self.core.devices["a"]
+        first = d["last"]
+        self.assertEqual(d["last_data"], first)
+        self.assertNotIn("last_media", d)
+        self.call("sync/events", {}, auth, 400)
+        self.assertEqual(len(self.core.device_history("a")), 2)
+        self.assertFalse(self.core.device_history("b"))
+        self.call("sync/status", auth=other)
+        self.assertFalse(self.core.device_history("b"))
+        for i in range(14):
+            self.call("sync/events", data, auth)
+        self.assertEqual(len(d["deliveries"]), 12)
+        self.assertTrue(all(set(item)=={"at","channel","inserted","duplicates","expired"}
+                            for item in d["deliveries"]))
+        self.core = SyncCore(self.store)
+        self.assertEqual(len(self.core.device_history("a")), 12)
+        self.assertFalse(self.core.advice("a"))
+        self.assertFalse(self.core.device_history("b"))
+        self.core.revoke("a")
+        self.assertFalse(self.core.failures)
+        self.assertNotIn("a", self.store.get("sync_devices", {}))
+
+    def test_clock_estimates_compatibility_expiry_and_scope(self):
+        auth = self.pair()
+        old = dict(self.call("sync/status", auth=auth))
+        self.assertEqual(old["clock_probe"], 1)
+        sample = dict(offset_ms=400000, uncertainty_ms=600)
+        self.assertIn("未知", self.core.clock_summary("a"))
+        self.call("sync/clock", sample, status=401)
+        for invalid in ({}, dict(sample, offset_ms=True), dict(sample, uncertainty_ms=0),
+                        dict(sample, uncertainty_ms=4000), dict(sample, offset_ms=10**15),
+                        dict(sample, time="private")):
+            self.call("sync/clock", invalid, auth, 400)
+        self.assertFalse(self.core.clocks)
+        self.assertFalse(self.core.device_history("a"))
+        with patch("sync_server.time.monotonic", return_value=100):
+            self.call("sync/clock", sample, auth)
+            self.call("sync/clock", sample, auth)
+            self.assertIn("单次", self.core.clock_summary("a"))
+        with patch("sync_server.time.monotonic", return_value=101):
+            self.call("sync/clock", dict(sample, offset_ms=399800), auth)
+            self.assertIn("超过 5 分钟", self.core.clock_summary("a"))
+        with patch("sync_server.time.monotonic", return_value=102):
+            self.call("sync/clock", dict(sample, offset_ms=-400000), auth)
+            self.assertIn("不一致", self.core.clock_summary("a"))
+        with patch("sync_server.time.monotonic", return_value=703):
+            self.assertIn("未知", self.core.clock_summary("a"))
+        latest = self.call("sync/status", auth=auth)
+        for key in ("last", "inserted", "duplicates", "expired"):
+            self.assertEqual(latest[key], old[key])
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM hub_events").fetchone()[0], 0)
+        self.assertFalse(self.core.device_history("a"))
+        self.core.revoke("a")
+        self.assertFalse(self.core.clocks)
+        self.call("sync/clock", sample, auth, 401)
+
+    def test_watch_clock_and_receipt(self):
+        code = self.core.issue(watch=True)
+        token = self.call("devices/pair", dict(device="watch-test", name="synthetic watch", code=code))["token"]
+        auth = "Bearer "+token
+        self.call("sync/clock", dict(offset_ms=0,uncertainty_ms=550),auth)
+        self.call("sync/events", dict(device="watch-test", events=[]),auth,403)
+        self.assertFalse(self.core.devices["watch-test"]["last"])
+        self.assertIn("单次", self.core.clock_summary("watch-test"))
+
     def test_vault_restart(self):
         with tempfile.TemporaryDirectory() as d:
             store = Vault(Path(d))
             pin = identity(store)[1]
             core = SyncCore(store)
             _, obj = core.dispatch("POST","/api/v1/devices/pair","",dict(device="test",name="test",code=core.issue()))
+            event = dict(self.event, device="test")
+            auth = "Bearer "+obj["token"]
+            self.assertEqual(core.dispatch("POST","/api/v1/sync/events",auth,
+                dict(device="test",events=[event]))[0],200)
+            before = store.db.total_changes
+            self.assertEqual(core.dispatch("POST","/api/v1/sync/clock",auth,
+                dict(offset_ms=400000,uncertainty_ms=600))[0],200)
+            self.assertEqual(store.db.total_changes,before)
             store.db.close()
             store = Vault(Path(d))
             self.assertEqual(pin, identity(store)[1])
             core = SyncCore(store)
-            self.assertEqual(core.dispatch("GET","/api/v1/sync/status","Bearer "+obj["token"],{})[0], 200)
+            status, summary = core.dispatch("GET","/api/v1/sync/status",auth,{})
+            self.assertEqual(status,200)
+            self.assertTrue(summary["last_data"])
+            self.assertEqual(core.device_history("test")[0]["inserted"],1)
+            self.assertIn("未知",core.clock_summary("test"))
             core.revoke("test")
             store.db.close()
             store = Vault(Path(d))
@@ -160,6 +267,42 @@ class SyncTests(unittest.TestCase):
             with ctx.wrap_socket(sock, server_hostname="LifeTrace") as tls:
                 tls.sendall(b"POST /api/v1/sync/events HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 1048577\r\n\r\n")
                 self.assertIn(b" 413 ", tls.recv(1024))
+
+    def test_receiver_close_rejects_queued_upload_and_reconnect(self):
+        auth=self.pair()
+        listener=self.listen()
+        result=[]
+        payload=dict(device="a", events=[self.event])
+        # Emulate a request waiting on the UI owner; no LAN or real device.
+        worker=threading.Thread(target=lambda:result.append(listener.submit(
+            "POST","/api/v1/sync/events",auth,payload)),daemon=True)
+        worker.start()
+        deadline=time.monotonic()+2
+        while listener.pending.empty() and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertFalse(listener.pending.empty())
+        before=time.monotonic()
+        listener.close()
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertLess(time.monotonic()-before,2)
+        self.assertEqual(result[0][0],503)
+        self.assertEqual(listener.submit("POST","/api/v1/sync/events",auth,payload)[0],503)
+        self.assertFalse(self.store.db.execute("SELECT * FROM hub_events").fetchall())
+        # The same valid pairing may reconnect, but the interrupted upload is not silently committed.
+        reopened=self.listen()
+        worker=threading.Thread(target=lambda:result.append(reopened.submit(
+            "POST","/api/v1/sync/events",auth,payload)),daemon=True)
+        worker.start()
+        deadline=time.monotonic()+2
+        while worker.is_alive() and time.monotonic()<deadline:
+            reopened.pump()
+            time.sleep(.005)
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result[-1][1]["inserted"],1)
+        self.call("devices/unpair",{},auth)
+        self.call("sync/events",payload,auth,401)
 
     @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17 required")
     def test_android_transport(self):

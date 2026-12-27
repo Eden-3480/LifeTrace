@@ -21,6 +21,7 @@ from knowledge_page import KnowledgePage
 from entities_page import EntitiesPage
 from cross_review_page import CrossReview
 from event_memory_page import EventMemoryPage
+from tasks_page import TasksPage
 import recording_review
 import windows
 
@@ -191,6 +192,8 @@ class MemoryPage(QWidget):
         tabs.addTab(self.cross_review, "跨设备回顾")
         self.event_memory = EventMemoryPage(window, self.persist)
         tabs.addTab(self.event_memory, "事件草稿")
+        self.tasks = TasksPage(window)
+        tabs.addTab(self.tasks, "待办与决策")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
         layout.addWidget(tabs)
@@ -422,6 +425,7 @@ class MemoryPage(QWidget):
 
     def reload(self):
         self.event_memory.reload()
+        self.tasks.reload()
         self.cross_review.validate()
         self.entities.reload()
         self.knowledge.valid()
@@ -635,6 +639,7 @@ class MemoryPage(QWidget):
 
     def stop(self):
         self.event_memory.lock()
+        self.tasks.lock()
         self.cross_review.lock()
         self.entities.lock()
         self.knowledge.lock()

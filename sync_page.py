@@ -9,6 +9,7 @@ from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame, QCheckBox, QMessageBox,
                                QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLayout, QWidget)
 from sync_server import SyncCore, Listener, addresses
+from collection import VERSION
 
 
 def qr_image(value):
@@ -95,8 +96,9 @@ class SyncPage(QWidget):
         layout.addWidget(card)
         self.count = label("")
         self.remove = button("撤销选中设备", self.revoke, "danger")
-        layout.addLayout(row(self.count, None, button("联调报告",self.show_diagnostics), self.remove))
-        self.devices = table(["设备名称", "设备编号", "最近确认", "累计新增", "重复跳过", "过期跳过", "本次异常"])
+        self.details = button("设备详情与历史", self.show_device_history)
+        layout.addLayout(row(self.count, None, self.details, button("联调报告",self.show_diagnostics), self.remove))
+        self.devices = table(["设备名称", "类型", "最近确认", "累计新增", "重复跳过", "过期跳过", "本次异常"])
         self.devices.setSelectionMode(QAbstractItemView.SingleSelection)
         self.devices.itemSelectionChanged.connect(self.selection)
         layout.addWidget(self.devices, 1)
@@ -105,6 +107,9 @@ class SyncPage(QWidget):
         layout.addWidget(self.hint)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
+        self.clock_timer = QTimer(self)
+        self.clock_timer.timeout.connect(self.selection)
+        self.clock_timer.start(30000)
         self.generate.setEnabled(False)
         self.cancel()
         self.refresh()
@@ -117,7 +122,7 @@ class SyncPage(QWidget):
         live = self.listener is not None
         discovery = live and self.listener.udp is not None
         history = self.core.history
-        lines = ["LifeTrace 1.9  /  Windows 联调报告",
+        lines = [f"LifeTrace {VERSION}  /  Windows 联调报告",
                  "局域网接收  " + ("已开启" if live else "未开启"),
                  "设备发现  " + ("已开启" if discovery else "未开启"),
                  "录音原件  " + ("允许接收" if live and self.core.media.enabled else "未开启"),
@@ -272,13 +277,64 @@ class SyncPage(QWidget):
             if self.window.tabs.currentWidget() == self.window.hub and not self.window.hub.busy():
                 self.window.hub.reload()
 
+    @staticmethod
+    def shown_time(value):
+        if value:
+            try:
+                return datetime.fromisoformat(value).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            except (ValueError, TypeError, OverflowError):
+                pass
+        return "未知"
+
+    def selected_device(self):
+        i = self.devices.currentRow()
+        return self.ids[i] if self.devices.selectedItems() and 0 <= i < len(self.ids) else None
+
+    def device_details(self, key):
+        # Local detail view uses the selected row rather than exposing its full device identifier.
+        d = self.core.devices[key]
+        lines = ["本机接收确认（不代表原始设备所有数据已同步）",
+                 "最近数据确认：" + self.shown_time(d.get("last_data")),
+                 "最近录音确认：" + self.shown_time(d.get("last_media"))]
+        if d.get("last") and not d.get("last_data") and not d.get("last_media"):
+            lines.append("旧版确认（未区分来源）：" + self.shown_time(d["last"]))
+        lines.extend(["设备主动检查时钟：" + self.core.clock_summary(key),
+                      "时钟估计仅为自愿上报的诊断，不等同于采集时刻，不改写记录。",
+                      "最近接收摘要（成功确认可跨重启；错误仅本次运行）"])
+        history = self.core.device_history(key)
+        for item in history:
+            channel = "录音" if item["channel"] == "media" else "数据"
+            prefix = self.shown_time(item["at"])+"  ·  "+channel
+            if "status" in item:
+                lines.append(f"{prefix}  HTTP {item['status']}  ·  {item['hint']}")
+            elif channel == "数据":
+                lines.append(f"{prefix}  已确认 · 新增 {item['inserted']} / 重复 {item['duplicates']} / 过期 {item['expired']}")
+            else:
+                lines.append(prefix+"  已确认")
+        if not history:
+            lines.append("暂无接收摘要。离线、令牌失效及设备排队情况仅在设备端可核对。")
+        return "\n".join(lines)
+
+    def show_device_history(self):
+        key = self.selected_device()
+        if key not in self.core.devices:
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("选中设备详情 · 最近确认与本次运行异常")
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(self.device_details(key))
+        dialog.exec()
+
     def selection(self):
-        index = self.devices.currentRow()
-        chosen = bool(self.devices.selectedItems()) and 0 <= index < len(self.ids)
+        key = self.selected_device()
+        chosen = key in self.core.devices
         self.remove.setEnabled(chosen)
-        hint = "选择设备查看待处理问题。仅显示本次运行已收到的请求。"
-        if chosen:
-            hint = self.core.advice(self.ids[index]) or "本次运行没有待处理的上传错误。离线队列请在设备端查看。"
+        self.details.setEnabled(chosen)
+        if not chosen:
+            hint = "选择设备查看确认时间、本次运行异常和时钟提示。未收到请求的设备状态未知。"
+        else:
+            hint = (self.core.advice(key) or "本次运行没有待处理的已接收上传错误。") + "\n"
+            hint += "时钟：" + self.core.clock_summary(key)
         self.hint.setText(hint)
 
     def refresh(self):
@@ -290,15 +346,14 @@ class SyncPage(QWidget):
         for key in self.ids:
             d = self.core.devices[key]
             last = datetime.fromisoformat(d["last"]).astimezone().strftime("%m-%d %H:%M:%S") if d["last"] else "等待同步"
-            cells.append((d["name"], key, last, d["inserted"], d["duplicates"], d["expired"],
+            cells.append((d["name"], "手表" if d.get("watch") else "手机", last, d["inserted"], d["duplicates"], d["expired"],
                           "需处理" if self.core.advice(key) else "—"))
         self.fill(self.devices, cells)
         for i, key in enumerate(self.ids):
-            self.devices.item(i, 1).setToolTip(key)
             self.devices.item(i, 6).setToolTip(self.core.advice(key))
         if previous in self.ids:
             self.devices.selectRow(self.ids.index(previous))
-        self.count.setText(f"已配对 {len(cells)} 台   ·   撤销会立即阻止后续上传，保留已导入的记录。")
+        self.count.setText(f"已配对 {len(cells)} 台 · 待处理 {sum(bool(self.core.advice(k)) for k in self.ids)} 台")
         self.selection()
 
     def revoke(self):
@@ -307,7 +362,7 @@ class SyncPage(QWidget):
             return
         key = self.ids[index]
         owner = self.core.devices[key]["owner"]
-        if not self.window.confirm("撤销设备", f"确定停止接收这台设备的数据？\n{key}"):
+        if not self.window.confirm("撤销设备", "确定停止接收选中设备的数据？已导入的记录保留。"):
             return
         if self.core.devices.get(key, {}).get("owner") != owner:
             return

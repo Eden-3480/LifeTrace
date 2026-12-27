@@ -6,6 +6,7 @@ from datetime import timedelta, date
 from collections import Counter
 from PySide6.QtCore import Qt,QDate,QThread,QTimer,QRectF,Signal,QSignalBlocker
 from PySide6.QtGui import QPainter,QColor
+from chart_theme import color as ink, accent
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,QLineEdit,
     QCheckBox,QPushButton,QDateEdit,QFileDialog,QInputDialog,QMessageBox,QFrame,QHeaderView,
     QTableWidget,QTableWidgetItem,QAbstractItemView,QPlainTextEdit,QDialog,QTabBar,
@@ -123,10 +124,10 @@ class TrendChart(QWidget):
         p=QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#ffffff"))
+        p.setBrush(ink(self,"surface"))
         p.drawRoundedRect(self.rect(),10,10)
         if not self.points:
-            p.setPen(QColor("#526781"))
+            p.setPen(ink(self,"muted"))
             p.drawText(self.rect(),Qt.AlignCenter,"此范围没有可绘制的数据")
             return
         left=self.left=max(60,p.fontMetrics().horizontalAdvance(f"{self.peak:,.2f}")+20)
@@ -135,9 +136,9 @@ class TrendChart(QWidget):
         height=bottom-18
         for part in (0,.5,1):
             y=bottom-height*part
-            p.setPen(QColor("#e1eaf0"))
+            p.setPen(ink(self,"grid"))
             p.drawLine(left,int(y),self.width()-14,int(y))
-            p.setPen(QColor("#546d83"))
+            p.setPen(ink(self,"muted"))
             text=f"{self.peak*part:,.2f}".rstrip("0").rstrip(".")
             if self.peak or not part:
                 p.drawText(QRectF(0,y-10,left-10,20),Qt.AlignRight|Qt.AlignVCenter,text)
@@ -146,15 +147,15 @@ class TrendChart(QWidget):
             x=left+i*step
             p.setPen(Qt.NoPen)
             if i==self.index:
-                p.setBrush(QColor("#e2f5f2"))
+                p.setBrush(ink(self,"selected"))
                 p.drawRoundedRect(QRectF(x,6,step,bottom-6),5,5)
             if value is not None:
                 h=max(3,height*value/(self.peak or 1))
                 width=min(70,step*.60)
-                p.setBrush(QColor("#11695e" if i==self.index else "#48b5a1"))
+                p.setBrush(accent(self,"#11695e" if i==self.index else "#48b5a1","selected" if i==self.index else "surface"))
                 p.drawRoundedRect(QRectF(x+(step-width)/2,bottom-h,width,h),3,3)
             if not i%stride:
-                p.setPen(QColor("#526781"))
+                p.setPen(ink(self,"muted"))
                 tick=label[5:10] if len(label)>5 else label[:2]+"时"
                 p.drawText(QRectF(x+step/2-26,bottom+4,52,22),Qt.AlignCenter,tick)
 

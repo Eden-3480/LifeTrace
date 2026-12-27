@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QInputDialog, 
 
 import entities as ent
 import knowledge as kb
+from chart_theme import color as ink
 
 
 def row(*items):
@@ -56,7 +57,8 @@ class Graph(QWidget):
         self.targets=[]
         with QPainter(self) as p:
             p.setRenderHint(QPainter.Antialiasing)
-            p.fillRect(self.rect(),QColor("white"))
+            p.fillRect(self.rect(),ink(self,"surface"))
+            p.setPen(ink(self,"muted"))
             if not self.center or not self.connections:
                 p.drawText(self.rect(),Qt.AlignCenter,"同一记录确认两项后即可查看关系图。")
                 return
@@ -66,9 +68,9 @@ class Graph(QWidget):
             def box(x,y):
                 return QRectF(width*x-box_width/2,height*y-box_height/2,box_width,box_height)
             origin=box(.5,.5)
-            colors={"人物":"#d9f4ec","项目":"#dce9fc","地点":"#fceccf","待办":"#f2e6fc"}
+            colors={"人物":"person","项目":"project","地点":"location","待办":"task"}
             n=len(self.connections)
-            p.setPen(QPen(QColor("#93b8bb"),1.6))
+            p.setPen(QPen(ink(self,"grid"),1.6))
             for i,(key,count) in enumerate(self.connections):
                 side=i%2
                 height_count=(n+1-side)//2
@@ -78,10 +80,10 @@ class Graph(QWidget):
             for area,key,count in [*self.targets,(origin,self.center,0)]:
                 kind,name=key
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(colors[kind] if count else "#11695e"))
+                p.setBrush(ink(self,colors[kind]) if count else QColor("#11695e"))
                 p.drawRoundedRect(area,9,9)
                 title=p.fontMetrics().elidedText(name,Qt.ElideRight,int(area.width()-8))
-                p.setPen(QColor("#19324a" if count else "white"))
+                p.setPen(ink(self,"text") if count else QColor("white"))
                 text=kind+(f" · {count} 条" if count else "")+"\n"+title
                 p.drawText(area,Qt.AlignCenter,text)
 

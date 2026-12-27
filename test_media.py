@@ -89,6 +89,31 @@ class RecordingTransfer(unittest.TestCase):
         self.assertEqual(len(self.core.media.unused()),1)
         self.assertFalse(self.store.db.execute("SELECT * FROM media_links").fetchall())
 
+    def test_reconnect_rejects_corrupt_partial_and_changed_timestamp(self):
+        self.call("open",**self.info)
+        self.chunk(0)
+        part=self.core.media.parts()[0]
+        part.write_bytes(b"synthetic damaged ciphertext")
+        self.store.db.close()
+        self.store=Vault(self.root)
+        self.core=SyncCore(self.store)
+        self.core.media.allow(True)
+        self.assertEqual(self.call("open",**self.info)["offset"],0)
+        self.assertFalse(self.core.media.parts())
+        self.assertEqual(self.send()["inserted"],1)
+        changed=dict(self.info,start=(self.stamp-timedelta(seconds=7)).isoformat())
+        self.call("open",409,**changed)
+        self.assertEqual(self.send()["inserted"],0)
+        self.assertEqual(self.core.media.read(self.sha),self.raw)
+
+    def test_partial_disk_failure_preserves_confirmed_offset(self):
+        self.call("open",**self.info)
+        self.chunk(0)
+        with patch("media_sync.atomic_write",side_effect=OSError("synthetic disk failure")):
+            self.chunk(BLOCK,503)
+        self.assertEqual(self.call("open",**self.info)["offset"],BLOCK)
+        self.assertEqual(self.send()["inserted"],1)
+
     def test_ownership_cancel_and_revoke(self):
         self.call("open",**self.info)
         self.chunk(0)

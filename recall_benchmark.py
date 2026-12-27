@@ -27,6 +27,7 @@ class Case:
     source: str
     expected: str = ""
     quote: str = ""
+    context: tuple = ()
 
 
 def corpus(db):
@@ -79,6 +80,34 @@ def corpus(db):
         cases.append(Case("audio",term,"audio",row[0],quote))
         missing=(f"“{term}延期”" if i%2 else f"#未建立{i} 计划")
         cases.append(Case("absent",missing,"audio" if i%2 else "notes"))
+    # 38 independent historical records over two years. Two cohorts of dates
+    # intentionally share months and source type so the key/phrase is necessary.
+    for i in range(38):
+        day=date(2024,2,29)+timedelta(days=i*17)
+        uid=f"history-{i}"
+        tag=f"#远期档案{i+1}"
+        quote=f"远期核验单{i+700}已签收"
+        note(uid,day,tag+" "+quote)
+        year=f"{day.year}年"
+        month=f"{day.year}年{day.month}月"
+        month_iso=day.strftime("%Y-%m")
+        region_a=(day-timedelta(days=65)).isoformat()
+        region_b=(day+timedelta(days=65)).isoformat()
+        previous=(day.replace(day=1)-timedelta(days=1)).strftime("%Y-%m")
+        tests=[
+            ("year",year+" "+tag+" 核验",()),
+            ("month",month+" "+tag+" 核验",()),
+            ("month_iso",month_iso+" "+tag+" 核验",()),
+            ("full_day",day.isoformat()+" "+tag+" 核验",()),
+            ("cross_month",region_a+" 至 "+region_b+" "+tag+" 核验",()),
+            ("cross_year","2024年 至 2026年 "+tag+" 核验",()),
+            ("context","核验",(month+" "+tag+" 的记录",)),
+            ("literal",year+" “"+quote+"”",()),
+        ]
+        for group,question,context in tests:
+            cases.append(Case(group,question,"notes",uid,quote,context))
+        cases.append(Case("absent",previous+" "+tag+" 核验","notes"))
+        cases.append(Case("absent",year+" "+tag+" 核验","audio"))
     db.commit()
     return cases
 
@@ -89,7 +118,7 @@ def run(db,cases):
     groups=Counter()
     for case in cases:
         start=perf_counter()
-        result=kb.search(db,case.question,[case.source],TODAY)
+        result=kb.search(db,case.question,[case.source],TODAY,context=case.context)
         times.append(1000*(perf_counter()-start))
         groups[case.group]+=1
         hits=result.hits[:5]

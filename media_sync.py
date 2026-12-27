@@ -167,7 +167,7 @@ class Media:
         owner = device["owner"]
         uid = hashlib.sha256(hub.dump(["audio","watch_audio",device["device"],digest]).encode()).hexdigest()
         old = self.store.db.execute(
-            "SELECT m.ext FROM media_links m JOIN sync_receipts r USING(uid) "
+            "SELECT m.ext,e.payload FROM media_links m JOIN sync_receipts r USING(uid) JOIN hub_events e USING(uid) "
             "WHERE m.uid=? AND r.owner=? AND m.digest=?", (uid,owner,digest)).fetchone()
         if old and self.clip(digest).exists():
             try:
@@ -175,7 +175,8 @@ class Media:
             except (ValueError, OSError):
                 pass  # A damaged local copy must be re-sent and validated.
             else:
-                if size != verified_size or old[0]!=ext:
+                if (size != verified_size or old[0]!=ext or
+                        abs((hub.instant(json.loads(old[1])["start"])-start).total_seconds())>1):
                     return fail(409, "metadata_conflict")
                 self.store.flush()
                 self.discard(owner, digest)
@@ -189,11 +190,19 @@ class Media:
             parts = []
         offset = 0
         for i, p in enumerate(parts):
-            if p.name.split(".")[2] != f"{i:03}" or offset >= size:
+            try:
+                expected=min(size-offset,BLOCK)
+                if p.name.split(".")[2] != f"{i:03}" or expected<=0:
+                    raise ValueError("invalid fragment order")
+                if p.stat().st_size>BLOCK+65536 or len(protect(p.read_bytes(), True))!=expected:
+                    raise ValueError("invalid fragment length")
+            except (ValueError,OSError):
+                # A corrupted or unreadable saved fragment must not be
+                # advertised as an acknowledged offset on reconnect.
                 self.discard(owner)
-                offset = 0
+                offset=0
                 break
-            offset = min(size, offset+BLOCK)
+            offset += expected
         self.sessions[owner] = dict(data, uid=uid, ext=ext, offset=offset, start=start)
         self.progress = "等待校验" if offset == size else f"已接收 {offset*100//size}%"
         return result(offset)
