@@ -19,6 +19,7 @@ from memory_digest import DAILY, PERIOD, digest
 import recap
 from knowledge_page import KnowledgePage
 from entities_page import EntitiesPage
+from cross_review_page import CrossReview
 import recording_review
 import windows
 
@@ -185,6 +186,8 @@ class MemoryPage(QWidget):
         tabs.addTab(self.period, "长期回顾")
         self.build_period()
         tabs.addTab(audio, "录音转写")
+        self.cross_review=CrossReview(window,self.persist)
+        tabs.addTab(self.cross_review, "跨设备回顾")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
         layout.addWidget(tabs)
@@ -410,6 +413,7 @@ class MemoryPage(QWidget):
             self.report.document().setModified(False)
 
     def reload(self):
+        self.cross_review.validate()
         self.entities.reload()
         self.knowledge.valid()
         db = self.host.store.db
@@ -621,6 +625,7 @@ class MemoryPage(QWidget):
         return self.active is not None or (self.dialog is not None and self.dialog.job is not None)
 
     def stop(self):
+        self.cross_review.lock()
         self.entities.lock()
         self.knowledge.lock()
         self.scan.stop()

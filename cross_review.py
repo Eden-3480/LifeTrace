@@ -1,0 +1,282 @@
+"""Read-only temporal joins. Source identity always includes its table and full key."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import hashlib
+import heapq
+import json
+
+import hub
+import memory
+from memory_digest import DAILY, PERIOD
+
+
+LABELS = {
+    "local": "本机",
+    "archive": "导入电脑",
+    "phone": "手机",
+    "notes": "笔记",
+    "audio": "录音",
+    "bill": "账单",
+    "health": "健康",
+}
+MAX_ANCHORS = 200
+MAX_MATCHES = 120
+TITLE = PERIOD + "跨设备回顾 · "
+
+
+def short(text, limit):
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: str
+    key: tuple
+    start: datetime
+    end: datetime
+    title: str
+    excerpt: str
+    revision: bytes
+
+    def when(self, zone):
+        a, b = self.start.astimezone(zone), self.end.astimezone(zone)
+        left = a.strftime("%m-%d %H:%M:%S")
+        if a == b:
+            return left
+        return left + " – " + b.strftime("%H:%M:%S" if a.date() == b.date() else "%m-%d %H:%M:%S")
+
+
+def event(kind, key, a, b, title, body, original):
+    digest = hashlib.sha256(hub.dump(original).encode()).digest()
+    return Event(kind, key, a, b, short(title, 160), short(body[:600], 180), digest)
+
+
+def from_hub(row):
+    uid, payload = row
+    e = json.loads(payload)
+    data = e["data"]
+    a, b = hub.instant(e["start"]), hub.instant(e["end"])
+    title = {"audio": data.get("title"), "phone": data.get("app")}.get(e["kind"]) or hub.describe(e)
+    return event(e["kind"], (uid,), a, b, title, data.get("transcript", ""), e)
+
+
+def from_note(row):
+    uid, day, stamp, title, body = row
+    # Legacy notes have no offset. Interpret wall time in this computer's local zone.
+    a = datetime.fromisoformat(day + "T" + stamp).astimezone()
+    return event("notes", (uid,), a, a, title, body, tuple(row))
+
+
+def from_pc(kind, row):
+    uid, device, app, a, b, offset, category, project = row
+    key = (device, uid) if kind == "archive" else (uid,)
+    title = " · ".join(x for x in (app, category, project) if x)
+    return event(kind, key, memory.local(a, offset), memory.local(b, offset), title, "", tuple(row))
+
+
+PC = {
+    "local": """SELECT id,'',app,start,end,offset,category,project
+                FROM activity_intervals LEFT JOIN tags USING(id)""",
+    "archive": "SELECT id,device,app,start,end,offset,NULL,NULL FROM archive",
+}
+NOTES = "SELECT id,day,stamp,title,body FROM notes WHERE title NOT LIKE ? AND title NOT LIKE ?"
+SKIP = (DAILY + "%", PERIOD + "%")
+
+
+def anchors(db, day, kind):
+    if kind == "audio":
+        cursor = db.execute(
+            """SELECT uid,payload FROM hub_events WHERE day=? AND kind='audio'
+                              ORDER BY start DESC,uid LIMIT ?""",
+            (day, MAX_ANCHORS + 1),
+        )
+        return [from_hub(row) for row in cursor]
+    if kind == "notes":
+        cursor = db.execute(
+            NOTES + " AND day=? ORDER BY stamp DESC,id LIMIT ?", (*SKIP, day, MAX_ANCHORS + 1)
+        )
+        return [from_note(row) for row in cursor]
+    raise ValueError("请选择录音或笔记。")
+
+
+def check_choices(db, items):
+    """Check inactive dropdown entries without loading up to 200 transcripts again."""
+    if not items:
+        return
+    keys = [item.key[0] for item in items]
+    params = ",".join("?" for _ in keys)
+    if items[0].kind == "notes":
+        rows = db.execute(f"SELECT id,title FROM notes WHERE id IN ({params})", keys)
+        current = {uid: short(title, 160) for uid, title in rows}
+        valid = all(current.get(item.key[0]) == item.title for item in items)
+    else:
+        # Hub events are immutable under their uid.
+        sql = f"SELECT count(*) FROM hub_events WHERE kind='audio' AND uid IN ({params})"
+        valid = db.execute(sql, keys).fetchone()[0] == len(keys)
+    if not valid:
+        raise ValueError("候选记录已变动。")
+
+
+def original(db, item):
+    """Re-read exactly the displayed row, never substitute a similar title."""
+    if item.kind == "notes":
+        row = db.execute(NOTES + " AND id=?", (*SKIP, *item.key)).fetchone()
+        if row and from_note(row) == item:
+            return row[4]
+    elif item.kind in PC:
+        clause = " WHERE device=? AND id=?" if item.kind == "archive" else " WHERE id=?"
+        row = db.execute(PC[item.kind] + clause, item.key).fetchone()
+        if row and from_pc(item.kind, row) == item:
+            return (
+                f"{row[2]}   {memory.fmt(row[4]-row[3])}\n分类  {row[6] or '—'}   项目  {row[7] or '—'}"
+            )
+    else:
+        row = db.execute("SELECT uid,payload FROM hub_events WHERE uid=?", item.key).fetchone()
+        if row and from_hub(row) == item:
+            e = json.loads(row[1])
+            if item.kind == "audio":
+                return e["data"]["transcript"] or "没有已保存的转写。"
+            return hub.describe(e)
+    raise ValueError("记录已变化或删除，请重新查找。")
+
+
+@dataclass(frozen=True)
+class Match:
+    item: Event
+    relation: str
+    seconds: float
+
+    def label(self):
+        if self.relation == "同时":
+            return "同时"
+        duration = (
+            memory.fmt(int(self.seconds))
+            if self.seconds >= 1
+            else ("不足 1 秒" if self.seconds else "紧邻")
+        )
+        return f"{self.relation} · {duration}"
+
+
+def compare(anchor, item):
+    # Half-open durations; a zero-duration record represents a single instant.
+    a, b = anchor.start, anchor.end
+    c, d = item.start, item.end
+    if d < a or (d == a and c < d):
+        return Match(item, "之前", (a - d).total_seconds())
+    if c > b or (c == b and a < b):
+        return Match(item, "之后", (c - b).total_seconds())
+    overlap = (min(b, d) - max(a, c)).total_seconds()
+    return Match(item, "重叠" if overlap > 0 else "同时", overlap)
+
+
+def nearby(db, anchor, sources, minutes):
+    if minutes not in (0, 5, 15, 30, 60):
+        raise ValueError("时间范围无效。")
+    original(db, anchor)
+    sources = set(sources)
+    if not sources.issubset(LABELS):
+        raise ValueError("来源无效。")
+    lo = anchor.start - timedelta(minutes=minutes)
+    hi = anchor.end + timedelta(minutes=minutes)
+    # SQLite hub timestamps have whole-second precision. Refine against the
+    # original offset-aware instants, including sub-second values, below.
+    bounds = (int(hi.timestamp()) + 1, int(lo.timestamp()) - 1)
+
+    def candidates():
+        for kind in PC:
+            if kind in sources:
+                for row in db.execute(PC[kind] + " WHERE start<=? AND end>=?", bounds):
+                    yield from_pc(kind, row)
+        if "notes" in sources:
+            first, last = lo.astimezone().date(), hi.astimezone().date()
+            for row in db.execute(
+                NOTES + " AND day BETWEEN ? AND ?", (*SKIP, first.isoformat(), last.isoformat())
+            ):
+                yield from_note(row)
+        kinds = sorted(sources & {"audio", "phone", "health", "bill"})
+        if kinds:
+            params = ",".join("?" for _ in kinds)
+            sql = f"SELECT uid,payload FROM hub_events WHERE kind IN ({params}) AND start<=? AND end>=?"
+            for row in db.execute(sql, (*kinds, *bounds)):
+                yield from_hub(row)
+
+    count = 0
+
+    def selected():
+        nonlocal count
+        for item in candidates():
+            if item.kind == anchor.kind and item.key == anchor.key:
+                continue
+            m = compare(anchor, item)
+            if m.relation in ("同时", "重叠") or (minutes and m.seconds <= minutes * 60):
+                count += 1
+                yield m
+
+    def priority(m):
+        during = m.relation in ("同时", "重叠")
+        return (
+            not during,
+            -m.seconds if during else m.seconds,
+            abs((m.item.start - anchor.start).total_seconds()),
+            m.item.kind,
+            m.item.key,
+        )
+
+    matches = heapq.nsmallest(MAX_MATCHES, selected(), key=priority)
+    matches.sort(key=lambda m: (m.item.start, m.item.kind, m.item.key))
+    return matches, count
+
+
+def draft(anchor, matches):
+    zone = anchor.start.tzinfo
+    lines = [
+        f"{anchor.start.date()}   {LABELS[anchor.kind]} · {anchor.title}",
+        anchor.when(zone) + "   UTC" + anchor.start.strftime("%z"),
+        "以下为同一时段或邻近记录，时间相近不能证明存在因果关系。",
+    ]
+    if anchor.excerpt:
+        lines.extend(["", "摘录   " + anchor.excerpt])
+    lines.extend(["", f"已选依据   {len(matches)} 条"])
+    for i, m in enumerate(matches, 1):
+        r = m.item
+        lines.append(f"[{i}] {r.when(zone)}   {LABELS[r.kind]} · {r.title}   {m.label()}")
+        if r.excerpt:
+            lines.append("    " + r.excerpt)
+    return "\n".join(lines)
+
+
+def example(day):
+    from activity import Store
+
+    store = Store(":memory:")
+    a = datetime.combine(day, datetime.min.time()).replace(hour=10).astimezone()
+    base = int(a.timestamp())
+    offset = int(a.utcoffset().total_seconds() / 60)
+    store.save("demo-a", "日历.exe", base - 540, base - 180, offset)
+    store.save("demo-b", "编辑器.exe", base + 90, base + 900, offset)
+    memory.note(
+        store.db,
+        "星桥 · 评审结论",
+        "周五前整理联调结果，补充断网测试。",
+        (a + timedelta(minutes=22)).replace(tzinfo=None),
+    )
+    rows = []
+    for i, (index, start, end) in enumerate(((6, 0, 20), (7, 4, 10), (2, 14, 14), (9, 25, 25))):
+        e = hub.demo(day)[index]
+        e.update(
+            start=(a + timedelta(minutes=start)).isoformat(),
+            end=(a + timedelta(minutes=end)).isoformat(),
+        )
+        if i == 0:
+            e["data"].update(
+                title="星桥 · 项目评审",
+                transcript="先验证断网续传，再整理联调结果。",
+                duration_ms=1200000,
+            )
+        elif i == 1:
+            e["data"]["app"] = "移动文档"
+        rows.append(hub.validate(e))
+    hub.commit(store.db, rows)
+    return store
