@@ -2,6 +2,13 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
+## v1.9 · 跨设备回顾验收范围
+
+[任务 #10](https://github.com/Eden-3480/LifeTrace/issues/10) 以 v1.8 主线 225f82a 为基线，包含 [#9](https://github.com/Eden-3480/LifeTrace/pull/9) 的 6cf2d0b。合入状态以 PR 为准。
+
+- 合成测试覆盖同名记录直达、正文查找与翻页、区间去重、批量勾选、点图回看、原件核验、取消试听、独立保存、锁屏和删除失效。按[回顾说明](memory_guide.md#跨设备回顾)复测。
+- 实际手机与手表的时钟差、记录缺失、长转写定位及音频硬件效果待实测。移动应用保持 1.8（9）。
+
 ## v1.8 · 验收范围
 
 [任务 #6](https://github.com/Eden-3480/LifeTrace/issues/6) 的集成基线为 [40b5a8a](https://github.com/Eden-3480/LifeTrace/commit/40b5a8a4d7913fdb3d500e1fb0dafcaf63727362)。以任务及 PR 状态判断是否合入。
@@ -14,10 +21,6 @@
 [集成任务 #4](https://github.com/Eden-3480/LifeTrace/issues/4) 合并 77cdf6c 与 a155c4f，覆盖普通启动、永久和按来源保留、断点续传、语义检索与归档演练。手机和手表版本保持 1.7。
 
 [任务 #2](https://github.com/Eden-3480/LifeTrace/issues/2) 提供独立试用入口、普通启动修复、三种前台采集范围、托盘运行和保留期设置。复测步骤与限制见 [试用记录](WINDOWS-TRIAL-1.6.1.md)。审查时重点核对旧库隔离、永久保留及会话恢复。真实登录、锁屏、睡眠和全天连续性仍待验证。
-
-## 跨设备回顾 · 验收范围
-
-[任务 #8](https://github.com/Eden-3480/LifeTrace/issues/8) 基于 v1.7.1，合入状态以关联 PR 为准。合成测试覆盖跨日时区、来源筛选、保存复核、锁屏清理和示例隔离。使用[内存示例](memory_guide.md#跨设备回顾)可离线复测。尚未在实际手机和手表上核对时钟偏差及真实事件完整性。
 
 ## 2026-12-26 · v1.6
 

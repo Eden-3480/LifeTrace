@@ -503,6 +503,12 @@ class HubPage(QWidget):
         text.setReadOnly(True)
         text.setPlainText(body)
         layout.addWidget(text)
+        if event and event["kind"]=="audio" and not self.demo:
+            def cross_review():
+                uid=hub.validate(event,True)[0]
+                dlg.accept()
+                self.w.memory_page.open_review("audio",uid)
+            layout.addWidget(button("查看这段录音的跨设备回顾",cross_review))
         if event and event["kind"]=="audio" and not self.demo and hasattr(self.w,"sync_page"):
             media=self.w.sync_page.core.media
             link=media.link(hub.validate(event,True)[0])

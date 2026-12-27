@@ -8,6 +8,7 @@ import json
 
 import hub
 import memory
+import review_stats
 from memory_digest import DAILY, PERIOD
 
 
@@ -39,6 +40,7 @@ class Event:
     title: str
     excerpt: str
     revision: bytes
+    app: str = ""
 
     def when(self, zone):
         a, b = self.start.astimezone(zone), self.end.astimezone(zone)
@@ -48,9 +50,9 @@ class Event:
         return left + " – " + b.strftime("%H:%M:%S" if a.date() == b.date() else "%m-%d %H:%M:%S")
 
 
-def event(kind, key, a, b, title, body, original):
+def event(kind, key, a, b, title, body, original, app=""):
     digest = hashlib.sha256(hub.dump(original).encode()).digest()
-    return Event(kind, key, a, b, short(title, 160), short(body[:600], 180), digest)
+    return Event(kind, key, a, b, short(title, 160), short(body[:600], 180), digest, app)
 
 
 def from_hub(row):
@@ -59,7 +61,7 @@ def from_hub(row):
     data = e["data"]
     a, b = hub.instant(e["start"]), hub.instant(e["end"])
     title = {"audio": data.get("title"), "phone": data.get("app")}.get(e["kind"]) or hub.describe(e)
-    return event(e["kind"], (uid,), a, b, title, data.get("transcript", ""), e)
+    return event(e["kind"], (uid,), a, b, title, data.get("transcript", ""), e, data.get("app", ""))
 
 
 def from_note(row):
@@ -73,7 +75,7 @@ def from_pc(kind, row):
     uid, device, app, a, b, offset, category, project = row
     key = (device, uid) if kind == "archive" else (uid,)
     title = " · ".join(x for x in (app, category, project) if x)
-    return event(kind, key, memory.local(a, offset), memory.local(b, offset), title, "", tuple(row))
+    return event(kind, key, memory.local(a, offset), memory.local(b, offset), title, "", tuple(row), app)
 
 
 PC = {
@@ -85,20 +87,63 @@ NOTES = "SELECT id,day,stamp,title,body FROM notes WHERE title NOT LIKE ? AND ti
 SKIP = (DAILY + "%", PERIOD + "%")
 
 
-def anchors(db, day, kind):
+def anchors(db, day, kind, query="", page=0):
+    """One page plus a sentinel. Search full text, never local paths or device metadata."""
+    if page < 0:
+        raise ValueError("页码无效。")
     if kind == "audio":
-        cursor = db.execute(
-            """SELECT uid,payload FROM hub_events WHERE day=? AND kind='audio'
-                              ORDER BY start DESC,uid LIMIT ?""",
-            (day, MAX_ANCHORS + 1),
-        )
-        return [from_hub(row) for row in cursor]
+        sql = "SELECT uid,payload FROM hub_events WHERE day=? AND kind='audio'"
+        args = (day,)
+        fields = ("json_extract(payload,'$.data.title')", "json_extract(payload,'$.data.transcript')")
+        order, convert = "start DESC,uid", from_hub
+    elif kind == "notes":
+        sql, args = NOTES + " AND day=?", (*SKIP, day)
+        fields = ("title", "body")
+        order, convert = "stamp DESC,id", from_note
+    else:
+        raise ValueError("请选择录音或笔记。")
+    query = query.strip()
+    if query:
+        sql += " AND (" + " OR ".join(f"instr(lower({field}),lower(?))>0" for field in fields) + ")"
+        args += (query, query)
+    rows = db.execute(
+        sql + f" ORDER BY {order} LIMIT ? OFFSET ?", (*args, MAX_ANCHORS + 1, page * MAX_ANCHORS)
+    )
+    return [convert(row) for row in rows]
+
+
+def referenced(db, kind, uid):
+    if kind == "audio":
+        row = db.execute(
+            "SELECT uid,payload FROM hub_events WHERE uid=? AND kind='audio'", (uid,)
+        ).fetchone()
+        return from_hub(row) if row else None
     if kind == "notes":
-        cursor = db.execute(
-            NOTES + " AND day=? ORDER BY stamp DESC,id LIMIT ?", (*SKIP, day, MAX_ANCHORS + 1)
-        )
-        return [from_note(row) for row in cursor]
-    raise ValueError("请选择录音或笔记。")
+        row = db.execute(NOTES + " AND id=?", (*SKIP, uid)).fetchone()
+        return from_note(row) if row else None
+    return None
+
+
+def playback_hit(db, item):
+    """Use the same original and revision checks as a knowledge search hit."""
+    import knowledge
+
+    day = item.start.date().isoformat()
+    record = next(knowledge.records(db, item.kind, (day, day), item.key), None)
+    if record is None:
+        return None
+    return knowledge.Hit(
+        record.kind,
+        record.uid,
+        record.day,
+        record.stamp,
+        record.title,
+        record.body[:160],
+        (),
+        knowledge.revision(record),
+        0,
+        0,
+    )
 
 
 def check_choices(db, items):
@@ -229,16 +274,20 @@ def nearby(db, anchor, sources, minutes):
     return matches, count
 
 
-def draft(anchor, matches):
+def draft(anchor, matches, *, limited=False):
     zone = anchor.start.tzinfo
     lines = [
         f"{anchor.start.date()}   {LABELS[anchor.kind]} · {anchor.title}",
         anchor.when(zone) + "   UTC" + anchor.start.strftime("%z"),
         "以下为同一时段或邻近记录，时间相近不能证明存在因果关系。",
     ]
+    if limited:
+        lines.append("附近记录过多，以下仅统计已列出的勾选项。")
+    if matches:
+        lines.extend(["", review_stats.summary(anchor, matches)])
     if anchor.excerpt:
         lines.extend(["", "摘录   " + anchor.excerpt])
-    lines.extend(["", f"已选依据   {len(matches)} 条"])
+    lines.extend(["", "逐条依据"])
     for i, m in enumerate(matches, 1):
         r = m.item
         lines.append(f"[{i}] {r.when(zone)}   {LABELS[r.kind]} · {r.title}   {m.label()}")

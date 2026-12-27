@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QPlainTextEdit,
+    QLineEdit,
+    QScrollArea,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -25,6 +27,9 @@ from PySide6.QtWidgets import (
 )
 
 import cross_review as review
+import review_stats
+from audio_evidence import PlaybackBar
+from review_timeline import Timeline
 
 
 def line(*widgets):
@@ -84,12 +89,22 @@ class CrossReview(QWidget):
         self.demo = QCheckBox("示例")
         self.find = QPushButton("查找记录")
         self.find.setObjectName("primary")
-        layout.addLayout(line(self.day, self.kind, self.minutes, self.find, None, self.demo))
+        self.query = QLineEdit()
+        self.query.setClearButtonEnabled(True)
+        self.query.setMaxLength(100)
+        self.query.setPlaceholderText("参照标题或正文关键词")
+        self.query.returnPressed.connect(self.search)
+        self.query.textChanged.connect(self.reset)
+        layout.addLayout(line(self.day, self.kind, self.minutes, self.query, self.find, self.demo))
         self.filters = {kind: QCheckBox(label) for kind, label in review.LABELS.items()}
         for key, box in self.filters.items():
             box.setChecked(key not in ("bill", "health"))
             box.toggled.connect(self.reset)
-        layout.addLayout(line(text("对照来源"), *self.filters.values(), None))
+        self.bulk = QComboBox()
+        self.bulk.setAccessibleName("批量勾选依据")
+        self.bulk.addItems(["批量勾选", "全选", "仅同时段", "清空勾选"])
+        self.bulk.activated.connect(self.apply_selection)
+        layout.addLayout(line(text("对照来源"), *self.filters.values(), None, self.bulk))
         self.choice = QComboBox()
         self.choice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.choice.setMinimumContentsLength(12)
@@ -97,7 +112,11 @@ class CrossReview(QWidget):
         self.choice.setAccessibleName("作为时间参照的原始记录")
         self.summary = text("")
         self.summary.setObjectName("info")
-        layout.addLayout(line(self.choice, self.summary))
+        self.prev = QPushButton("上一页")
+        self.next = QPushButton("下一页")
+        self.prev.clicked.connect(lambda: self.search(page=self.page - 1))
+        self.next.clicked.connect(lambda: self.search(page=self.page + 1))
+        layout.addLayout(line(self.choice, self.prev, self.next, self.summary))
         split = QSplitter(Qt.Horizontal)
         self.table = QTableWidget(0, 3)
         self.table.setAccessibleName("附近记录，勾选加入回顾，选择查看原文")
@@ -117,8 +136,37 @@ class CrossReview(QWidget):
         self.tabs = QTabWidget()
         self.original = reader()
         self.preview = reader()
-        self.tabs.addTab(self.original, "记录原文")
+        self.playback = PlaybackBar(host)
+        self.playback.track_selection(self.original)
+        details = QWidget()
+        view = QVBoxLayout(details)
+        view.setContentsMargins(0, 0, 0, 0)
+        view.addWidget(self.original, 1)
+        view.addWidget(self.playback)
+        self.tabs.addTab(details, "记录原文")
         self.tabs.addTab(self.preview, "回顾预览")
+        panel = QWidget()
+        graph = QVBoxLayout(panel)
+        graph.setContentsMargins(4, 4, 4, 4)
+        self.timeline = Timeline()
+        self.timeline.picked.connect(self.pick)
+        self.analysis = text("")
+        self.analysis.setWordWrap(True)
+        self.analysis.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.analysis.setStyleSheet(
+            "background:white; border:1px solid #dce7ef; padding:10px; border-radius:8px;"
+        )
+        graph.addWidget(self.timeline)
+        graph.addWidget(self.analysis)
+        hint = text("点色条回看原文。仅按已选记录统计，空白处不推算。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#526b80; padding:3px")
+        graph.addWidget(hint)
+        graph.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(panel)
+        self.tabs.addTab(scroll, "时段对照")
         split.addWidget(self.tabs)
         split.setChildrenCollapsible(False)
         split.setSizes([470, 365])
@@ -150,6 +198,13 @@ class CrossReview(QWidget):
     def reset(self, *_):
         self.timer.stop()
         self.anchor = self.version = None
+        self.playback.clear()
+        self.timeline.set_records(None, [], 0)
+        self.analysis.clear()
+        self.page = 0
+        self.prev.hide()
+        self.next.hide()
+        self.bulk.setEnabled(False)
         self.choices = []
         self.matches = []
         with QSignalBlocker(self.choice):
@@ -164,6 +219,9 @@ class CrossReview(QWidget):
         self.original.setPlaceholderText("选择一条记录查看详情。\n\n勾选「示例」可体验一次项目评审。")
 
     def toggle_demo(self, on):
+        self.filters["bill"].setChecked(False)
+        self.filters["health"].setChecked(False)
+        self.query.clear()
         self.reset()
         if self.sandbox:
             self.sandbox.db.close()
@@ -191,6 +249,8 @@ class CrossReview(QWidget):
                 review.check_choices(db, self.choices)
                 for item in [self.anchor, *(m.item for m in self.matches)]:
                     review.original(db, item)
+                if self.playback.source is not None and not self.playback.current():
+                    self.playback.clear()
                 self.version = db.total_changes
             except (sqlite3.Error, ValueError, KeyError, OverflowError, OSError):
                 return self.invalid()
@@ -206,21 +266,50 @@ class CrossReview(QWidget):
         self.timer.stop()
         super().hideEvent(event)
 
-    def search(self, *_):
+    def focus_record(self, kind, uid):
+        """Jump by primary key even if this record is not on the first page."""
+        self.lock()
+        try:
+            item = review.referenced(self.db(), kind, uid)
+            if item is None:
+                return self.invalid()
+            self.day.setMaximumDate(QDate.currentDate())
+            self.day.setDate(item.start.date())
+            self.kind.setCurrentIndex(self.kind.findData(kind))
+            if self.day.date().toPython() != item.start.date():
+                return self.invalid()
+            self.populate([item], 0)
+            return self.anchor is not None
+        except (sqlite3.Error, ValueError, KeyError, OSError, OverflowError):
+            return self.invalid()
+
+    def search(self, *_, page=0):
         self.reset()
         if self.demo.isChecked():
             if self.sandbox:
                 self.sandbox.db.close()
             self.sandbox = review.example(self.day.date().toPython())
         try:
-            records = review.anchors(self.db(), self.day.text(), self.kind.currentData())
+            records = review.anchors(
+                self.db(),
+                self.day.date().toPython().isoformat(),
+                self.kind.currentData(),
+                self.query.text(),
+                page,
+            )
         except (sqlite3.Error, ValueError, KeyError, OSError, OverflowError):
             return self.invalid()
         if not records:
-            self.notice.setText("当天没有该类记录。请选择其他日期或切换录音、笔记。")
+            self.notice.setText("没有匹配记录，请调整关键词或日期后重新查找。")
             return
+        self.populate(records, page)
+
+    def populate(self, records, page):
+        self.page = page
         self.choices = records[: review.MAX_ANCHORS]
         self.truncated = len(records) > len(self.choices)
+        self.prev.setVisible(page > 0)
+        self.next.setVisible(self.truncated)
         with QSignalBlocker(self.choice):
             for item in self.choices:
                 self.choice.addItem(item.start.strftime("%H:%M:%S   ") + item.title)
@@ -239,6 +328,8 @@ class CrossReview(QWidget):
         except (sqlite3.Error, ValueError, KeyError, OSError, OverflowError):
             return self.invalid()
         self.version = self.db().total_changes
+        self.count = count
+        self.bulk.setEnabled(bool(self.matches))
         with QSignalBlocker(self.table):
             self.table.setRowCount(0)
             self.table.setRowCount(len(self.matches) + 1)
@@ -265,14 +356,11 @@ class CrossReview(QWidget):
                         )
                     self.table.setItem(i, col, cell)
             self.table.setCurrentCell(0, 0)
-        self.summary.setText(
-            ("示例  ·  " if self.sandbox else "") + f"附近 {count} 条    已列 {len(self.matches)} 条"
-        )
         info = (
             "点击行看原文，取消勾选可从预览移除。" if count else "没有符合条件的附近记录，可扩大范围。"
         )
-        if self.truncated:
-            info += " 当天只列最新 200 个参照项。"
+        if self.page or self.truncated:
+            info += f" 参照第 {self.page+1} 页。"
         if count > len(self.matches):
             info += " 优先列出重叠、较近记录。"
         self.notice.setText(("示例不能保存。 " if self.sandbox else "") + info)
@@ -281,12 +369,32 @@ class CrossReview(QWidget):
         if self.isVisible():
             self.timer.start()
 
+    def pick(self, row):
+        if self.validate():
+            self.table.setCurrentCell(row, 0)
+            self.tabs.setCurrentIndex(0)
+
+    def apply_selection(self, index):
+        self.bulk.setCurrentIndex(0)
+        if not index or not self.validate():
+            return
+        with QSignalBlocker(self.table):
+            for i, m in enumerate(self.matches, 1):
+                checked = index == 1 or (index == 2 and m.relation in ("重叠", "同时"))
+                self.table.item(i, 0).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self.update_draft()
+
     def read(self, row, *_):
         if row < 0 or not self.validate():
             return
         item = self.matches[row - 1].item if row else self.anchor
+        self.playback.clear()
         try:
             body = review.original(self.db(), item)
+            if not self.sandbox and item.kind in ("audio", "notes"):
+                hit = review.playback_hit(self.db(), item)
+                if hit:
+                    self.playback.bind(hit)
         except (sqlite3.Error, ValueError, KeyError, OSError, OverflowError):
             return self.invalid()
         self.original.setPlainText(
@@ -298,6 +406,9 @@ class CrossReview(QWidget):
             + "\n"
             + body
         )
+        if not row and self.query.text().strip():
+            self.original.find(self.query.text().strip())
+            self.original.centerCursor()
         self.tabs.setCurrentIndex(0)
 
     def selected(self):
@@ -309,7 +420,19 @@ class CrossReview(QWidget):
         if not self.validate():
             return
         selected = self.selected()
-        self.preview.setPlainText(review.draft(self.anchor, selected))
+        limited = self.count > len(self.matches)
+        self.preview.setPlainText(review.draft(self.anchor, selected, limited=limited))
+        rows = [
+            (i, m.item)
+            for i, m in enumerate(self.matches, 1)
+            if self.table.item(i, 0).checkState() == Qt.Checked
+        ]
+        self.timeline.set_records(self.anchor, rows, self.minutes.currentData())
+        stats = review_stats.summary(self.anchor, selected) if selected else "勾选左侧记录查看时段统计。"
+        self.analysis.setText(("仅统计已列出的勾选项。\n" if limited else "") + stats)
+        self.summary.setText(
+            ("示例  ·  " if self.sandbox else "") + f"附近 {self.count} 条    已选 {len(selected)} 条"
+        )
         self.save.setEnabled(bool(selected) and not self.sandbox)
 
     def keep(self):

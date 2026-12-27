@@ -1,4 +1,6 @@
-# LifeTrace 1.8 架构
+# LifeTrace 1.9 架构
+
+cross_review.py 按时区和原始主键关联记录，按页查询参照。cross_review_page.py 在界面线程复核出处并使用 audio_evidence.PlaybackBar，review_stats.py 仅合并勾选范围的区间，review_timeline.py 输出可回查的时间图。保存沿用现有笔记路径和保留策略，原始库不新增表。
 
 capture_health.py 读取本地前台时间段与会话状态，计算当日覆盖和七日趋势。运行标记只用于检测异常中断。migration.py 为关联归档构建恢复计划，写入前复核快照、期限与剩余空间。移动端 Transport 对可重复发送的操作限制重试次数。Windows 通过 SyncCore 区分配对设备与异常类别。
 

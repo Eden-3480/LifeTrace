@@ -232,6 +232,11 @@ class MemoryPage(QWidget):
         layout.addLayout(row(self.cancel, self.retry, None, self.save))
         self.draw()
 
+    def open_review(self,kind,uid):
+        self.host.tabs.setCurrentWidget(self)
+        self.tabs.setCurrentWidget(self.cross_review)
+        return self.cross_review.focus_record(kind,uid)
+
     def build_period(self):
         layout = QVBoxLayout(self.period)
         self.example_data = None

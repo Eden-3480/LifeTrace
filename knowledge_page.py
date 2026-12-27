@@ -205,6 +205,10 @@ class KnowledgePage(QWidget):
         self.playback.track_selection(self.original)
         view.addWidget(self.playback)
         view.addWidget(self.original)
+        self.review_hit=None
+        self.review_button=button("查看这条记录的跨设备回顾",self.open_review)
+        self.review_button.hide()
+        view.addWidget(self.review_button)
         self.views.addTab(evidence,"原始记录")
         self.views.currentChanged.connect(lambda n:self.playback.stop() if n==0 else None)
         self.answer.setPlaceholderText("在笔记或转写中用 @小林 标记人物，用 #星桥 标记项目。\n\n"
@@ -263,6 +267,8 @@ class KnowledgePage(QWidget):
             self.context=()
         self.quotes={}
         self.playback.clear()
+        self.review_hit=None
+        self.review_button.hide()
         if self.dialog:
             self.dialog.reject()
         self.timer.stop()
@@ -327,6 +333,8 @@ class KnowledgePage(QWidget):
     def display(self,hits,text,status):
         self.hits=hits
         self.playback.clear()
+        self.review_hit=None
+        self.review_button.hide()
         self.next.setEnabled(True)
         self.next.setText("继续追问" if self.context else "追问")
         self.refs.clear()
@@ -359,11 +367,18 @@ class KnowledgePage(QWidget):
             return False
         return True
 
+    def open_review(self):
+        hit=self.review_hit
+        if hit and self.sample is None and self.valid() and hit in self.hits:
+            self.host.memory_page.open_review(hit.kind,hit.uid[0])
+
     def show_record(self,item):
         if not item or not self.valid():
             return
         n=item.data(Qt.UserRole)
         hit=self.hits[n-1]
+        self.review_hit=hit if self.sample is None and hit.kind in ("audio","notes") else None
+        self.review_button.setVisible(self.review_hit is not None)
         self.original.setPlainText(hit.read(self.db()))
         self.views.setTabText(1,f"[{n}] 原始记录")
         self.views.setCurrentIndex(1)
