@@ -8,24 +8,24 @@ import android.provider.OpenableColumns;
 import android.widget.*;
 import java.io.*;
 import java.time.*;
-import java.time.format.*;
 import java.util.*;
+import java.util.concurrent.*;
 import org.json.JSONObject;
 
-/** Only explicitly confirmed recordings in a foreground session. No background service or directory access. */
+/** Explicit foreground sends. Persist original references only after confirmation. */
 public final class AudioPanel {
+    private static final ExecutorService WORK=Executors.newSingleThreadExecutor();
     private final Activity host;
-    private final Button send, stop, diagnose, retry;
-    // User-approved batch only. Avoid persisting locations or tokens across sessions.
-    private volatile List<Item> pending=Collections.emptyList();
-    private String pairedWith;
+    private final Button send, stop, diagnose, retry, discard;
     private final TextView status;
     private volatile boolean active, cancelled, paused;
     private boolean busy;
-    private int confirmed,total;
+    private int pendingCount, confirmed,total;
     private File watchFile;
     private final boolean watch;
     private Button discover, forget, batch;
+    private AlertDialog confirmation;
+    private Runnable pairingChanged=()->{};
 
     public AudioPanel(Activity host,LinearLayout box,boolean watch) {
         this.host=host;
@@ -36,8 +36,9 @@ public final class AudioPanel {
         }
         diagnose=button(box,"检查电脑连接",this::diagnostics);
         send=button(box,watch?"发送所选录音至电脑":"选择录音发往电脑（可多选）",this::select);
-        retry=button(box,"继续未确认录音",this::retryPending);
-        stop=button(box,"取消本次发送",() -> {
+        retry=button(box,"继续待传录音",this::retryPending);
+        discard=button(box,"清空录音待传列表",this::discardPending);
+        stop=button(box,"停止本次发送",() -> {
             cancelled=true;
             statusMessage("正在停止，请等待当前请求结束");
         });
@@ -59,56 +60,122 @@ public final class AudioPanel {
         watchFile=file;
         controls(busy);
     }
-    public void resume() { active=true; }
-    public void pause() { active=false; if (busy) paused=true; }
+    public void bindPairingChanged(Runnable listener) { pairingChanged=listener; }
+    public void resume() { active=true; refreshQueue(); }
+    public void pause() {
+        active=false;
+        if (busy) paused=true;
+        if (confirmation!=null) confirmation.dismiss();
+    }
+
+    public void refreshQueue() {
+        // Refreshing a new page only opens the local store; never initiates a send.
+        WORK.execute(()->{
+            int count;
+            try (SyncStore db=new SyncStore(host.getApplicationContext())) {
+                count=count(db);
+                db.reconcileAudioGrants();
+            } catch (Exception e) { count=-1; }
+            int result=count;
+            host.runOnUiThread(()->{
+                if (!alive()) return;
+                pendingCount=result;
+                controls(busy);
+            });
+        });
+    }
+
+    private static int count(SyncStore db) throws Exception {
+        AudioQueue queue=db.audioQueue();
+        return queue==null ? 0 : queue.entries.size();
+    }
+    private boolean alive() { return !host.isFinishing() && !host.isDestroyed(); }
     private void controls(boolean running) {
         busy=running;
         diagnose.setEnabled(!running);
         send.setEnabled(!running && (!watch || watchFile!=null));
-        retry.setVisibility(pending.isEmpty()?android.view.View.GONE:android.view.View.VISIBLE);
-        retry.setEnabled(!running && !pending.isEmpty());
-        retry.setText("继续未确认录音（"+pending.size()+" 段）");
-        stop.setEnabled(running);
+        retry.setVisibility(pendingCount>0 ? android.view.View.VISIBLE : android.view.View.GONE);
+        retry.setEnabled(!running && pendingCount>0);
+        retry.setText("继续待传录音（"+pendingCount+" 段）");
+        discard.setVisibility(pendingCount!=0 ? android.view.View.VISIBLE : android.view.View.GONE);
+        discard.setEnabled(!running && pendingCount!=0);
+        stop.setEnabled(running && total>0);
         if (watch) {
             if (batch!=null) batch.setEnabled(!running && watchFile!=null);
             discover.setEnabled(!running);
             forget.setEnabled(!running);
         }
     }
-    private void statusMessage(String message) { host.runOnUiThread(()->status.setText(message)); }
+    private void statusMessage(String message) {
+        host.runOnUiThread(()->{ if (alive()) status.setText(message); });
+    }
     private void check() throws InterruptedException {
-        if (!active || cancelled || paused) throw new InterruptedException();
+        if (!active || cancelled || paused || Thread.currentThread().isInterrupted())
+            throw new InterruptedException();
     }
     interface Job { String run(SyncStore db) throws Exception; }
-    private void run(Job job) {
-        if (busy) return;
-        controls(true);
+    private void run(Job job) { run(job,0); }
+    private void run(Job job,int sending) {
+        if (busy || !active || !alive()) return;
         cancelled=paused=false;
-        confirmed=total=0;
+        confirmed=0;
+        total=sending;
+        controls(true);
         status.setText("处理中，请保持前台…");
-        new Thread(()->{
+        WORK.execute(()->{
             String result;
+            int count=-1;
             try (SyncStore db=new SyncStore(host.getApplicationContext())) {
-                result=job.run(db);
-            } catch (InterruptedException e) {
-                result=cancelled?"已停止，可在电脑清理残留分片":"已暂停，重新选择同一文件可续传";
-            } catch (Transport.Failure e) {
-                result=switch(e.status) {
-                    case 401 -> "配对码或令牌失效，请检查配对";
-                    case 403 -> "请在电脑勾选接收录音原件";
-                    case 404 -> "请更新 Windows 至 1.3";
-                    case 409 -> "配对或录音信息冲突，请核对后重试";
-                    case 507 -> "电脑可用空间不足";
-                    case 422 -> "文件损坏、内容改变或格式不支持";
-                    default -> "请核对日期、保留期、文件及版本，HTTP "+e.status;
-                };
-            } catch (IllegalArgumentException e) { result="仅支持非空 WAV / M4A，单个不超过 32 MiB"; }
-            catch (Exception e) { result="无法读取或连接，请检查权限、网络及配对，重选同一文件可续传"; }
-            if (cancelled && total>0) pending=Collections.emptyList();
+                try {
+                    check();
+                    result=job.run(db);
+                } catch (InterruptedException e) {
+                    result=cancelled?"已停止发送":"已暂停或配对已变更";
+                } catch (Transport.Failure e) {
+                    result=switch(e.status) {
+                        case 401 -> "配对码或令牌失效，请检查配对";
+                        case 403 -> "请在电脑勾选接收录音原件";
+                        case 404 -> "请更新 Windows 至 1.3";
+                        case 409 -> "配对或录音信息冲突，请核对后重试";
+                        case 507 -> "电脑可用空间不足";
+                        case 422 -> "文件损坏、内容改变或格式不支持";
+                        default -> "请核对日期、保留期、文件及版本，HTTP "+e.status;
+                    };
+                } catch (SecurityException e) {
+                    result="无法保留文件的读取授权。请改选支持长期授权的文件位置，或检查对应权限";
+                } catch (IllegalArgumentException e) {
+                    result="仅支持非空 WAV / M4A，单个不超过 32 MiB";
+                } catch (Exception e) {
+                    result="无法读取或连接，请检查权限、网络及配对。未确认录音可重新核对";
+                }
+                try { count=count(db); } catch (Exception ignored) {}
+            } catch (Exception e) { result="本地安全存储不可用，请检查设备"; }
+            int remaining=count;
             String message=(total>0?"电脑已确认 "+confirmed+"/"+total+" 段。":"")+result
-                +(pending.isEmpty()?"":"\n待确认 "+pending.size()+" 段，点击继续可重新核对");
-            host.runOnUiThread(()->{ controls(false); status.setText(message); });
-        },"Recording transfer").start();
+                +(remaining>0?"\n待传 "+remaining+" 段，继续前会重新核对；不会自动发送":
+                    remaining<0?"\n无法读取录音待传列表，请检查存储或手动清空":"");
+            host.runOnUiThread(()->{
+                if (!alive()) return;
+                pendingCount=remaining;
+                controls(false);
+                status.setText(message);
+            });
+        });
+    }
+
+    private void discardPending() {
+        new AlertDialog.Builder(host).setMessage("清空待传列表？本机原件及电脑已确认的录音不会删除。电脑上未完成的分片仍可在电脑清理。")
+            .setNegativeButton("取消",null).setPositiveButton("清空",(d,w)->run(db->{
+                db.clearAudioQueue();
+                return "待传列表已清空，原件保留";
+            })).show();
+    }
+
+    private boolean revoke(SyncStore db,String endpoint,String token) throws Exception {
+        if (!db.clearIfPair(endpoint,token)) return false;
+        if (!watch) host.getSharedPreferences("sync",0).edit().clear().apply();
+        host.runOnUiThread(()->{if (alive()) pairingChanged.run();});
+        return true;
     }
 
     private void diagnostics() {
@@ -117,14 +184,19 @@ public final class AudioPanel {
             if (endpoint==null) return "尚未配对，请先在电脑开启接收并配对";
             String device=host.getPreferences(0).getString(watch?"watch_id":"device",null);
             check();
+            String token=db.token(endpoint);
             try {
-                JSONObject data=new JSONObject(new Transport(endpoint).status(db.token(endpoint)));
+                JSONObject data=new JSONObject(new Transport(endpoint).status(token));
                 check();
                 Boolean enabled=data.has("media_enabled") ? data.getBoolean("media_enabled") : null;
                 return Transport.diagnostics(device,data.getString("device"),enabled,
                     data.optInt("retention_days",0),data.optLong("server_time",0),System.currentTimeMillis()/1000);
             } catch (Transport.Failure e) {
-                return e.status==401 ? "配对已失效，请先核对电脑端的设备列表" : "电脑未能返回状态，请核对版本与接收开关";
+                if (e.status==401) {
+                    revoke(db,endpoint,token);
+                    return "配对已失效，已清除对应待传列表，请重新配对";
+                }
+                return "电脑未能返回状态，请核对版本与接收开关";
             } catch (javax.net.ssl.SSLException e) {
                 return "安全连接失败，请核对系统时间、电脑指纹和配对信息";
             } catch (IOException e) {
@@ -140,29 +212,50 @@ public final class AudioPanel {
         } else {
             try {
                 host.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true),13);
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true),13);
             } catch (ActivityNotFoundException e) { status.setText("缺少文件选择器"); }
         }
     }
     private static class Item {
-        final String title;
+        final AudioQueue.Entry entry;
         final MediaUpload file;
-        String stamp;
-        Item(String title,MediaUpload.Source source,MediaUpload.Progress check) throws Exception {
-            if (title==null || title.length()>180 || !title.toLowerCase(Locale.ROOT).matches(".+\\.(wav|m4a)")
-                    || title.contains("/") || title.contains("\\") || title.contains(":")) throw new IllegalArgumentException();
-            this.title=title;
-            file=new MediaUpload(source,check);
-            stamp=MediaUpload.suggest(title,OffsetDateTime.now().withNano(0),ZoneId.systemDefault()).toString();
-        }
+        Item(AudioQueue.Entry entry,MediaUpload file) { this.entry=entry; this.file=file; }
     }
+
+    private MediaUpload.Source source(String locator) {
+        if (watch) return ()->{
+            File dir=host.getFilesDir().getCanonicalFile(), file=new File(dir,locator).getCanonicalFile();
+            if (!dir.equals(file.getParentFile()) || !file.isFile()) throw new FileNotFoundException();
+            return new FileInputStream(file);
+        };
+        Uri uri=Uri.parse(locator);
+        if (!"content".equals(uri.getScheme())) throw new IllegalArgumentException();
+        return ()->{
+            InputStream input=host.getContentResolver().openInputStream(uri);
+            if (input==null) throw new FileNotFoundException();
+            return input;
+        };
+    }
+
+    private Item prepareItem(String locator,String title) throws Exception {
+        if (title==null) throw new IllegalArgumentException();
+        MediaUpload file=new MediaUpload(source(locator),p->check());
+        String start=MediaUpload.suggest(title,OffsetDateTime.now().withNano(0),ZoneId.systemDefault()).toString();
+        return new Item(new AudioQueue.Entry(watch,locator,title,file.hash,file.size,start),file);
+    }
+
     public void selectedFiles(List<File> files) {
+        if (!watch) return;
         prepare(files.size(),i->{
-            File file=files.get(i);
-            return new Item(file.getName(),()->new FileInputStream(file),p->check());
+            String name=files.get(i).getName();
+            return prepareItem(name,name);
         });
     }
+
     public void selected(Intent data) {
+        if (watch) return;
         Set<Uri> unique=new LinkedHashSet<>();
         if (data.getData()!=null) unique.add(data.getData());
         ClipData clips=data.getClipData();
@@ -175,90 +268,105 @@ public final class AudioPanel {
             try (Cursor c=host.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) {
                 if (c!=null && c.moveToFirst()) title=c.getString(0);
             }
-            return new Item(title,()->host.getContentResolver().openInputStream(uri),p->check());
+            return prepareItem(uri.toString(),title);
         });
     }
+
     interface Reader { Item get(int i) throws Exception; }
     private void prepare(int count,Reader reader) {
         if (count<1 || count>MediaUpload.LIMIT) { status.setText("每次请选择 1 至 20 段"); return; }
         run(db->{
             String endpoint=db.endpoint();
             if (endpoint==null) return "请先配对电脑";
-            Transport server=new Transport(endpoint);
             String token=db.token(endpoint);
-            List<Item> items=new ArrayList<>();
+            AudioQueue old=db.audioQueue();
+            Map<String,Item> unique=new LinkedHashMap<>();
             for (int i=0;i<count;i++) {
                 check();
                 statusMessage("检查录音 "+(i+1)+"/"+count);
-                items.add(reader.get(i));
+                Item item=reader.get(i);
+                unique.putIfAbsent(item.entry.digest,item);
             }
-            host.runOnUiThread(()->{
-                if (active && !paused && !cancelled && !host.isFinishing() && !host.isDestroyed())
-                    preview(endpoint,server,token,items);
-            });
+            int duplicates=count-unique.size();
+            String notice=duplicates==0?"":"\n已排除 "+duplicates+" 段相同内容。";
+            showPreview(endpoint,token,old,new ArrayList<>(unique.values()),notice);
             return "请核对接收电脑、大小和开始时间";
         });
     }
-    private static String identity(String token) {
-        return Transport.digest(token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-    }
+
     private void retryPending() {
-        List<Item> items=pending;
-        if (items.isEmpty()) return;
         run(db->{
+            AudioQueue pending=db.audioQueue();
+            if (pending==null) return "没有待传录音";
             String endpoint=db.endpoint();
-            if (endpoint==null || !identity(db.token(endpoint)).equals(pairedWith)) {
-                pending=Collections.emptyList();
-                return "配对已更改，请重新选择录音";
-            }
-            Transport server=new Transport(endpoint);
+            if (endpoint==null) return "尚未配对，请清空旧列表后再重新选择录音";
             String token=db.token(endpoint);
-            for (Item item:items) {
+            if (!AudioQueue.binding(endpoint,token).equals(pending.binding))
+                return "配对已更改，不能将同一列表发送到新电脑，请重新选择";
+            List<Item> valid=new ArrayList<>();
+            for (AudioQueue.Entry item:pending.entries) {
                 check();
-                MediaUpload current=new MediaUpload(item.file.source,p->check());
-                if (!current.hash.equals(item.file.hash)) {
-                    pending=Collections.emptyList();
-                    return "录音已更改，请重新选择并核对";
+                if (item.watch!=watch) continue;
+                try {
+                    MediaUpload current=new MediaUpload(source(item.locator),p->check());
+                    if (item.matches(current)) valid.add(new Item(item,current));
+                } catch (IOException | SecurityException | IllegalArgumentException e) {
+                    // Keep the entry until the owner explicitly replaces or discards this queue.
                 }
             }
-            check();
-            host.runOnUiThread(()->{
-                if (active && !paused && !cancelled && !host.isFinishing() && !host.isDestroyed())
-                    preview(endpoint,server,token,items);
-            });
-            return "请核对未确认的录音";
+            int unavailable=pending.entries.size()-valid.size();
+            if (valid.isEmpty()) return "录音已移位、内容改变或读取授权失效，请重新选择录音";
+            String notice=unavailable==0?"":"\n有 "+unavailable+" 段录音变更或已不可读；确认后仅保留下列可验证录音。";
+            showPreview(endpoint,token,pending,valid,notice);
+            return "请核对待传录音";
         });
     }
-    private void preview(String endpoint,Transport server,String token,List<Item> items) {
+
+    private void showPreview(String endpoint,String token,AudioQueue previous,List<Item> items,String notice) throws Exception {
+        Transport server=new Transport(endpoint);
+        host.runOnUiThread(()->{
+            if (active && !paused && !cancelled && alive())
+                preview(endpoint,server,token,previous,items,notice);
+        });
+    }
+
+    private void preview(String endpoint,Transport server,String token,AudioQueue previous,List<Item> items,String notice) {
+        if (confirmation!=null) confirmation.dismiss();
         ScrollView scroll=new ScrollView(host);
         LinearLayout box=new LinearLayout(host);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(24,12,24,12);
         scroll.addView(box);
         long bytes=0;
-        for (Item item:items) bytes+=item.file.size;
+        for (Item item:items) bytes+=item.entry.size;
         TextView info=new TextView(host);
-        info.setText("到 "+server.address+"，共 "+bytes+" 字节\n网络中断后最多重试两次。确认新批次会替换本页待传列表。仅发送已获同意的录音。请校正每段开始时间，未识别时默认为现在。");
+        info.setText("到 "+server.address+"，共 "+bytes+" 字节\n仅发送已获同意的录音，请保留开始时间的时区。"
+            +"\n确认后替换旧待传列表；待传项及读取授权保留到确认完成或手动清空。重新打开应用不会自动发送。"
+            +"\n网络中断后最多重试两次。"+notice);
         box.addView(info);
         List<EditText> inputs=new ArrayList<>();
         for (Item item:items) {
             TextView label=new TextView(host);
-            label.setText(item.title+"\n"+item.file.size+" 字节");
+            label.setText(item.entry.title+"\n"+item.entry.size+" 字节");
             box.addView(label);
             EditText input=new EditText(host);
             input.setSaveEnabled(false);
-            input.setText(item.stamp);
+            input.setText(item.entry.stamp);
             inputs.add(input);
             box.addView(input);
         }
         AlertDialog dialog=new AlertDialog.Builder(host).setTitle("确认发送 "+items.size()+" 段录音")
             .setView(scroll).setNegativeButton("取消",null).setPositiveButton("发送",null).show();
+        confirmation=dialog;
+        dialog.setOnDismissListener(d->{ if (confirmation==dialog) confirmation=null; });
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if (busy || !active || !alive()) return;
+            List<AudioQueue.Entry> entries=new ArrayList<>();
             for (int i=0;i<inputs.size();i++) {
                 EditText input=inputs.get(i);
                 try {
-                    items.get(i).stamp=OffsetDateTime.parse(input.getText().toString().trim()).withNano(0).toString();
-                } catch (DateTimeException e) {
+                    entries.add(items.get(i).entry.at(input.getText().toString().trim()));
+                } catch (DateTimeException | IllegalArgumentException e) {
                     input.setError("时间格式有误，请保留时区");
                     input.requestFocus();
                     return;
@@ -266,34 +374,34 @@ public final class AudioPanel {
             }
             dialog.dismiss();
             run(db->{
-                if (!endpoint.equals(db.endpoint()) || !token.equals(db.token(endpoint))) return "配对已更改，请重新选择";
-                pairedWith=identity(token);
-                pending=new ArrayList<>(items);
-                total=items.size();
-                MediaUpload.serial(total,i->{
+                check();
+                AudioQueue queue=AudioQueue.create(endpoint,token,entries);
+                db.replaceAudioQueue(endpoint,token,previous==null ? null : previous.id,queue);
+                Transport.Guard guard=()->{
                     check();
-                    Item item=items.get(i);
-                    try {
-                        Transport.retry(()->{
-                            check();
-                            if (!endpoint.equals(db.endpoint()) || !token.equals(db.token(endpoint)))
-                                throw new InterruptedException();
-                        },()->{
-                            item.file.send(server,token,JSONObject.quote(item.title),item.stamp,p->{
+                    if (!db.samePair(endpoint,token)) throw new InterruptedException();
+                };
+                try {
+                    MediaUpload.serial(items.size(),i->{
+                        Item item=items.get(i);
+                        AudioQueue.Entry entry=entries.get(i);
+                        Transport.retry(guard,()->{
+                            item.file.send(server,token,JSONObject.quote(entry.title),entry.stamp,p->{
                                 check();
-                                if (p>=0) statusMessage("已确认 "+i+" · 待传 "+(total-i)+" · "+(p==100?"正在校验":p+"%"));
-                            });
+                                if (p>=0) statusMessage("已确认 "+i+" · 待传 "+(items.size()-i)+" · "+(p==100?"正在校验":p+"%"));
+                            },guard);
                             return true;
                         },n->statusMessage("第 "+(i+1)+" 段连接中断，重新核对断点 "+n+"/2"));
+                        db.acknowledgeAudio(endpoint,token,queue.id,entry.digest);
                         confirmed++;
-                        pending=new ArrayList<>(items.subList(confirmed,total));
-                    } catch (InterruptedException e) {
-                        if (cancelled && active && !paused) item.file.cancel(server,token);
-                        throw e;
-                    }
-                });
+                    });
+                } catch (Transport.Failure e) {
+                    if (e.status!=401) throw e;
+                    revoke(db,endpoint,token);
+                    return "配对已被电脑撤销，已清除相关待传列表，原件保留";
+                }
                 return "原件仍保留在本机";
-            });
+            },items.size());
         });
     }
 
@@ -334,7 +442,7 @@ public final class AudioPanel {
     }
 
     private void forget() {
-        new AlertDialog.Builder(host).setMessage("解除配对？录音会保留。").setNegativeButton("取消",null)
+        new AlertDialog.Builder(host).setMessage("解除配对并清空待传列表？原件会保留。").setNegativeButton("取消",null)
             .setPositiveButton("解除",(d,w)->run(db->{
                 String endpoint=db.endpoint();
                 if (endpoint==null) return "未配对";
@@ -344,7 +452,6 @@ public final class AudioPanel {
                     ok=true;
                 } catch (Exception ignored) {}
                 db.clear();
-                pending=Collections.emptyList();
                 return ok?"已解除配对":"手表已清除配对，请在电脑上撤销设备";
             })).show();
     }

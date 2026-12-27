@@ -2,6 +2,17 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
+## v2.0 Alpha · 集成验收
+
+- 基于 v1.9 [PR #11](https://github.com/Eden-3480/LifeTrace/pull/11) 的提交 94af5a3。正式版本号保持不变，合并与 CI 进度见[任务 #12](https://github.com/Eden-3480/LifeTrace/issues/12)。
+- 提交前完整回归 219 项全部通过，含合成 Whisper，无跳过。Windows 源码入口与重新构建的 EXE 均通过 --self-test。使用 Python 3.12、Qt 离屏及 JDK 25（编译目标 Java 17），未安装或发布。
+- Windows 离屏验证左导航和旧入口、900×640 紧凑布局和 1140×800 完整布局、真实入口的临时库互斥与重启、模拟会话锁定时清理草稿。参见[左侧导航](navigation_guide.md)。
+- [事件草稿](event_memory_guide.md)可用合成示例验证本地生成、逐条核验及独立笔记的保存边界；[跨设备回顾](review_sources_guide.md)可验证密集记录、实时延长、来源删除与归档副本限制。本轮验证只用临时库或合成数据。
+- 跨设备回顾离屏验证 39 项通过（12 项新增、27 项回归）。1001 条合成匹配全部纳入统计，浏览上限 960 条、每页 120 条；同一活动延长 2 秒保留快照，缩短或分类变更拒绝用旧快照保存。另验证旧加密库打开、复开、失败回滚、保留期和归档正文往返。归档不迁移本地引用索引。
+- 百万条合成前台记录的隔离内存库中，单日纳入 2740 条，生成 43 组；本机一次生成约 47 毫秒、重核约 45 毫秒。同密度七日超过 4000 条依据上限时明确要求缩小范围，不输出残缺统计。不能据此推断真实多来源库性能。
+- [手机和手表](android-bridge/README.md)以 Android API 34、Java 17 在 Windows 完成本机构建和一次性测试签名校验。24 项相关自动测试包含 JVM／回环的合成录音断点续传、确认丢失后重试、去重、源变更和撤销。测试包不用于覆盖现有安装；真实 Android 文件授权、页面与进程恢复、OPPO 手表和实际 Wi-Fi 尚未验证。
+- 本机预览不包含全应用暗色、自动云端整理、事件草稿持久引用或跨年度问答。真实设备、连续运行和跨版本个人库升级尚未实测。
+
 ## v1.9 · 跨设备回顾验收范围
 
 [任务 #10](https://github.com/Eden-3480/LifeTrace/issues/10) 以 v1.8 主线 225f82a 为基线，包含 [#9](https://github.com/Eden-3480/LifeTrace/pull/9) 的 6cf2d0b。合入状态以 PR 为准。

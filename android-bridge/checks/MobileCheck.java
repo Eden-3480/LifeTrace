@@ -67,5 +67,41 @@ public class MobileCheck {
             try { MediaUpload.serial(n,i->{throw new AssertionError();}); throw new AssertionError(); }
             catch (IllegalArgumentException expected) {}
         }
+        checkQueue();
+    }
+
+    static void checkQueue() throws Exception {
+        byte[] first={4,6,8}, second={1,3,5};
+        MediaUpload one=new MediaUpload(()->new ByteArrayInputStream(first),p->{});
+        MediaUpload two=new MediaUpload(()->new ByteArrayInputStream(second),p->{});
+        String uri="content://test.example/document/clip%20A";
+        String start="2026-12-27T19:36:34+08:00";
+        var phone=new AudioQueue.Entry(false,uri,"示例：录音.wav",one.hash,one.size,start);
+        var duplicate=new AudioQueue.Entry(false,"content://test.example/document/same","copy.wav",
+            one.hash,one.size,start);
+        var watch=new AudioQueue.Entry(true,"Watch_20261227_193634.m4a","Watch_20261227_193634.m4a",
+            two.hash,two.size,start);
+        AudioQueue initial=AudioQueue.create("target A","test token",List.of(phone,duplicate,watch));
+        check(initial.entries.size()==2 && initial.entries.get(0)==phone);
+        AudioQueue restarted=AudioQueue.decode(initial.encode());
+        check(restarted.id.equals(initial.id) && restarted.binding.equals(initial.binding));
+        check(!restarted.binding.equals(AudioQueue.binding("target B","test token")));
+        check(!restarted.binding.equals(AudioQueue.binding("target A","different token")));
+        check(restarted.entries.get(0).locator.equals(uri) && restarted.entries.get(0).stamp.equals(start));
+        check(restarted.entries.get(0).matches(one) && !restarted.entries.get(0).matches(two));
+        check(restarted.entries.get(1).watch && restarted.entries.get(1).matches(two));
+        try { restarted.acknowledge(two.hash); throw new AssertionError(); }
+        catch (IllegalStateException expected) {}
+        AudioQueue resumed=AudioQueue.decode(restarted.acknowledge(one.hash).encode());
+        check(resumed.id.equals(restarted.id) && resumed.entries.size()==1 && resumed.entries.get(0).matches(two));
+        check(resumed.acknowledge(two.hash).entries.isEmpty());
+        try { AudioQueue.decode("bad format"); throw new AssertionError(); }
+        catch (IOException expected) {}
+        for (String path:List.of("../Watch_20261227_193634.m4a","file:///private/Watch_20261227_193634.m4a")) {
+            try {
+                new AudioQueue.Entry(true,path,watch.title,two.hash,two.size,start);
+                throw new AssertionError();
+            } catch (IllegalArgumentException expected) {}
+        }
     }
 }

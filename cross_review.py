@@ -23,6 +23,7 @@ LABELS = {
 }
 MAX_ANCHORS = 200
 MAX_MATCHES = 120
+MAX_BROWSE = 8 * MAX_MATCHES
 TITLE = PERIOD + "跨设备回顾 · "
 
 
@@ -75,7 +76,10 @@ def from_pc(kind, row):
     uid, device, app, a, b, offset, category, project = row
     key = (device, uid) if kind == "archive" else (uid,)
     title = " · ".join(x for x in (app, category, project) if x)
-    return event(kind, key, memory.local(a, offset), memory.local(b, offset), title, "", tuple(row), app)
+    # Local capture prolongs the same interval on each tick. Retain the
+    # captured end in Event.end but bind its revision to all other fields.
+    raw = (uid, device, app, a, offset, category, project) if kind == "local" else tuple(row)
+    return event(kind, key, memory.local(a, offset), memory.local(b, offset), title, "", raw, app)
 
 
 PC = {
@@ -164,26 +168,47 @@ def check_choices(db, items):
         raise ValueError("候选记录已变动。")
 
 
-def original(db, item):
-    """Re-read exactly the displayed row, never substitute a similar title."""
+def source_row(db, kind, key):
+    """Look up an exact identity, using fixed SQL and bound values only."""
+    if kind == "notes":
+        # Existing notes changed to a reserved title are edited, not missing.
+        # Anchor search still excludes generated notes in anchors/referenced.
+        row = db.execute("SELECT id,day,stamp,title,body FROM notes WHERE id=?", key).fetchone()
+        return (from_note(row), row) if row else (None, None)
+    if kind in PC:
+        clause = " WHERE device=? AND id=?" if kind == "archive" else " WHERE id=?"
+        row = db.execute(PC[kind] + clause, key).fetchone()
+        return (from_pc(kind, row), row) if row else (None, None)
+    if kind in {"audio", "phone", "health", "bill"}:
+        row = db.execute(
+            "SELECT uid,payload FROM hub_events WHERE kind=? AND uid=?", (kind, *key)
+        ).fetchone()
+        return (from_hub(row), row) if row else (None, None)
+    raise ValueError("来源无效。")
+
+
+def source_body(item, row):
     if item.kind == "notes":
-        row = db.execute(NOTES + " AND id=?", (*SKIP, *item.key)).fetchone()
-        if row and from_note(row) == item:
-            return row[4]
-    elif item.kind in PC:
-        clause = " WHERE device=? AND id=?" if item.kind == "archive" else " WHERE id=?"
-        row = db.execute(PC[item.kind] + clause, item.key).fetchone()
-        if row and from_pc(item.kind, row) == item:
-            return (
-                f"{row[2]}   {memory.fmt(row[4]-row[3])}\n分类  {row[6] or '—'}   项目  {row[7] or '—'}"
-            )
-    else:
-        row = db.execute("SELECT uid,payload FROM hub_events WHERE uid=?", item.key).fetchone()
-        if row and from_hub(row) == item:
-            e = json.loads(row[1])
-            if item.kind == "audio":
-                return e["data"]["transcript"] or "没有已保存的转写。"
-            return hub.describe(e)
+        return row[4]
+    if item.kind in PC:
+        # User compares the exact time span originally displayed, not data
+        # added by a later tracker tick.
+        duration = int((item.end - item.start).total_seconds())
+        return f"{row[2]}   {memory.fmt(duration)}\n分类  {row[6] or '—'}   项目  {row[7] or '—'}"
+    e = json.loads(row[1])
+    if item.kind == "audio":
+        return e["data"]["transcript"] or "没有已保存的转写。"
+    return hub.describe(e)
+
+
+def original(db, item):
+    """Re-read the exact source, allowing only monotonic end growth on local capture."""
+    current, row = source_row(db, item.kind, item.key)
+    if current == item or (
+        current is not None and item.kind == "local"
+        and current.revision == item.revision and current.end >= item.end
+    ):
+        return source_body(item, row)
     raise ValueError("记录已变化或删除，请重新查找。")
 
 
@@ -216,7 +241,25 @@ def compare(anchor, item):
     return Match(item, "重叠" if overlap > 0 else "同时", overlap)
 
 
+@dataclass(frozen=True)
+class NearbySnapshot:
+    """Reviewable evidence is bounded; total counts and statistics are not."""
+    matches: list
+    count: int
+    full_summary: str
+
+
 def nearby(db, anchor, sources, minutes):
+    """Compatibility: return up to 120 prioritized matches and the total count."""
+    result = _nearby(db, anchor, sources, minutes, MAX_MATCHES, False)
+    return result.matches, result.count
+
+
+def nearby_snapshot(db, anchor, sources, minutes):
+    return _nearby(db, anchor, sources, minutes, MAX_BROWSE, True)
+
+
+def _nearby(db, anchor, sources, minutes, display_limit, collect_stats):
     if minutes not in (0, 5, 15, 30, 60):
         raise ValueError("时间范围无效。")
     original(db, anchor)
@@ -248,6 +291,7 @@ def nearby(db, anchor, sources, minutes):
                 yield from_hub(row)
 
     count = 0
+    stats = review_stats.FullStats(anchor) if collect_stats else None
 
     def selected():
         nonlocal count
@@ -257,6 +301,8 @@ def nearby(db, anchor, sources, minutes):
             m = compare(anchor, item)
             if m.relation in ("同时", "重叠") or (minutes and m.seconds <= minutes * 60):
                 count += 1
+                if stats is not None:
+                    stats.add(m)
                 yield m
 
     def priority(m):
@@ -269,9 +315,9 @@ def nearby(db, anchor, sources, minutes):
             m.item.key,
         )
 
-    matches = heapq.nsmallest(MAX_MATCHES, selected(), key=priority)
+    matches = heapq.nsmallest(display_limit, selected(), key=priority)
     matches.sort(key=lambda m: (m.item.start, m.item.kind, m.item.key))
-    return matches, count
+    return NearbySnapshot(matches, count, stats.text() if stats is not None else "")
 
 
 def draft(anchor, matches, *, limited=False):

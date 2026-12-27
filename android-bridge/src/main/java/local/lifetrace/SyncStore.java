@@ -1,6 +1,9 @@
 package local.lifetrace;
 
+import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.database.sqlite.*;
 import android.security.keystore.*;
 import java.nio.charset.StandardCharsets;
@@ -11,20 +14,26 @@ import javax.crypto.spec.GCMParameterSpec;
 
 final class SyncStore extends SQLiteOpenHelper {
     private static final String ALIAS = "LifeTrace.sync.v1";
+    private static final Object AUDIO_LOCK = new Object();
+    private static final String AUDIO_CONTEXT = "audio_queue.v1";
+    private final Context context;
     private final SecretKey key;
     SyncStore(Context context) throws Exception {
-        super(context,"sync.db",null,1);
-        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
-        ks.load(null);
-        if (!ks.containsAlias(ALIAS)) {
-            KeyGenerator generator = KeyGenerator.getInstance("AES","AndroidKeyStore");
-            generator.init(new KeyGenParameterSpec.Builder(ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
-            generator.generateKey();
+        super(context,"sync.db",null,2);
+        this.context=context.getApplicationContext();
+        synchronized (AUDIO_LOCK) {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (!ks.containsAlias(ALIAS)) {
+                KeyGenerator generator = KeyGenerator.getInstance("AES","AndroidKeyStore");
+                generator.init(new KeyGenParameterSpec.Builder(ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+                generator.generateKey();
+            }
+            key = (SecretKey)ks.getKey(ALIAS,null);
         }
-        key = (SecretKey)ks.getKey(ALIAS,null);
     }
 
     public void onCreate(SQLiteDatabase db) {
@@ -32,8 +41,21 @@ final class SyncStore extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE pending(id INTEGER PRIMARY KEY, category TEXT, body BLOB)");
         db.execSQL("CREATE TABLE seen(hash TEXT PRIMARY KEY, batch INTEGER, time INTEGER)");
         db.execSQL("CREATE INDEX batch_seen ON seen(batch)");
+        createAudioQueue(db);
     }
-    public void onUpgrade(SQLiteDatabase db,int oldVersion,int newVersion) { throw new IllegalStateException(); }
+    private static void createAudioQueue(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE audio_queue(id INTEGER PRIMARY KEY CHECK(id=1), body BLOB NOT NULL)");
+    }
+
+    public void onUpgrade(SQLiteDatabase db,int oldVersion,int newVersion) {
+        if (oldVersion != 1 || newVersion != 2) throw new IllegalStateException("Unsupported sync store upgrade");
+        createAudioQueue(db);
+    }
+
+    // An early build with this additive schema must not erase the user's pairing or event queue.
+    public void onDowngrade(SQLiteDatabase db,int oldVersion,int newVersion) {
+        throw new IllegalStateException("Unsupported sync store downgrade");
+    }
 
     private byte[] seal(String context,String text) throws Exception {
         Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
@@ -55,7 +77,9 @@ final class SyncStore extends SQLiteOpenHelper {
     }
 
     void pair(String endpoint,String token) throws Exception {
-        getWritableDatabase().execSQL("INSERT INTO pair VALUES(?,?)",new Object[]{endpoint,seal(endpoint,token)});
+        synchronized (AUDIO_LOCK) {
+            getWritableDatabase().execSQL("INSERT INTO pair VALUES(?,?)",new Object[]{endpoint,seal(endpoint,token)});
+        }
     }
 
     String endpoint() {
@@ -72,12 +96,117 @@ final class SyncStore extends SQLiteOpenHelper {
     }
 
     void clear() {
-        SQLiteDatabase db = getWritableDatabase();
-        db.beginTransaction();
+        synchronized (AUDIO_LOCK) {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                for (String table : new String[]{"pending","seen","audio_queue","pair"}) db.delete(table,null,null);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+            pruneAudioGrants(null);
+        }
+    }
+
+    boolean samePair(String endpoint,String token) throws Exception {
+        synchronized (AUDIO_LOCK) {
+            return endpoint != null && endpoint.equals(endpoint()) && token.equals(token(endpoint));
+        }
+    }
+
+    boolean clearIfPair(String endpoint,String token) throws Exception {
+        synchronized (AUDIO_LOCK) {
+            if (!samePair(endpoint,token)) return false;
+            clear();
+            return true;
+        }
+    }
+
+    private void requirePair(String endpoint,String token) throws Exception {
+        if (!samePair(endpoint,token)) throw new InterruptedException("Pairing changed");
+    }
+
+    AudioQueue audioQueue() throws Exception {
+        synchronized (AUDIO_LOCK) {
+            try (var rows=getReadableDatabase().rawQuery("SELECT body FROM audio_queue WHERE id=1",null)) {
+                return rows.moveToFirst() ? AudioQueue.decode(open(AUDIO_CONTEXT,rows.getBlob(0))) : null;
+            }
+        }
+    }
+
+    private void saveAudioQueue(AudioQueue queue) throws Exception {
+        if (queue==null || queue.entries.isEmpty()) getWritableDatabase().delete("audio_queue",null,null);
+        else getWritableDatabase().execSQL("INSERT OR REPLACE INTO audio_queue VALUES(1,?)",
+            new Object[]{seal(AUDIO_CONTEXT,queue.encode())});
+    }
+
+    void replaceAudioQueue(String endpoint,String token,String previous,AudioQueue next) throws Exception {
+        synchronized (AUDIO_LOCK) {
+            requirePair(endpoint,token);
+            if (!next.binding.equals(AudioQueue.binding(endpoint,token)))
+                throw new InterruptedException("Pairing changed");
+            AudioQueue old=audioQueue();
+            if (!Objects.equals(previous,old==null ? null : old.id))
+                throw new InterruptedException("Queue changed");
+            try {
+                ContentResolver resolver=context.getContentResolver();
+                Set<Uri> persisted=new HashSet<>();
+                for (var grant:resolver.getPersistedUriPermissions())
+                    if (grant.isReadPermission()) persisted.add(grant.getUri());
+                for (AudioQueue.Entry entry:next.entries) if (!entry.watch) {
+                    Uri uri=Uri.parse(entry.locator);
+                    if (persisted.add(uri))
+                        resolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                }
+                saveAudioQueue(next);
+            } catch (Exception e) {
+                // If obtaining a new grant or writing fails, keep the previous batch and its grants.
+                pruneAudioGrants(old);
+                throw e;
+            }
+            pruneAudioGrants(next);
+        }
+    }
+
+    void acknowledgeAudio(String endpoint,String token,String id,String digest) throws Exception {
+        synchronized (AUDIO_LOCK) {
+            requirePair(endpoint,token);
+            AudioQueue current=audioQueue();
+            if (current==null || !id.equals(current.id) ||
+                !current.binding.equals(AudioQueue.binding(endpoint,token)))
+                throw new InterruptedException("Queue changed");
+            AudioQueue next=current.acknowledge(digest);
+            saveAudioQueue(next);
+            pruneAudioGrants(next);
+        }
+    }
+
+    void clearAudioQueue() {
+        synchronized (AUDIO_LOCK) {
+            getWritableDatabase().delete("audio_queue",null,null);
+            pruneAudioGrants(null);
+        }
+    }
+
+    void reconcileAudioGrants() throws Exception {
+        synchronized (AUDIO_LOCK) { pruneAudioGrants(audioQueue()); }
+    }
+
+    private void pruneAudioGrants(AudioQueue queue) {
+        // These apps use persistent read grants only for this queue (no directory grants).
+        Set<Uri> keep=new HashSet<>();
+        if (queue!=null) for (AudioQueue.Entry entry:queue.entries)
+            if (!entry.watch) keep.add(Uri.parse(entry.locator));
+        ContentResolver resolver=context.getContentResolver();
         try {
-            for (String table : new String[]{"pending","seen","pair"}) db.delete(table,null,null);
-            db.setTransactionSuccessful();
-        } finally { db.endTransaction(); }
+            for (var grant:resolver.getPersistedUriPermissions()) {
+                if (grant.isReadPermission() && !keep.contains(grant.getUri())) {
+                    try { resolver.releasePersistableUriPermission(grant.getUri(),Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+                    catch (RuntimeException ignored) {} // An OS/provider revocation may already have released it.
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // On the next foreground launch, reconcile the surviving permissions again.
+        }
     }
 
     int pending() {
@@ -89,35 +218,46 @@ final class SyncStore extends SQLiteOpenHelper {
 
     interface Sender { void send(String json) throws Exception; }
 
-    void drain(String category,Sender sender) throws Exception {
+    void drain(String category,String endpoint,String token,Sender sender) throws Exception {
         SQLiteDatabase db = getWritableDatabase();
         while (true) {
             String id;
             byte[] body;
-            try (var rows = db.rawQuery("SELECT id,body FROM pending WHERE category=? ORDER BY id LIMIT 1",new String[]{category})) {
-                if (!rows.moveToFirst()) return;
-                id = rows.getString(0);
-                body = rows.getBlob(1);
+            synchronized (AUDIO_LOCK) {
+                requirePair(endpoint,token);
+                try (var rows = db.rawQuery("SELECT id,body FROM pending WHERE category=? ORDER BY id LIMIT 1",new String[]{category})) {
+                    if (!rows.moveToFirst()) return;
+                    id = rows.getString(0);
+                    body = rows.getBlob(1);
+                }
             }
             sender.send(open(category,body));
-            db.beginTransaction();
-            try {
-                db.execSQL("UPDATE seen SET batch=NULL,time=? WHERE batch=?",new Object[]{System.currentTimeMillis(),id});
-                db.delete("pending","id=?",new String[]{id});
-                db.setTransactionSuccessful();
-            } finally { db.endTransaction(); }
+            synchronized (AUDIO_LOCK) {
+                requirePair(endpoint,token);
+                db.beginTransaction();
+                try {
+                    db.execSQL("UPDATE seen SET batch=NULL,time=? WHERE batch=?",new Object[]{System.currentTimeMillis(),id});
+                    db.delete("pending","id=?",new String[]{id});
+                    db.setTransactionSuccessful();
+                } finally { db.endTransaction(); }
+            }
         }
     }
 
     final class Batch {
-        private final String category, device;
+        private final String category, device, endpoint, token;
         private final Map<String,String> buffer = new LinkedHashMap<>();
         private int size;
-        Batch(String category,String device) {
+        Batch(String category,String device,String endpoint,String token) throws Exception {
             this.category = category;
             this.device = device;
-            getWritableDatabase().delete("seen","batch IS NULL AND time<?",
-                new String[]{Long.toString(System.currentTimeMillis()-8L*86400000)});
+            this.endpoint = endpoint;
+            this.token = token;
+            synchronized (AUDIO_LOCK) {
+                requirePair(endpoint,token);
+                getWritableDatabase().delete("seen","batch IS NULL AND time<?",
+                    new String[]{Long.toString(System.currentTimeMillis()-8L*86400000)});
+            }
         }
 
         void add(String event) throws Exception {
@@ -138,18 +278,21 @@ final class SyncStore extends SQLiteOpenHelper {
             String json = "{\"device\":\""+device+"\",\"events\":["+String.join(",",buffer.values())+"]}";
             byte[] sealed = seal(category,json);
             SQLiteDatabase db = getWritableDatabase();
-            db.beginTransaction();
-            try (var insert = db.compileStatement("INSERT INTO pending(category,body) VALUES(?,?)");
-                 var seen = db.compileStatement("INSERT INTO seen VALUES(?,?,0)")) {
-                insert.bindString(1,category);
-                insert.bindBlob(2,sealed);
-                seen.bindLong(2,insert.executeInsert());
-                for (String hash : buffer.keySet()) {
-                    seen.bindString(1,hash);
-                    seen.executeInsert();
-                }
-                db.setTransactionSuccessful();
-            } finally { db.endTransaction(); }
+            synchronized (AUDIO_LOCK) {
+                requirePair(endpoint,token);
+                db.beginTransaction();
+                try (var insert = db.compileStatement("INSERT INTO pending(category,body) VALUES(?,?)");
+                     var seen = db.compileStatement("INSERT INTO seen VALUES(?,?,0)")) {
+                    insert.bindString(1,category);
+                    insert.bindBlob(2,sealed);
+                    seen.bindLong(2,insert.executeInsert());
+                    for (String hash : buffer.keySet()) {
+                        seen.bindString(1,hash);
+                        seen.executeInsert();
+                    }
+                    db.setTransactionSuccessful();
+                } finally { db.endTransaction(); }
+            }
             size = 0;
             buffer.clear();
         }
