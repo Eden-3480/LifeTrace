@@ -22,9 +22,10 @@ if ($LASTEXITCODE) { throw "Installer build failed" }
 Test-ReleaseProgram $setup
 python packaging\bundle.py --installer
 if ($LASTEXITCODE) { throw "Installer checksum failed" }
+# Both archives must use this exact installer, including its PE timestamp.
+python packaging\bundle.py
+if ($LASTEXITCODE) { throw "Windows archive verification failed" }
 if ($WithAndroid) {
     python packaging\bundle.py --android
-} else {
-    python packaging\bundle.py
+    if ($LASTEXITCODE) { throw "Android bundle verification failed" }
 }
-if ($LASTEXITCODE) { throw "Archive verification failed" }
