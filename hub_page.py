@@ -183,12 +183,14 @@ class HubPage(QWidget):
             x.setDisplayFormat("yyyy-MM-dd")
             x.dateChanged.connect(self.reload)
         layout.addLayout(bar(self.start_day,QLabel("至"),self.end_day,button("今天",lambda:self.period(1)),
-                             button("近 7 天",lambda:self.period(7)),None,self.mode,self.pick,self.audio))
+                             button("近 7 天",lambda:self.period(7)),None,self.mode))
         self.banner=QLabel("支持健康和手机 JSONL / CSV、Apple 健康 XML、微信与支付宝 CSV / XLSX。录音关联本机原文件。")
         self.banner.setTextFormat(Qt.PlainText)
         self.banner.setWordWrap(True)
         self.banner.setStyleSheet("color:#255b66;background:#e2f3f1;padding:9px;border-radius:6px")
-        layout.addWidget(self.banner)
+        import_actions=bar(self.banner,self.pick,self.audio)
+        import_actions.setStretch(0,1)
+        layout.addLayout(import_actions)
         self.cards=[]
         cards=QHBoxLayout()
         for i in range(4):
@@ -248,6 +250,7 @@ class HubPage(QWidget):
         self.grid.cellDoubleClicked.connect(self.detail)
         timeline.addWidget(self.grid,1)
         self.count=QLabel()
+        self.count.setWordWrap(True)
         timeline.addLayout(bar(self.count,None,button("上一页",lambda:self.turn(-1)),button("下一页",lambda:self.turn(1)),
                              button("查看所选",lambda:self.detail(self.grid.currentRow(),0))))
         trends=self.panel()
@@ -257,6 +260,7 @@ class HubPage(QWidget):
         self.measure.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
         self.measure.currentIndexChanged.connect(self.draw_trend)
         self.tip=QLabel()
+        self.tip.setWordWrap(True)
         self.grain=QLabel()
         self.chart=TrendChart()
         self.chart.activated.connect(self.locate)
@@ -265,6 +269,7 @@ class HubPage(QWidget):
         trends.addWidget(self.chart,1)
         help_text=QLabel("按当地开始时间归组，睡眠按醒来时间。悬停查看数值，点击柱形或按回车查看记录。")
         help_text.setObjectName("hint")
+        help_text.setWordWrap(True)
         trends.addWidget(help_text)
         checks=self.panel()
         self.sources=QTableWidget(0,7)

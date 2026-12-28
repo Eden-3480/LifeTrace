@@ -1,6 +1,8 @@
-# LifeTrace 2.0.0-rc.1 架构
+# LifeTrace 2.0.0 架构
 
-安装器只操作程序和校验标记，先暂存再替换。个人库升级由 vault.Vault 首次打开时独立处理。手机 SyncPolicy 决定本次读取完成后能否发送，手机和手表共用 Transport 核验响应完整性。三端构建和复测入口见 [RC1 清单](RC_CHECKLIST.md)。
+release.properties 提供桌面、安装器、Gradle 和本地 Android 构建版本。release_info.py 校验属性，生成 Windows 资源，并拒绝不匹配的发布标签。桌面程序打包时内嵌属性文件。
+
+安装器只操作程序和校验标记，先暂存再替换。个人库升级由 vault.Vault 首次打开时独立处理。手机 SyncPolicy 决定本次读取完成后能否发送，手机和手表共用 Transport 核验响应完整性。三端构建和复测入口见 [交付与验收清单](RELEASE_CHECKLIST.md)。
 
 cross_review.py 按时区和原始主键关联记录，按页查询参照。cross_review_page.py 在界面线程复核出处并使用 audio_evidence.PlaybackBar，review_stats.py 仅合并勾选范围的区间，review_timeline.py 输出可回查的时间图。保存沿用现有笔记路径和保留策略，原始库不新增表。
 

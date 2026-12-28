@@ -27,6 +27,8 @@ STYLE = """
 QFrame#panel {background:white; border:1px solid #e0e8f0; border-radius:13px}
 QFrame#panel QLabel {background:transparent}
 QLabel#heading {font-size:16px; font-weight:700}
+QLabel#welcomeTitle {font-size:22px; font-weight:700; color:#175954}
+QFrame#welcome {background:#e5f4ef; border:1px solid #c2ded6; border-radius:12px}
 QLabel#note {font-size:13px; color:#536c82}
 QLabel#amount {font-size:20px; font-weight:700}
 QFrame#device {background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
@@ -334,7 +336,7 @@ class Trend:
 
 
 class HomePage(QWidget):
-    def __init__(self, window):
+    def __init__(self, window, *, open_example=None):
         super().__init__()
         self.w = window
         self.setStyleSheet(STYLE)
@@ -357,9 +359,12 @@ class HomePage(QWidget):
                               self.context, None, self.mode, action("刷新", self.reload, ""), self.memory))
 
         self.capture=label()
+        self.capture.setWordWrap(True)
         self.capture.setStyleSheet("color:#155f55; font-size:13px")
         self.inspect=action("检查空白与趋势  →",lambda:self.w.show_health(self.date.date().toPython()))
-        layout.addLayout(line(self.capture,None,self.inspect))
+        status_row = line(self.capture, self.inspect)
+        status_row.setStretch(0, 1)
+        layout.addLayout(status_row)
         top = panel(layout, 5)
         self.info = label()
         self.all = action("查看当天记录  →", self.records)
@@ -380,6 +385,23 @@ class HomePage(QWidget):
         empty_layout.addLayout(line(None, self.try_demo, None))
         empty_layout.addStretch()
         top.addWidget(self.empty, 1)
+        self.welcome = QFrame()
+        self.welcome.setObjectName("welcome")
+        welcome = QVBoxLayout(self.welcome)
+        welcome.setContentsMargins(16, 10, 16, 10)
+        welcome.setSpacing(10)
+        welcome.addStretch()
+        welcome.addWidget(label("欢迎使用 LifeTrace", "welcomeTitle"))
+        introduction = label("从一场模拟评审开始，沿时间线核对电脑、手机和录音记录。示例在内存中运行，无需采集、连接设备或联网。")
+        introduction.setWordWrap(True)
+        welcome.addWidget(introduction)
+        self.offline_example = None
+        if open_example is not None:
+            self.offline_example = action("体验离线示例", open_example, "primary")
+            privacy = action("采集与隐私", lambda: self.w.navigation.go("privacy"), "")
+            welcome.addLayout(line(self.offline_example, privacy, None))
+        welcome.addStretch()
+        top.addWidget(self.welcome, 1)
         lower = QHBoxLayout()
         lower.setSpacing(10)
         layout.addLayout(lower, 4)
@@ -461,7 +483,10 @@ class HomePage(QWidget):
         day = last.isoformat()
         rows = hub.timeline(db, day, day)
         self.timeline.display(rows)
-        self.empty.setVisible(not rows)
+        first_run = (not rows and not demo and not busy and last == today.toPython()
+                     and self.offline_example is not None and not self.w.store.get("started_once", False))
+        self.welcome.setVisible(first_run)
+        self.empty.setVisible(not rows and not first_run)
         self.timeline.setVisible(bool(rows))
         self.all.setText("查看当天记录  →" if rows else "进入数据中心  →")
         use = [r for r in rows if r["kind"] in ("windows", "phone")]

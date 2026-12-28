@@ -8,7 +8,7 @@ $compiler="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (!(Test-Path -LiteralPath $compiler)) { throw "Need .NET Framework 4.x x64" }
 $setup="$PSScriptRoot\dist\LifeTrace-Setup.exe"
 $exe="$PSScriptRoot\dist\LifeTrace.exe"
-$version = python -c "from collection import VERSION; print(VERSION)"
+$version = python release_info.py --windows
 if ($LASTEXITCODE -or !$version) { throw "Missing release version" }
 function Test-ReleaseProgram([string]$path) {
     $actual = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).ProductVersion
@@ -17,9 +17,11 @@ function Test-ReleaseProgram([string]$path) {
     if ($proc.ExitCode -ne 0) { throw "Package self-test failed ($($proc.ExitCode))" }
 }
 Test-ReleaseProgram $exe
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:Microsoft.CSharp.dll /reference:System.Windows.Forms.dll "/resource:$exe,LifeTrace.exe" "/out:$setup" "packaging\Setup.cs"
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:Microsoft.CSharp.dll /reference:System.Windows.Forms.dll "/resource:$exe,LifeTrace.exe" "/out:$setup" "packaging\Setup.cs" "build\AssemblyInfo.cs"
 if ($LASTEXITCODE) { throw "Installer build failed" }
 Test-ReleaseProgram $setup
+python packaging\bundle.py --installer
+if ($LASTEXITCODE) { throw "Installer checksum failed" }
 if ($WithAndroid) {
     python packaging\bundle.py --android
 } else {

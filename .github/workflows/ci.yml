@@ -43,13 +43,22 @@ jobs:
       - name: Test executable and installer, verify portable bundle
         timeout-minutes: 5
         run: .\package.ps1
+      - name: Identify Windows package
+        id: metadata
+        shell: pwsh
+        run: |
+          $version = python release_info.py
+          if ($LASTEXITCODE) { throw "Invalid release metadata" }
+          Add-Content $env:GITHUB_OUTPUT "version=$version"
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: LifeTrace-Windows-x64
           path: |
-            dist/LifeTrace-v2.0.0-rc.1-Windows-x64.zip
-            dist/LifeTrace-v2.0.0-rc.1-Windows-x64.zip.sha256
+            dist/LifeTrace-v${{ steps.metadata.outputs.version }}-Windows-x64.zip
+            dist/LifeTrace-v${{ steps.metadata.outputs.version }}-Windows-x64.zip.sha256
+            dist/LifeTrace-Setup.exe
+            dist/LifeTrace-Setup.exe.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -78,18 +87,31 @@ jobs:
           python3 packaging/bundle.py --verify-gradle "$(dirname "$tools")"
 
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v2.0.0-rc.1'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [windows, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate stable tag and archive tracked source
+        run: |
+          python3 release_info.py --tag "$GITHUB_REF_NAME"
+          python3 packaging/bundle.py --source
       - uses: actions/download-artifact@v4
         with:
           name: LifeTrace-Windows-x64
+          path: dist
       - name: Prepare draft for maintainer review
+        working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check LifeTrace-v2.0.0-rc.1-Windows-x64.zip.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --generate-notes LifeTrace-v2.0.0-rc.1-Windows-x64.zip LifeTrace-v2.0.0-rc.1-Windows-x64.zip.sha256
+          portable="LifeTrace-${GITHUB_REF_NAME}-Windows-x64.zip"
+          source="LifeTrace-${GITHUB_REF_NAME}-source.zip"
+          sha256sum --check "$portable.sha256" "$source.sha256" LifeTrace-Setup.exe.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --notes-file ../RELEASE_NOTES.md "$portable" "$portable.sha256" "$source" "$source.sha256" \
+            LifeTrace-Setup.exe LifeTrace-Setup.exe.sha256

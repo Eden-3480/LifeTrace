@@ -261,11 +261,25 @@ class TasksPage(QWidget):
         self.results.currentRowChanged.connect(self.open_current)
         self.detail=reader()
         self.sources=QListWidget()
+        self.sources.setAccessibleName("当前版本的来源")
+        self.sources.setMaximumHeight(90)
         self.sources.currentRowChanged.connect(self.show_source)
         self.original=reader()
+        self.original.setAccessibleName("当前版本来源原文")
         self.versions=QComboBox()
+        self.versions.setAccessibleName("已确认的历史版本")
         self.versions.currentIndexChanged.connect(self.show_version)
         self.history_detail=reader()
+        self.history_detail.setMinimumHeight(64)
+        self.history_detail.setAccessibleName("选中版本的状态与正文")
+        self.history_sources=QComboBox()
+        self.history_sources.setAccessibleName("选中历史版本的来源")
+        self.history_sources.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.history_sources.setMinimumContentsLength(12)
+        self.history_sources.currentIndexChanged.connect(self.show_history_source)
+        self.history_original=reader()
+        self.history_original.setMinimumHeight(64)
+        self.history_original.setAccessibleName("选中历史版本的来源原文")
         right=QTabWidget()
         right.addTab(self.detail,"当前状态")
         evidence=QWidget()
@@ -276,7 +290,17 @@ class TasksPage(QWidget):
         old=QWidget()
         ol=QVBoxLayout(old)
         ol.addWidget(self.versions)
-        ol.addWidget(self.history_detail,1)
+        history=QSplitter(Qt.Vertical)
+        history.addWidget(self.history_detail)
+        history_evidence=QWidget()
+        hl=QVBoxLayout(history_evidence)
+        hl.setContentsMargins(0,0,0,0)
+        hl.addWidget(self.history_sources)
+        hl.addWidget(self.history_original)
+        history.addWidget(history_evidence)
+        history.setChildrenCollapsible(False)
+        history.setSizes([150,115])
+        ol.addWidget(history,1)
         right.addTab(old,"变更历史")
         self.tabs=right
         split=QSplitter()
@@ -316,8 +340,8 @@ class TasksPage(QWidget):
         with QSignalBlocker(self.sources),QSignalBlocker(self.versions):
             self.sources.clear()
             self.versions.clear()
-        self.history_detail.clear()
         self.history_items=()
+        self.show_version(-1)
         self.edit.setEnabled(False)
         self.state_change.setEnabled(False)
 
@@ -372,9 +396,8 @@ class TasksPage(QWidget):
         target=("done" if task.state=="open" else "open" if task.state=="done" else
                 "superseded" if task.state=="active" else "active")
         self.state_change.setText({"done":"完成待办","open":"重新打开","superseded":"标记决定被取代","active":"恢复现行决定"}[target])
-        for n,ref in enumerate(task.draft.refs,1):
-            resolved=tasks.resolve(self.db(),ref)
-            self.sources.addItem(f"{n}. {review.LABELS[ref.kind]} · {resolved.item.title if resolved.item else resolved.status}")
+        for ref in task.draft.refs:
+            self.sources.addItem(self.source_label(ref))
         try:
             self.history_items=tasks.history(self.db(),task.uid)
         except ValueError as err:
@@ -383,9 +406,19 @@ class TasksPage(QWidget):
             self.notice.setText(str(err))
             return
         for h in self.history_items:
-            self.versions.addItem(f"v{h.sequence} · {h.stamp[:19]} · {h.action}")
-        if self.history_items:
-            self.show_version(0)
+            self.versions.addItem(f"v{h.sequence} · {h.action} · {h.stamp[:19].replace('T',' ')}")
+
+    def source_label(self,ref):
+        value=tasks.resolve(self.db(),ref)
+        title=value.item.title if value.item else value.status
+        return f"{review.LABELS[ref.kind]} · {title}"
+
+    def read_source(self,ref):
+        value=tasks.resolve(self.db(),ref)
+        if not value.item:
+            return value.status
+        item=value.item
+        return f"{value.status}\n{item.title}\n{item.when(item.start.tzinfo)}\n\n{value.body}"
 
     def show_source(self,i):
         if self.current and self.current.task and 0<=i<len(self.current.task.draft.refs):
@@ -393,21 +426,39 @@ class TasksPage(QWidget):
             if current!=self.current:
                 self.open_current(self.results.currentRow())
                 return
-            value=tasks.resolve(self.db(),current.task.draft.refs[i])
-            text=value.status
-            if value.item:
-                text+=f"\n{value.item.title}\n{value.item.when(value.item.start.tzinfo)}\n\n{value.body}"
-            self.original.setPlainText(text)
+            self.original.setPlainText(self.read_source(current.task.draft.refs[i]))
         else:
             self.original.clear()
 
     def show_version(self,i):
+        if self.current and self.version!=self.db().total_changes:
+            self.reload()
+            return
+        self.history_detail.clear()
+        self.history_original.clear()
+        refs=()
         if 0<=i<len(self.history_items) and self.current and self.current.task:
             h=self.history_items[i]
             task=self.current.task
             self.history_detail.setPlainText(tasks.render(tasks.Task(task.uid,task.day,task.kind,h.state,h.sequence,h.draft)))
-        else:
-            self.history_detail.clear()
+            refs=h.draft.refs
+        with QSignalBlocker(self.history_sources):
+            self.history_sources.clear()
+            self.history_sources.addItem("选择此版本的来源" if refs else "此版本没有来源")
+            for ref in refs:
+                self.history_sources.addItem(self.source_label(ref))
+        self.history_sources.setEnabled(bool(refs))
+
+    def show_history_source(self,index):
+        self.history_original.clear()
+        version=self.versions.currentIndex()
+        if not 0<=version<len(self.history_items) or index<=0:
+            return
+        if self.version!=self.db().total_changes:
+            self.reload()
+            return
+        ref=self.history_items[version].draft.refs[index-1]
+        self.history_original.setPlainText(self.read_source(ref))
 
     def reload(self):
         if self.current and self.version!=self.db().total_changes:
@@ -421,8 +472,9 @@ class TasksPage(QWidget):
                         history=tasks.history(self.db(),current.uid)
                     except ValueError as err:
                         self.history_items=()
-                        self.versions.clear()
-                        self.history_detail.clear()
+                        with QSignalBlocker(self.versions):
+                            self.versions.clear()
+                        self.show_version(-1)
                         self.edit.setEnabled(False)
                         self.state_change.setEnabled(False)
                         self.notice.setText(str(err))
@@ -434,9 +486,12 @@ class TasksPage(QWidget):
                 if current.task:
                     for i,ref in enumerate(current.task.draft.refs):
                         item=self.sources.item(i)
-                        value=tasks.resolve(self.db(),ref)
                         if item:
-                            item.setText(f"{i+1}. {review.LABELS[ref.kind]} · {value.item.title if value.item else value.status}")
+                            item.setText(self.source_label(ref))
+                    source=self.history_sources.currentIndex()
+                    self.show_version(self.versions.currentIndex())
+                    if source>0:
+                        self.history_sources.setCurrentIndex(source)
 
     def create(self,kind):
         self._edit(kind,None)

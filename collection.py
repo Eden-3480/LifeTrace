@@ -1,11 +1,12 @@
 """Windows activity preferences and a shared date boundary."""
 from datetime import date, timedelta
+from release_info import VERSION
 
 ALL = "all"
 EXCLUDE = "exclude"
 SELECTED = "selected"
 MODES = (ALL, EXCLUDE, SELECTED)
-VERSION = "2.0.0-rc.1"
+
 TRIAL_PROFILE = "LifeTrace-1.6.1-Trial"
 
 

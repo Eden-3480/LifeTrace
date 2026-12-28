@@ -2,8 +2,8 @@
 
 from datetime import datetime
 
-from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal
+from PySide6.QtGui import QPainter, QPen
 from chart_theme import color as ink, accent
 from PySide6.QtWidgets import QWidget, QToolTip
 
@@ -16,7 +16,7 @@ class Timeline(QWidget):
     def __init__(self):
         super().__init__()
         self.setMouseTracking(True)
-        self.setAccessibleName("已选记录时间图，方向键选择色条，回车查看原文，也可从左侧列表查看")
+        self.setAccessibleName("已选记录时间图，方向键选择记录，回车查看原文")
         self.setFocusPolicy(Qt.StrongFocus)
         self.set_records(None, [], 0)
 
@@ -37,8 +37,18 @@ class Timeline(QWidget):
             self.lanes["参照"] = [(0, anchor)]
             for row, item in records:
                 self.lanes.setdefault(LABELS[item.kind], []).append((row, item))
-        self.setFixedHeight(30 + 19 * len(self.lanes))
+            self.setAccessibleDescription(f"1 条参照与 {len(records)} 条已选依据")
+        self.fit_height()
         self.update()
+
+    def fit_height(self):
+        height = self.fontMetrics().height()
+        self.setFixedHeight(height + 12 + (height + 6) * len(self.lanes))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if hasattr(self, "lanes") and event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self.fit_height()
 
     def paintEvent(self, event):
         self.targets.clear()
@@ -50,22 +60,26 @@ class Timeline(QWidget):
         zone = self.anchor.start.tzinfo
         begin, end = [datetime.fromtimestamp(t, zone) for t in (self.lo, self.hi)]
         fmt = "%H:%M:%S" if begin.date() == end.date() else "%m-%d %H:%M"
-        left, right = 64, self.width() - 6
+        metrics = painter.fontMetrics()
+        line_height = metrics.height() + 6
+        left = max(metrics.horizontalAdvance(label) for label in self.lanes) + 12
+        right = self.width() - 7
         span = right - left
         painter.setPen(ink(self,"muted"))
-        painter.drawText(left, 16, begin.strftime(fmt))
+        painter.drawText(left, metrics.ascent() + 2, begin.strftime(fmt))
         last = end.strftime(fmt)
-        x = right - painter.fontMetrics().horizontalAdvance(last)
-        if x > left + painter.fontMetrics().horizontalAdvance(begin.strftime(fmt)):
-            painter.drawText(x, 16, last)
+        x = right - metrics.horizontalAdvance(last)
+        if x >= left + metrics.horizontalAdvance(begin.strftime(fmt)) + 8:
+            painter.drawText(x, metrics.ascent() + 2, last)
 
         def position(t):
             return left + span * min(1, max(0, (t.timestamp() - self.lo) / (self.hi - self.lo)))
 
         for n, (label, rows) in enumerate(self.lanes.items()):
-            y = 26 + 19 * n
+            baseline = line_height * (n + 1) + metrics.ascent()
+            y = baseline - 10
             painter.setPen(ink(self,"text"))
-            painter.drawText(2, y + 10, label)
+            painter.drawText(2, baseline, label)
             painter.setPen(Qt.NoPen)
             painter.setBrush(ink(self,"track"))
             painter.drawRoundedRect(QRectF(left, y, span, 11), 4, 4)
@@ -77,6 +91,8 @@ class Timeline(QWidget):
                 )
                 painter.drawRoundedRect(rect, 3, 3)
                 self.targets.append((rect, index, item))
+        # The reference comes first, followed by chronological keyboard traversal.
+        self.targets.sort(key=lambda target: (target[1] != 0, target[2].start, target[1]))
         if self.hasFocus() and 0 <= self.active < len(self.targets):
             rect,_,_=self.targets[self.active]
             painter.setBrush(Qt.NoBrush)
@@ -132,4 +148,6 @@ class Timeline(QWidget):
     def mousePressEvent(self, event):
         target = self.hit(event.position())
         if target and event.button() == Qt.LeftButton:
+            self.active = next(i for i, (_, row, _) in enumerate(self.targets) if row == target[0])
+            self.setAccessibleDescription(target[1].when(self.anchor.start.tzinfo) + " " + target[1].title)
             self.picked.emit(target[0])

@@ -43,6 +43,8 @@ public class SyncProbe {
             {"v":1,"kind":"phone","device":"%1$s","source":"android_usage","id":"demo-1","start":"%2$s","end":"%3$s","data":{"app":"demo.local"}},
             {"v":1,"kind":"health","device":"%1$s","source":"health_connect","id":"demo-2","start":"%2$s","end":"%3$s","data":{"metric":"steps","unit":"count","value":42,"origin":"demo.local"}}]}
             """.formatted(device,now.minusSeconds(60),now);
+        MediaUpload revokedRecording=null;
+        String recordingStart=OffsetDateTime.now().withNano(0).toString();
         try {
             String status = t.status(token);
             check(status.contains(device) && status.contains("\"media_enabled\"")
@@ -64,7 +66,7 @@ public class SyncProbe {
                 File file=new File(args[1]);
                 MediaUpload upload=new MediaUpload(()->new FileInputStream(file),p->{});
                 String title="\"Synthetic.wav\"";
-                String start=OffsetDateTime.now().withNano(0).toString();
+                String start=recordingStart;
                 try {
                     upload.send(t,token,title,start,p->{ if(p>0 && p<100) throw new InterruptedException(); });
                     throw new AssertionError();
@@ -108,6 +110,13 @@ public class SyncProbe {
                     throw new AssertionError();
                 } catch (InterruptedException expected) { check(opens[0]==2); }
                 System.out.println("changed source and revoked local send guard blocked");
+
+                revokedRecording=new MediaUpload(()->new ByteArrayInputStream(expectedBytes),p->{});
+                try {
+                    revokedRecording.send(t,token,title,start,p->{ if(p>0 && p<100) throw new InterruptedException(); });
+                    throw new AssertionError();
+                } catch (InterruptedException expected) {}
+                check(!t.post("media/open",token,manifest).contains("\"offset\":0"));
             }
         } finally { t.post("devices/unpair",token,"{}"); }
         try { t.status(token); throw new AssertionError(); }
@@ -116,6 +125,17 @@ public class SyncProbe {
         catch (Transport.Failure expected) { check(expected.status==401); }
         try { t.post("sync/clock",token,"{\"offset_ms\":0,\"uncertainty_ms\":500}"); throw new AssertionError(); }
         catch (Transport.Failure expected) { check(expected.status==401); }
+        if (revokedRecording!=null) {
+            final MediaUpload upload=revokedRecording;
+            try {
+                Transport.retry(()->{},()->{
+                    upload.send(t,token,"\"Synthetic.wav\"",recordingStart,p->{},()->{});
+                    return true;
+                },n->{throw new AssertionError();},ms->{});
+                throw new AssertionError();
+            } catch (Transport.Failure expected) { check(expected.status==401); }
+            System.out.println("revoked recording cannot resume");
+        }
         System.out.println("revoked 401");
     }
 }

@@ -354,8 +354,10 @@ class SyncTests(unittest.TestCase):
                 self.assertIn("event acknowledgement recovered", result)
                 self.assertIn("revoked 401", result)
                 self.assertIn("media resumed and deduplicated",result)
+                self.assertIn("revoked recording cannot resume",result)
             self.assertEqual(dropped, {"events", "chunk", "finish"})
             self.assertFalse(self.core.devices)
+            self.assertFalse(self.core.media.parts())
             self.assertEqual(self.store.db.execute("SELECT count(*) FROM hub_events").fetchone()[0], 3)
             digest=self.store.db.execute("SELECT digest FROM media_links").fetchone()[0]
             self.assertEqual(self.core.media.read(digest),wav.read_bytes())

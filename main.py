@@ -201,7 +201,7 @@ class Window(QWidget):
         self.tabs.addTab(self.assistant_page,"AI 助理")
         self.tabs.addTab(self.archive_page,"加密归档")
         self.memory_page = MemoryPage(self)
-        self.home = HomePage(self)
+        self.home = HomePage(self, open_example=self.open_offline_example)
         self.storage_page = StoragePage(self)
         self.tabs.addTab(self.storage_page,"存储管理")
         self.tabs.insertTab(0,self.home,"首页")
@@ -224,9 +224,11 @@ class Window(QWidget):
         self.privacy_state.setToolTip("前台采集与局域网接收是独立开关。录音接收须另外允许；模型外发需核对确认，本提示不判断已发出请求是否完成。")
         self.sync_page.toggle.clicked.connect(self.refresh_privacy)
         self.sync_page.audio.toggled.connect(self.refresh_privacy)
-        outer.addLayout(row(self.disk_status,self.privacy_state,None,
+        footer=row(self.disk_status,self.privacy_state,
                             button("示例周报",self.demo),
-                            button("最小化到托盘",self.to_tray),button("退出",self.quit_app)))
+                            button("最小化到托盘",self.to_tray),button("退出",self.quit_app))
+        footer.setStretch(1, 1)
+        outer.addLayout(footer)
         self.tray = QSystemTrayIcon(self)
         self.menu = QMenu(self)
         self.menu.addAction("打开 LifeTrace",self.reveal)
@@ -250,6 +252,12 @@ class Window(QWidget):
         self.maintenance.timeout.connect(self.maintain)
         self.maintenance.start(10000)
         self.next_archive=time.monotonic()+30
+
+    def open_offline_example(self):
+        review = self.memory_page.cross_review
+        review.show_example()
+        self.navigation.go("cross")
+        review.show_timeline()
 
     def maintain(self):
         try:
@@ -1024,7 +1032,38 @@ class Window(QWidget):
         QApplication.quit()
 
 
+def recover_local_vault(root, failure):
+    from vault import preview_recovery, recover
+
+    try:
+        plan = preview_recovery(root, failure)
+    except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
+        QMessageBox.critical(None, "无法打开本地数据", f"{failure}\n\n"
+                             "没有可核验的本账户升级备份及保留期限记录。请保留原文件，"
+                             "核对 Windows 账户或使用已创建的便携归档。")
+        return None
+    answer = QMessageBox.question(None, "从升级备份恢复本地数据", f"{failure}\n\n"
+                                  f"使用 {plan.backup_date.isoformat()} 的升级前备份恢复？"
+                                  "快照日期后的更改缺失，曾手动删除的记录可能重新出现。"
+                                  "恢复会按记录过的保留期限清理过期记录，保留原文件副本，"
+                                  "暂停采集并要求重新配对设备。",
+                                  QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+    if answer != QMessageBox.Yes:
+        return None
+    try:
+        preserved = recover(root, plan)
+    except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
+        QMessageBox.critical(None, "恢复失败", "恢复未写入本地数据库。请检查磁盘空间、文件权限和升级备份后重试。")
+        return None
+    reopened = Vault(root)
+    QMessageBox.information(None, "已恢复升级备份", "本地数据已从升级前备份恢复。\n"
+                            f"原文件副本保留为 {preserved.name}。")
+    return reopened
+
+
 def main(*, trial=False):
+    from vault import VaultUnreadable, VaultWriteError
+
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
@@ -1120,6 +1159,8 @@ def main(*, trial=False):
             vault.db.close()
             return 0 if passed else 2
     root = Path(os.environ["LOCALAPPDATA"])/(TRIAL_PROFILE if trial else "LifeTrace")
+    store = None
+    recovered = False
     try:
         root.mkdir(exist_ok=True)
         lock = QLockFile(str(root/"app.lock"))
@@ -1127,13 +1168,25 @@ def main(*, trial=False):
         if not lock.tryLock(0):
             QMessageBox.information(None,"LifeTrace","已在运行或目录不可写，请检查系统托盘。")
             return 1
-        store=Vault(root)
+        try:
+            store = Vault(root)
+        except VaultUnreadable as exc:
+            store = recover_local_vault(root, exc)
+            if store is None:
+                return 1
+            recovered = True
         window = Window(store,startup_name=TRIAL_PROFILE if trial else "LifeTrace")
         if trial:
             window.setWindowTitle(window.windowTitle()+" · 独立试用")
         if store.migrated:
             QMessageBox.information(window,"旧版数据已迁移","已生成账户加密数据库。原 activity.sqlite3 仍为明文，确认迁移和备份后请妥善处理。")
+    except VaultWriteError as exc:
+        reason = "请释放磁盘空间后重试。" if exc.full else "请检查备份完整性、磁盘和目录写入权限后重试。"
+        QMessageBox.critical(None, "本地数据升级未完成", f"{exc.stage}失败。原数据库已保留。{reason}")
+        return 1
     except (OSError,sqlite3.Error,ValueError):
+        if store is not None:
+            store.db.close()
         QMessageBox.critical(None,"LifeTrace","无法打开本地数据，请核对 Windows 账户、磁盘空间和文件权限。请勿覆盖原加密文件。")
         return 1
 
@@ -1144,7 +1197,8 @@ def main(*, trial=False):
 
     sys.excepthook = handle_error
     window.show()
-    if not window.session.interrupted and store.get("auto_start",False) and store.get("started_once",False):
+    if (not recovered and not store.upgraded and not window.session.interrupted
+            and store.get("auto_start",False) and store.get("started_once",False)):
         QTimer.singleShot(0,lambda:window.start_recording(automatic=True) if window.ready else None)
     return app.exec()
 

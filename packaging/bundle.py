@@ -11,18 +11,18 @@ ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/"dist"
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
-from collection import VERSION
+from release_info import ANDROID_CODE, VERSION
 
 
 def check_manifest(report, package, minimum):
     """Reject a valid APK for a different app, SDK or release."""
     package_line = re.search(r"^package: (.*)$", report, re.MULTILINE)
     fields = dict(re.findall(r"(\w+)='([^']*)'", package_line[1])) if package_line else {}
-    if (fields.get("name") != package or fields.get("versionCode") != "10"
+    if (fields.get("name") != package or fields.get("versionCode") != str(ANDROID_CODE)
             or fields.get("versionName") != VERSION
             or not {f"minSdkVersion:'{minimum}'", f"sdkVersion:'{minimum}'"}.intersection(report.splitlines())
             or "targetSdkVersion:'34'" not in report.splitlines()):
-        raise ValueError(f"Expected {package} {VERSION} (10), min SDK {minimum}, target 34")
+        raise ValueError(f"Expected {package} {VERSION} ({ANDROID_CODE}), min SDK {minimum}, target 34")
 
 
 
@@ -46,6 +46,27 @@ def verify_gradle(tools):
         print(package_id, VERSION, "manifest and signature verified")
 
 
+def checksum(path):
+    path.with_name(path.name + ".sha256").write_bytes(
+        f"{digest(path)}  {path.name}\n".encode("ascii"))
+
+
+def source_archive():
+    OUT.mkdir(exist_ok=True)
+    # Archive the committed tree only. Refuse to mislabel a different checkout.
+    committed = subprocess.check_output(["git", "show", "HEAD:release.properties"], cwd=ROOT)
+    if committed.splitlines() != (ROOT / "release.properties").read_bytes().splitlines():
+        raise ValueError("Commit the release metadata before archiving")
+    output = OUT / f"LifeTrace-v{VERSION}-source.zip"
+    subprocess.run(["git", "archive", "--format=zip", f"--prefix=LifeTrace-v{VERSION}/",
+                    f"--output={output}", "HEAD"], cwd=ROOT, check=True)
+    with ZipFile(output) as archive:
+        if archive.testzip() is not None:
+            raise ValueError("Source archive failed verification")
+    checksum(output)
+    print(output.name, "verified")
+
+
 def package(android):
     suffix="Windows-Android" if android else "Windows-x64"
     output=OUT/f"LifeTrace-v{VERSION}-{suffix}.zip"
@@ -57,7 +78,7 @@ def package(android):
             report = subprocess.check_output([aapt, "dump", "badging", OUT/name], encoding="utf-8")
             check_manifest(report, package_id, minimum)
             members[name]=OUT/name
-    for name in ("README.md","RC_CHECKLIST.md","CHANGELOG.md","API.md","DATABASE.md","ARCHITECTURE.md","ROADMAP.md",
+    for name in ("README.md","RELEASE_CHECKLIST.md","RELEASE_NOTES.md","RC_CHECKLIST.md","CHANGELOG.md","API.md","DATABASE.md","ARCHITECTURE.md","ROADMAP.md",
                  "memory_guide.md","capture_guide.md","migration_guide.md","recall_guide.md","entities_guide.md","storage_guide.md","audio_evidence.md","audio.md","数据中心接入与联调.md","adapters.md","android-bridge/README.md",
                  "navigation_guide.md","event_memory_guide.md","review_sources_guide.md","memory_tasks_guide.md",
                  "long_memory_alpha2_guide.md","sync_device_guide.md","search_theme_guide.md","ui_beta_guide.md",
@@ -76,17 +97,23 @@ def package(android):
                 if hashlib.file_digest(stream,"sha256").hexdigest()!=sha:
                     raise RuntimeError("Package mismatch: "+name)
     pending.replace(output)
-    output.with_suffix(".zip.sha256").write_text(digest(output)+"  "+output.name+"\n",encoding="ascii")
+    checksum(output)
     print(output.name,"verified",len(members),"files")
 
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--source", action="store_true")
+    mode.add_argument("--installer", action="store_true")
     mode.add_argument("--android", action="store_true")
     mode.add_argument("--verify-gradle", type=Path, metavar="SDK_BUILD_TOOLS")
     args = parser.parse_args()
-    if args.verify_gradle:
+    if args.source:
+        source_archive()
+    elif args.installer:
+        checksum(OUT / "LifeTrace-Setup.exe")
+    elif args.verify_gradle:
         verify_gradle(args.verify_gradle)
     else:
         package(args.android)

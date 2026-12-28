@@ -89,8 +89,12 @@ class CrossReview(QWidget):
         self.minutes.setCurrentIndex(2)
         self.demo = QCheckBox("示例")
         self.find = QPushButton("查找记录")
+        self.day.setAccessibleName("参照记录日期")
+        self.kind.setAccessibleName("参照记录类型")
+        self.minutes.setAccessibleName("对照的时间范围")
         self.find.setObjectName("primary")
         self.query = QLineEdit()
+        self.query.setAccessibleName("参照记录关键词")
         self.query.setClearButtonEnabled(True)
         self.query.setMaxLength(100)
         self.query.setPlaceholderText("参照标题或正文关键词")
@@ -113,6 +117,7 @@ class CrossReview(QWidget):
         self.choice.setAccessibleName("作为时间参照的原始记录")
         self.summary = text("")
         self.summary.setObjectName("info")
+        self.summary.setWordWrap(True)
         self.prev = QPushButton("上一页")
         self.next = QPushButton("下一页")
         self.prev.clicked.connect(lambda: self.search(page=self.page - 1))
@@ -142,12 +147,16 @@ class CrossReview(QWidget):
         split.addWidget(self.table)
         self.tabs = QTabWidget()
         self.original = reader()
+        self.original.setAccessibleName("已核对的记录原文")
         self.preview = reader()
         self.playback = PlaybackBar(host)
         self.playback.track_selection(self.original)
         details = QWidget()
         view = QVBoxLayout(details)
         view.setContentsMargins(0, 0, 0, 0)
+        self.to_timeline = QPushButton("返回时段对照")
+        self.to_timeline.clicked.connect(self.show_timeline)
+        view.addWidget(self.to_timeline, alignment=Qt.AlignLeft)
         view.addWidget(self.original, 1)
         view.addWidget(self.playback)
         self.tabs.addTab(details, "记录原文")
@@ -177,7 +186,7 @@ class CrossReview(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
-        self.tabs.addTab(scroll, "时段对照")
+        self.timeline_tab = self.tabs.addTab(scroll, "时段对照")
         self.library = ReviewLibrary(lambda: self.host.store.db, lambda: not self.demo.isChecked())
         self.library_tab = self.tabs.addTab(self.library, "已存回顾")
         split.addWidget(self.tabs)
@@ -212,6 +221,7 @@ class CrossReview(QWidget):
         self.timer.stop()
         self.anchor = self.version = None
         self.playback.clear()
+        self.to_timeline.hide()
         self.timeline.set_records(None, [], 0)
         self.analysis.clear()
         self.full_analysis.clear()
@@ -252,6 +262,19 @@ class CrossReview(QWidget):
         if on:
             self.day.setDate(QDate.currentDate())
             self.search()
+
+    def show_example(self):
+        self.lock()
+        self.kind.setCurrentIndex(self.kind.findData("audio"))
+        self.minutes.setCurrentIndex(self.minutes.findData(15))
+        for kind, widget in self.filters.items():
+            widget.setChecked(kind not in ("bill", "health"))
+        self.demo.setChecked(True)
+
+    def show_timeline(self):
+        if self.validate():
+            self.tabs.setCurrentIndex(self.timeline_tab)
+            self.timeline.setFocus(Qt.OtherFocusReason)
 
     def lock(self):
         with QSignalBlocker(self.demo):
@@ -426,7 +449,7 @@ class CrossReview(QWidget):
             self.tabs.setCurrentIndex(tab)
 
     def pick(self, row):
-        if not self.validate():
+        if not self.validate() or not 0 <= row <= len(self.all_matches):
             return
         if row:
             page, index = divmod(row - 1, review.MAX_MATCHES)
@@ -434,7 +457,10 @@ class CrossReview(QWidget):
                 self.move_match_page(page)
             row = index + 1
         self.table.setCurrentCell(row, 0)
+        self.table.scrollToItem(self.table.item(row, 0))
         self.tabs.setCurrentIndex(0)
+        self.to_timeline.show()
+        self.original.setFocus(Qt.OtherFocusReason)
 
     def apply_selection(self, index):
         self.bulk.setCurrentIndex(0)

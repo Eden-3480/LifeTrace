@@ -4,11 +4,12 @@ import sqlite3
 import time
 
 import qrcode
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QIODevice, QSaveFile, Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame, QCheckBox, QMessageBox,
-                               QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLayout, QWidget)
-from sync_server import SyncCore, Listener, addresses
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame, QCheckBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QMessageBox, QHBoxLayout, QLabel, QLineEdit,
+                               QPlainTextEdit, QScrollArea, QVBoxLayout, QWidget)
+from sync_server import REASONS, SyncCore, Listener, addresses
 from collection import VERSION
 
 
@@ -30,6 +31,23 @@ def qr_image(value):
 
 
 class SyncPage(QWidget):
+    PAIR_STEPS = (
+        "电脑：在可信的专用网络选择局域网地址，然后开启接收。",
+        "手机：在电脑生成配对码，用手机系统扫码后复制配对串，粘贴到 LifeTrace 并确认。有效期 5 分钟。",
+        "手表：在电脑生成手表数字码，在手表发现电脑，核对完整指纹后输入 10 位数字。有效期 2 分钟。",
+        "配对后在设备点「检查电脑连接」。发送录音前，单独勾选电脑端的录音接收选项。",
+    )
+    REPORT_ADVICE = {
+        401: "配对码无效时重新生成并核对；已有配对失效时在设备端重新配对。",
+        403: "接收录音需勾选本次授权；手机健康或使用数据的权限在手机系统设置核对。",
+        409: "核对原记录、原件和开始时间，避免修改原时间后再次发送。",
+        413: "录音单段最多 32 MiB；选择符合大小限制的原件。",
+        415: "请选择 WAV 或 M4A 录音。",
+        422: "重新选择并核对原件，确认内容可读取且未改动。",
+        503: "检查电脑接收状态、加密库与磁盘，恢复后按原范围重试。",
+        507: "释放电脑磁盘空间，重新核对后继续待传录音。",
+    }
+
     def __init__(self, window, button, label, row, table, fill):
         super().__init__()
         self.window = window
@@ -74,9 +92,9 @@ class SyncPage(QWidget):
         content.addWidget(self.image)
         right = QVBoxLayout()
         content.addLayout(right, 1)
-        self.title = label("连接 Android 手机", "metric")
+        self.title = label("连接手机或手表", "metric")
         right.addWidget(self.title)
-        help_text = label("手机与电脑接入同一局域网。用系统扫码复制配对串，在手机端粘贴并确认。也可点「发现电脑」，核对证书指纹后手动补上一次性码。")
+        help_text = label("设备与电脑接入同一可信局域网。手机扫码配对，手表发现电脑后核对指纹并输入数字码。")
         help_text.setWordWrap(True)
         right.addWidget(help_text)
         self.pin = QLineEdit()
@@ -93,6 +111,7 @@ class SyncPage(QWidget):
         self.copy = button("复制配对串", self.copy_pair)
         self.clear = button("取消配对码", self.cancel)
         right.addLayout(row(self.generate, self.watch, self.copy, self.clear, None))
+        right.addLayout(row(button("配对步骤", self.show_pair_steps), None))
         layout.addWidget(card)
         self.count = label("")
         self.remove = button("撤销选中设备", self.revoke, "danger")
@@ -131,7 +150,14 @@ class SyncPage(QWidget):
                      for label,k in (("新增","inserted"),("重复","duplicates"),("过期","expired"))),
                  f"本次运行最近 {len(history)} 次异常或重试  ·  失败 {sum(t.status>=400 for t in history)}"
                  f"  ·  重试或续传 {sum(t.retry for t in history)}"]
-        lines.extend(f"{t.channel}  ·  {t.status}  ·  {t.reason}" for t in list(history)[-5:])
+        for t in list(history)[-5:]:
+            channel = t.channel if t.channel in ("配对", "数据", "录音", "状态") else "请求"
+            reason = ("日期超出保留期" if t.reason == "日期超出保留期" else
+                      REASONS.get(t.status, "请求失败") if t.status >= 400 else "重试或续传成功")
+            lines.append(f"{channel}  ·  HTTP {t.status}  ·  {reason}")
+        lines.extend(["", "统计范围",
+                      "仅统计到达 Windows 的请求。手机待发事件、手表和手机的待传录音及设备权限须在设备端查看。",
+                      "设备连接及短时钟估计以设备端主动检查为准。"])
         lines.extend(["", "下一步"])
         if not live:
             lines.append("在可信的专用网络开启接收。锁屏、睡眠和退出会停止接收。")
@@ -140,23 +166,53 @@ class SyncPage(QWidget):
         if not devices:
             lines.append("先配对手机或手表。请勿转发配对串或数字码。")
         else:
-            lines.append("在已配对设备点「检查电脑连接」。这一步不会上传记录。")
+            lines.append("在已配对设备点「检查电脑连接」，查询配对、接收状态及短时钟估计。")
         if live and not self.core.media.enabled:
             lines.append("需要发送录音时，请单独勾选接收原件。")
-        if any(d["expired"] for d in devices):
+        if any(d["expired"] for d in devices) or any(t.reason == "日期超出保留期" for t in history):
             lines.append("存在超出保留期的记录，请核对日期、系统时钟和保留天数。")
+        for status in sorted({t.status for t in history}.intersection(SyncPage.REPORT_ADVICE)):
+            lines.append(f"HTTP {status}  ·  " + SyncPage.REPORT_ADVICE[status])
+        lines.append("网络中断后，恢复同一地址和接收授权，再在设备端核对待发条数并重试；录音需重新确认。")
+        lines.extend(["", "配对步骤", *SyncPage.PAIR_STEPS])
         return "\n".join(lines)
 
-    def show_diagnostics(self):
+    def show_pair_steps(self):
         dialog = QMessageBox(self)
-        dialog.setWindowTitle("联调报告  /  配对计数及本次运行异常，未测试实际网络")
+        dialog.setWindowTitle("配对步骤")
         dialog.setTextFormat(Qt.PlainText)
-        dialog.setText(self.diagnostic_report())
-        copy = dialog.addButton("复制报告",QMessageBox.ActionRole)
-        dialog.addButton("关闭",QMessageBox.RejectRole)
+        dialog.setText("\n\n".join(self.PAIR_STEPS) + "\n\n请勿转发配对串或数字码。")
         dialog.exec()
-        if dialog.clickedButton() == copy:
-            QApplication.clipboard().setText(dialog.text())
+
+    def show_diagnostics(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("匿名联调报告")
+        dialog.resize(660, 490)
+        layout = QVBoxLayout(dialog)
+        report = self.diagnostic_report()
+        preview = QPlainTextEdit(report, dialog)
+        preview.setReadOnly(True)
+        preview.setAccessibleName("匿名联调报告")
+        layout.addWidget(preview)
+        buttons = QDialogButtonBox(dialog)
+        buttons.addButton("复制报告", QDialogButtonBox.ActionRole).clicked.connect(
+            lambda: QApplication.clipboard().setText(report))
+        buttons.addButton("保存 TXT…", QDialogButtonBox.ActionRole).clicked.connect(
+            lambda: self.save_diagnostics(dialog, report))
+        buttons.addButton("关闭", QDialogButtonBox.RejectRole)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    @staticmethod
+    def save_diagnostics(parent, report):
+        path, _ = QFileDialog.getSaveFileName(parent, "保存匿名联调报告", "LifeTrace-诊断.txt", "文本文件 (*.txt)")
+        if not path:
+            return
+        output = QSaveFile(path)
+        content = (report + "\n").encode("utf-8")
+        if not output.open(QIODevice.WriteOnly) or output.write(content) != len(content) or not output.commit():
+            QMessageBox.warning(parent, "保存失败", "请检查目标目录、写入权限和可用空间。")
 
     def allow_audio(self, enabled):
         try:
@@ -256,7 +312,7 @@ class SyncPage(QWidget):
         self.secret.setText("配对码有效期 5 分钟，仅可使用一次。请勿转发或截图。")
         self.image.setText("暂无配对码")
         self.image.setObjectName("")
-        self.title.setText("连接 Android 手机")
+        self.title.setText("连接手机或手表")
 
     def tick(self):
         listener = self.listener
