@@ -319,6 +319,7 @@ final class SyncPanel {
             if (policy==SyncPolicy.RETRY) continue;
             SyncStore.Batch batch = db.new Batch(key,device,endpoint,token);
             boolean[] any={false};
+            boolean completed=false;
             try {
                 source.collect(key,event -> {
                     any[0]=true;
@@ -326,24 +327,24 @@ final class SyncPanel {
                     SyncPolicy.requireRead(prefs.getBoolean(key,false),source.granted(key));
                     batch.add(event);
                 });
+                completed=true;
                 if (!any[0]) empty.add(label(key));
             } catch (ExecutionException | TimeoutException | SecurityException | SyncSource.Unavailable e) {
                 failed.add(label(key));
             }
-            // If permission changed during collection, drop only the unsaved
-            // buffer, retain already-authorized persisted entries, and do not send.
-            if (prefs.getBoolean(key,false) && source.granted(key)) {
+            // Preserve the existing queue, but do not send this category on a failed read.
+            if (SyncPolicy.canFlush(completed,prefs.getBoolean(key,false),source.granted(key))) {
                 active.check();
                 batch.flush();
             } else {
                 categories.remove(key);
-                if (!skipped.contains(label(key))) skipped.add(label(key));
+                if (completed) skipped.add(label(key));
             }
         }
         String read = (skipped.isEmpty()?"":"\n未授权 · "+String.join("、",skipped))
             +(failed.isEmpty()?"":"\n读取失败 · "+String.join("、",failed)+"，检查系统服务与权限")
             +(empty.isEmpty()?"":"\n近 7 天读取为空 · "+String.join("、",empty)+"，请核对时间范围与来源写入");
-        if (categories.isEmpty()) return "没有已授权并勾选的项目"+read;
+        if (categories.isEmpty()) return (failed.isEmpty()?"没有已授权并勾选的项目":"本次未发送，请检查读取失败的项目")+read;
         int[] counts = new int[3];
         for (String key : categories) {
             db.drain(key,endpoint,token,body -> {

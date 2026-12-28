@@ -69,6 +69,8 @@ public class MobileCheck {
         }
         for (boolean selected:new boolean[]{true,false}) for (boolean granted:new boolean[]{true,false}) {
             try {
+                check(!SyncPolicy.canFlush(false,selected,granted));
+                check(SyncPolicy.canFlush(true,selected,granted)==(selected && granted));
                 SyncPolicy.requireRead(selected,granted);
                 check(selected && granted);
             } catch (SecurityException expected) { check(!selected || !granted); }

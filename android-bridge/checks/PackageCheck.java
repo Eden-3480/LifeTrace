@@ -9,6 +9,12 @@ public class PackageCheck {
         char[] pw=System.getenv("LT_DEBUG_STOREPASS").toCharArray();
         KeyStore ks=KeyStore.getInstance(new File(args[0]),pw);
         var cert=(X509Certificate)ks.getCertificate("lifetrace");
+        if (args.length == 4) {
+            var previous = new ApkVerifier.Builder(new File(args[3])).build().verify();
+            if (!previous.isVerified() || !previous.getSignerCertificates().equals(List.of(cert)))
+                throw new Exception("Previous APK has an invalid or different signer");
+            System.out.println("Previous APK signer matches");
+        }
         var signer=new ApkSigner.SignerConfig.Builder("DEBUG",
             (PrivateKey)ks.getKey("lifetrace",pw),List.of(cert)).build();
         File file=new File(args[2]);

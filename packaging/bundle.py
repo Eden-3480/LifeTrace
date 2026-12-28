@@ -2,10 +2,28 @@
 import hashlib
 from pathlib import Path
 import argparse
+import re
+import subprocess
+import sys
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/"dist"
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+from collection import VERSION
+
+
+def check_manifest(report, package, minimum):
+    """Reject a valid APK for a different app, SDK or release."""
+    package_line = re.search(r"^package: (.*)$", report, re.MULTILINE)
+    fields = dict(re.findall(r"(\w+)='([^']*)'", package_line[1])) if package_line else {}
+    if (fields.get("name") != package or fields.get("versionCode") != "10"
+            or fields.get("versionName") != VERSION
+            or not {f"minSdkVersion:'{minimum}'", f"sdkVersion:'{minimum}'"}.intersection(report.splitlines())
+            or "targetSdkVersion:'34'" not in report.splitlines()):
+        raise ValueError(f"Expected {package} {VERSION} (10), min SDK {minimum}, target 34")
+
 
 
 def digest(path):
@@ -13,14 +31,33 @@ def digest(path):
         return hashlib.file_digest(stream,"sha256").hexdigest()
 
 
+APPS = (
+    ("Bridge", "local.lifetrace", 34, "android-bridge"),
+    ("Watch", "local.lifetrace.watch", 26, "watch-recorder"),
+)
+
+
+def verify_gradle(tools):
+    for _, package_id, minimum, project in APPS:
+        apk, = (ROOT / project / "build/outputs/apk/debug").glob("*.apk")
+        subprocess.run([tools / "apksigner", "verify", apk], check=True)
+        report = subprocess.check_output([tools / "aapt2", "dump", "badging", apk], encoding="utf-8")
+        check_manifest(report, package_id, minimum)
+        print(package_id, VERSION, "manifest and signature verified")
+
+
 def package(android):
     suffix="Windows-Android" if android else "Windows-x64"
-    output=OUT/f"LifeTrace-v1.9-{suffix}.zip"
+    output=OUT/f"LifeTrace-v{VERSION}-{suffix}.zip"
     members={name: OUT/name for name in ["LifeTrace.exe","LifeTrace-Setup.exe"]}
     if android:
-        for name in ("LifeTrace-Bridge-debug.apk","LifeTrace-Watch-debug.apk"):
+        aapt = ROOT / "android-bridge/build/aapt2.exe"
+        for app, package_id, minimum, _ in APPS:
+            name = f"LifeTrace-{app}-debug.apk"
+            report = subprocess.check_output([aapt, "dump", "badging", OUT/name], encoding="utf-8")
+            check_manifest(report, package_id, minimum)
             members[name]=OUT/name
-    for name in ("README.md","CHANGELOG.md","API.md","DATABASE.md","ARCHITECTURE.md","ROADMAP.md",
+    for name in ("README.md","RC_CHECKLIST.md","CHANGELOG.md","API.md","DATABASE.md","ARCHITECTURE.md","ROADMAP.md",
                  "memory_guide.md","capture_guide.md","migration_guide.md","recall_guide.md","entities_guide.md","storage_guide.md","audio_evidence.md","audio.md","数据中心接入与联调.md","adapters.md","android-bridge/README.md",
                  "navigation_guide.md","event_memory_guide.md","review_sources_guide.md","memory_tasks_guide.md",
                  "long_memory_alpha2_guide.md","sync_device_guide.md","search_theme_guide.md","ui_beta_guide.md",
@@ -45,5 +82,11 @@ def package(android):
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("--android",action="store_true")
-    package(parser.parse_args().android)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--android", action="store_true")
+    mode.add_argument("--verify-gradle", type=Path, metavar="SDK_BUILD_TOOLS")
+    args = parser.parse_args()
+    if args.verify_gradle:
+        verify_gradle(args.verify_gradle)
+    else:
+        package(args.android)

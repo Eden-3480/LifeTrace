@@ -9,6 +9,11 @@ enum SyncPolicy {
         if (background && !"USAGE".equals(category)) return RETRY;
         return COLLECT;
     }
+    // An asynchronous provider failure can precede the OS permission update.
+    static boolean canFlush(boolean completed, boolean selected, boolean granted) {
+        return completed && selected && granted;
+    }
+
     static void requireRead(boolean selected,boolean granted) {
         if (!selected || !granted) throw new SecurityException("Source authorization changed");
     }

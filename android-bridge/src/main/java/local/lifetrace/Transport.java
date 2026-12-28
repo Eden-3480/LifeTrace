@@ -111,7 +111,9 @@ final class Transport {
             }
         }
     }
-    private static final class NetworkEOF extends IOException {}
+    private static final class NetworkEOF extends IOException {
+        NetworkEOF(IOException cause) { super("Incomplete response",cause); }
+    }
 
     String post(String path,String token,String body) throws IOException {
         return request(path,token,body.getBytes(StandardCharsets.UTF_8));
@@ -172,17 +174,24 @@ final class Transport {
             } else c.setRequestMethod("GET");
             int status = c.getResponseCode();
             if (status<200 || status>=300) throw new Failure(status);
+            int expected = c.getContentLength();
+            if (expected>65536) throw new IOException("response");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
             try (InputStream in = c.getInputStream()) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
                 byte[] buf = new byte[1024];
                 for (int n; (n=in.read(buf))!=-1;) {
                     if (out.size()+n>65536) throw new IOException("response");
                     out.write(buf,0,n);
                 }
-                return out.toString("UTF-8");
+            } catch (IOException e) {
+                // Some clients report a truncated fixed-length body as a plain IOException.
+                if (out.size()<expected && !(e instanceof SSLException)) throw new NetworkEOF(e);
+                throw e;
             }
+            if (out.size()<expected) throw new NetworkEOF(null);
+            return out.toString("UTF-8");
         } catch (EOFException e) {
-            throw new NetworkEOF();
+            throw new NetworkEOF(e);
         } finally { c.disconnect(); }
     }
 }
