@@ -435,15 +435,35 @@ class ScopedRelations(QDialog):
         box.addLayout(row(self.kind,self.alias,self.name,self.target))
         box.addLayout(row(button('确认/纠错选中关联',self.confirm,True),button('拒绝候选/撤回关联',self.reject_item)))
         self.project=QComboBox();self.project.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon);self.project.setMinimumContentsLength(12)
-        self.project.currentIndexChanged.connect(self.render_trends)
-        box.addLayout(row(QLabel('已确认项目'),self.project,button('图/趋势',self.toggle_graph)))
+        self.project.currentIndexChanged.connect(self.project_changed)
+        self.project_only=QCheckBox('只列当前项目证据');self.project_only.toggled.connect(self.project_changed)
+        box.addLayout(row(QLabel('已确认项目'),self.project,self.project_only,button('图/趋势',self.toggle_graph)))
         self.summary=QPlainTextEdit();self.summary.setReadOnly(True)
-        self.vis=QStackedWidget();self.vis.addWidget(self.summary);self.graph=Graph();self.vis.addWidget(self.graph);box.addWidget(self.vis,1)
+        self.vis=QStackedWidget();self.vis.addWidget(self.summary);self.graph=Graph();self.vis.addWidget(self.graph);box.addWidget(self.vis,1);self.graph.selected.connect(self.graph_source)
         self.timeline.currentRowChanged.connect(self.open_row);self.timeline.itemActivated.connect(lambda _:self.open_row(self.timeline.currentRow()))
         self.clear()
 
     def toggle_graph(self):
         self.vis.setCurrentIndex(1-self.vis.currentIndex())
+
+    def project_changed(self,*_):
+        if self.scope:
+            self.page=0;self.populate();self.render_trends()
+
+    def shown_records(self):
+        if not self.project_only.isChecked() or not self.project.currentData():return self.records
+        keys={e.ref for e in self.links if e.entity_id==self.project.currentData() and e.kind=="项目"}
+        return [r for r in self.records if r in keys]
+
+    def graph_source(self,key):
+        try:
+            self.valid()
+            found=next((e.ref for e in self.links if (e.kind,f"{e.name} [{e.entity_id[:6]}]")==key and e.ref in self.shown_records()),None)
+            if found:
+                self.page=self.shown_records().index(found)//trend.PAGE;self.populate()
+                self.timeline.setCurrentRow(self.shown_records().index(found)%trend.PAGE)
+                self.timeline.setFocus()
+        except ValueError as e:self.status.setText(str(e))
 
     def db(self):return self.owner.store().db
     def clear(self,*_):
@@ -471,7 +491,7 @@ class ScopedRelations(QDialog):
         if not self.scope:return
         with QSignalBlocker(self.timeline):
             self.timeline.clear()
-            for ref in self.records[self.page*trend.PAGE:(self.page+1)*trend.PAGE]:
+            for ref in self.shown_records()[self.page*trend.PAGE:(self.page+1)*trend.PAGE]:
                 item=QListWidgetItem(f'{ref.day} · {kb.SOURCES[ref.kind]} · {ref.title}');item.setData(Qt.UserRole,ref);self.timeline.addItem(item)
         self.status.setText(f'{len(self.records)} 条授权来源 · 第 {self.page+1} 页 · {len(self.links)} 条已确认关系')
         self.open_row(-1)
@@ -480,7 +500,7 @@ class ScopedRelations(QDialog):
     def turn(self,delta):
         try:self.valid()
         except ValueError:return
-        self.page=max(0,min(max(0,(len(self.records)-1)//trend.PAGE),self.page+delta));self.populate()
+        self.page=max(0,min(max(0,(len(self.shown_records())-1)//trend.PAGE),self.page+delta));self.populate()
 
     def open_row(self,index):
         self.body.clear();self.choice.clear();self.alias.clear();self.name.clear()
@@ -513,7 +533,7 @@ class ScopedRelations(QDialog):
         with QSignalBlocker(self.project):
             self.project.clear()
             for key,name in sorted({(e.entity_id,e.name) for e in self.links if e.kind=='项目'}):self.project.addItem(f'{name} [{key[:6]}]',key)
-        self.render_trends()
+        self.project_changed()
 
     def render_trends(self,*_):
         self.summary.clear()

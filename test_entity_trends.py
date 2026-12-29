@@ -62,3 +62,99 @@ class Interface(unittest.TestCase):
         self.assertFalse(d.sources['bill'].isChecked());self.assertFalse(d.sources['audio'].isChecked())
         d.sources['notes'].setChecked(False);self.assertFalse(d.records or d.body.toPlainText())
         d.sources['notes'].setChecked(True);d.scan();p.lock();self.assertFalse(d.scope or d.records or d.body.toPlainText() or d.isVisible())
+
+
+class MoreRelationships(unittest.TestCase):
+    setUp=Relationships.setUp
+    def test_alias_correction_and_remove(self):
+        note=next(ref for ref in t.refs(self.db,self.scope) if ref.kind=='notes')
+        first,second=[c for c in t.candidates(self.db,self.scope,note) if c.alias=='小林']
+        a=t.decide(self.store,self.scope,first,'同名');b=t.decide(self.store,self.scope,second,'同名')
+        self.assertNotEqual(a,b)
+        edges=t.edges(self.db,self.scope);old=next(e for e in edges if e.entity_id==b)
+        t.correct(self.store,self.scope,old,'同名',a)
+        self.assertEqual({e.entity_id for e in t.edges(self.db,self.scope)},{a})
+        changed=next(e for e in t.edges(self.db,self.scope) if e.edge_id==old.edge_id)
+        t.correct(self.store,self.scope,changed,'更正名称')
+        self.assertEqual({e.name for e in t.edges(self.db,self.scope)},{'同名','更正名称'})
+        self.assertIn('@小林 @小林',t.read(self.db,self.scope,note).body)
+        self.db.execute('DELETE FROM notes WHERE id=?',note.key)
+        self.assertFalse(t.edges(self.db,self.scope))
+    def test_billing_not_read_and_retention(self):
+        trace=[];self.db.set_trace_callback(trace.append)
+        refs=t.refs(self.db,self.scope);note=next(r for r in refs if r.kind=='notes')
+        t.candidates(self.db,self.scope,note)
+        node=t.decide(self.store,self.scope,t.manual(self.db,self.scope,note,'项目','假样本'),'假样本')
+        self.assertTrue(t.edges(self.db,self.scope));t.trends(self.db,self.scope,node)
+        self.db.set_trace_callback(None)
+        self.assertFalse(any("kind='bill'" in sql or "kind = 'bill'" in sql for sql in trace))
+        self.store.prune(date(2026,3,1),30)
+        self.assertFalse(t.edges(self.db,self.scope));self.assertEqual(self.db.execute('SELECT count(*) FROM entity_review_v21').fetchone()[0],0)
+    def test_scope_midnight_empty_and_overlap(self):
+        node=None
+        for ref in [r for r in t.refs(self.db,self.scope) if r.kind in ('phone','local')]:
+            node=t.decide(self.store,self.scope,t.manual(self.db,self.scope,ref,'项目','跨年'),'跨年',node)
+        for day,expected in ((self.first,600),(self.last,600),(self.last+timedelta(days=1),0)):
+            s=t.Scope(day,day,self.scope.sources,self.zone)
+            row=t.trends(self.db,s,node)[0]
+            self.assertEqual(row[-1],expected)
+            if not expected:self.assertEqual(row[1],0)
+    def test_additive_vault_and_old_archive_compatibility(self):
+        import tempfile
+        from pathlib import Path
+        from vault import Vault
+        from archive_page import backup
+        import entities
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);store=Vault(root);today=date.today();scope=t.Scope(today,today,frozenset({'notes'}))
+            memory.note(store.db,'合成','@甲 #星桥');store.flush();ref=t.refs(store.db,scope)[0]
+            rec=t.read(store.db,scope,ref);entities.save(store.db,rec,'项目','旧项目','旧项目');store.flush()
+            c=t.manual(store.db,scope,ref,'项目','新项目');node=t.decide(store,scope,c,'新项目');store.db.close()
+            store=Vault(root)
+            try:
+                self.assertEqual(t.edges(store.db,scope)[0].entity_id,node)
+                # 2.0 archive format stays readable; independent identity never silently flattened.
+                target=Store(':memory:');self.addCleanup(target.db.close)
+                backup(store,root,'synthetic-only-passphrase',include_links=True)
+                backup(target,root,'synthetic-only-passphrase',restore=True,include_links=True)
+                self.assertFalse(t.exists(target.db));self.assertTrue(entities.index(target.db))
+            finally:store.db.close()
+
+
+class MoreInterface(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
+    def test_example_keyboard_theme_and_stale_action(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from chart_theme import color
+        store=Store(':memory:');self.addCleanup(store.db.close);p=entities_page.EntitiesPage(SimpleNamespace(store=store));self.addCleanup(p.close)
+        before=store.db.serialize();p.demo.setChecked(True);p.resize(900,640);p.show();p.open_scoped();d=p.scoped
+        for css in ('','QWidget { background:#20262c; color:#eaeaea; }'):
+            p.setStyleSheet(css);d.scan();self.app.processEvents();self.assertTrue(d.timeline.count())
+            self.assertLessEqual(d.minimumSizeHint().width(),900);self.assertLessEqual(d.minimumSizeHint().height(),640)
+            d.timeline.setFocus();QTest.keyClick(d.timeline,Qt.Key_Down);QTest.keyClick(d.timeline,Qt.Key_Return)
+            self.assertTrue(d.body.toPlainText());self.assertIsNotNone(color(d.graph,'text'))
+        d.choice.setCurrentIndex(0);d.name.setText('示例确认');d.confirm();self.assertEqual(store.db.serialize(),before)
+        d.sources['notes'].setChecked(False);d.confirm();self.assertEqual(store.db.serialize(),before);self.assertFalse(d.records)
+        p.lock();d.confirm();self.assertEqual(store.db.serialize(),before);self.assertFalse(d.scope)
+
+
+class ProjectHistory(unittest.TestCase):
+    def test_history_only_authorized_valid_evidence(self):
+        import cross_review, review_sources, memory_tasks, event_memory,event_sources
+        today=date.today();store=Store(':memory:');self.addCleanup(store.db.close)
+        now=datetime.now().astimezone();memory.note(store.db,'会谈','#星桥',now)
+        scope=t.Scope(today,today,frozenset({'notes'}));ref=t.refs(store.db,scope)[0]
+        node=t.decide(store,scope,t.manual(store.db,scope,ref,'项目','星桥'),'星桥')
+        src,_=cross_review.source_row(store.db,'notes',ref.key)
+        task_ref=review_sources.Reference(src.kind,src.key,src.revision.hex(),src.end)
+        task=memory_tasks.create(store,'task',memory_tasks.Draft('合成任务',refs=(task_ref,)))
+        memory_tasks.transition(store,task.uid,task.revision,'done')
+        generated=event_memory.generate(store.db,today,today,{'notes'})
+        event_sources.save(store,event_memory.SAVED+'合成事件','仅测试',now,generated.events)
+        lines='\n'.join(t.project_history(store.db,scope,node,t.edges(store.db,scope)))
+        self.assertIn('合成任务',lines);self.assertIn('合成事件',lines)
+        denied=t.Scope(today,today,frozenset({'local'}));self.assertEqual(t.project_history(store.db,denied,node,[]),[])
+        store.db.execute('UPDATE notes SET body=? WHERE id=?',('changed',ref.key[0]));store.db.commit()
+        self.assertNotIn('合成任务','\n'.join(t.project_history(store.db,scope,node,t.edges(store.db,scope))))
