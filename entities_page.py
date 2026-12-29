@@ -249,7 +249,8 @@ class EntitiesPage(QWidget):
         first=today-timedelta(days=self.days.currentData()-1)
         db=self.store().db
         try:
-            self.rows=ent.scan(db,(first.isoformat(),today.isoformat()),self.scope.currentData(),self.query.text())
+            scope=trend.Scope(first,today,frozenset(self.scope.currentData()),max_days=3650)
+            self.rows=ent.scan_records(db,(trend.read(db,scope,ref) for ref in trend.refs(db,scope) if trend._full(ref,scope)),self.query.text())
         except ValueError as e:
             self.message(str(e))
             return

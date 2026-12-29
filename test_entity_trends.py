@@ -158,3 +158,36 @@ class ProjectHistory(unittest.TestCase):
         denied=t.Scope(today,today,frozenset({'local'}));self.assertEqual(t.project_history(store.db,denied,node,[]),[])
         store.db.execute('UPDATE notes SET body=? WHERE id=?',('changed',ref.key[0]));store.db.commit()
         self.assertNotIn('合成任务','\n'.join(t.project_history(store.db,scope,node,t.edges(store.db,scope))))
+
+
+class DatePrivacy(unittest.TestCase):
+    def test_audio_partial_excluded_before_full_body_read(self):
+        store=Store(':memory:');self.addCleanup(store.db.close)
+        zone=timezone(timedelta(hours=8));day=date(2025,12,31);nextday=day+timedelta(days=1)
+        a=datetime(2025,12,31,23,50,tzinfo=zone);b=a+timedelta(minutes=20)
+        clip={'v':1,'kind':'audio','source':'synthetic','device':'watch','id':'clip','start':a.isoformat(),'end':b.isoformat(),'data':{'title':'secret-title','duration_ms':1200000,'transcript':'secret-transcript','path':''}}
+        far=dict(clip,id='out',start=(a-timedelta(days=3)).isoformat(),end=(b-timedelta(days=3)).isoformat())
+        hub.commit(store.db,[hub.validate(clip),hub.validate(far)])
+        first=t.Scope(day,day,frozenset({'audio'}),zone);both=t.Scope(day,nextday,frozenset({'audio'}),zone)
+        trace=[];store.db.set_trace_callback(trace.append)
+        self.assertEqual(t.refs(store.db,first),[])
+        # Only metadata query touches hub_events, not SELECT * / raw payload.
+        self.assertFalse(any('SELECT * FROM hub_events' in sql or 'SELECT uid,payload FROM hub_events' in sql for sql in trace))
+        self.assertTrue(any('start<=' in sql and 'end>=' in sql for sql in trace))
+        trace.clear();r=t.refs(store.db,both)[0];self.assertIn('secret-transcript',t.read(store.db,both,r).body)
+        self.assertFalse(any('BETWEEN' in sql and '2025-11-' in sql for sql in trace))
+        with self.assertRaises(ValueError):t.read(store.db,first,r)
+        store.db.set_trace_callback(None)
+    def test_partial_foreground_only_clipped_existing_relation(self):
+        store=Store(':memory:');self.addCleanup(store.db.close)
+        zone=timezone(timedelta(hours=8));day=date(2025,12,31);nextday=day+timedelta(days=1)
+        stamp=datetime(2025,12,31,23,50,tzinfo=zone)
+        store.save('pc','sensitive-app.exe',int(stamp.timestamp()),int((stamp+timedelta(minutes=20)).timestamp()),480)
+        both=t.Scope(day,nextday,frozenset({'local'}),zone);ref=t.refs(store.db,both)[0]
+        node=t.decide(store,both,t.manual(store.db,both,ref,'项目','合成项目'),'合成项目')
+        narrow=t.Scope(day,day,frozenset({'local'}),zone);partial=t.refs(store.db,narrow)[0]
+        self.assertNotIn('sensitive-app',partial.title)
+        self.assertEqual(t.trends(store.db,narrow,node)[0][-1],600)
+        for f in (t.read,t.candidates):
+            with self.assertRaises(ValueError):f(store.db,narrow,partial)
+        with self.assertRaises(ValueError):t.manual(store.db,narrow,partial,'项目','新关系')

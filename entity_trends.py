@@ -1,5 +1,5 @@
 """Scoped local relationship review and descriptive UTC-union trends."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import sqlite3
@@ -23,10 +23,11 @@ class Scope:
     last: date
     sources: frozenset
     zone: object = None
+    max_days: int = 1096
 
     def __post_init__(self):
-        if not 0 <= (self.last-self.first).days < 1096 or not self.sources or not self.sources <= SOURCES:
-            raise ValueError('请选择有效日期（最多 1096 天）及明确授权的来源。')
+        if self.max_days not in (1096,3650) or not 0 <= (self.last-self.first).days < self.max_days or not self.sources or not self.sources <= SOURCES:
+            raise ValueError(f'请选择有效日期（最多 {self.max_days} 天）及明确授权的来源。')
         if self.first <= date.min + timedelta(days=35) or self.last >= date.max-timedelta(days=3):
             raise ValueError('日期超出范围。')
 
@@ -77,31 +78,76 @@ def _inside(ref, scope):
     return ref.kind in scope.sources and (a<=ref.start<b if ref.start==ref.end else ref.start<b and ref.end>a)
 
 
-def read(db,scope,ref):
-    if not _inside(ref,scope):
+def _full(ref,scope):
+    a,b=scope.bounds()
+    return _inside(ref,scope) and a<=ref.start and ref.end<=b
+
+
+def _visible(ref,scope):
+    if _full(ref,scope):return ref
+    # Foreground overlap may contribute clipped time if already confirmed, but
+    # never offer out-of-range titles/text or new relation decisions.
+    if ref.kind in ('local','archive','phone') and _inside(ref,scope):
+        return replace(ref,title='跨授权日期边界 · 仅已确认项目时长')
+    return None
+
+
+def _verified_record(db,scope,ref):
+    if not _inside(ref,scope) or ref.kind not in ('local','archive','phone') and not _full(ref,scope):
         raise ValueError('来源不在当前授权内。')
+    if (ref.key,ref.day) not in _source_keys(db,scope,ref.kind,ref.key):
+        raise ValueError("来源已变化或超出当前授权。")
     rec=next(kb.records(db,ref.kind,(ref.day,ref.day),ref.key),None)
-    if rec is None or _event(db,rec)!=ref:
+    if rec is None or _visible(_event(db,rec),scope)!=ref:
         raise ValueError('来源已修改、删除或过期，请刷新。')
     return rec
 
 
+def read(db,scope,ref):
+    if not _full(ref,scope):
+        raise ValueError('来源跨授权日期边界；扩大日期范围后才能核对原文。')
+    return _verified_record(db,scope,ref)
+
+
+def _source_keys(db,scope,source,key=None):
+    """Select primary keys by exact date/UTC overlap before reading any body."""
+    a,b=scope.bounds();lo,hi=int(a.timestamp()),int(b.timestamp())
+    if source=='notes':
+        sql='SELECT id,day FROM notes WHERE day BETWEEN ? AND ?'+(' AND id=?' if key else '')
+        for uid,day in db.execute(sql,(scope.first.isoformat(),scope.last.isoformat(),*(key or ()))):
+            yield (uid,),day
+    elif source in ('local','archive'):
+        table='activity_intervals' if source=='local' else 'archive'
+        columns='id,day' if source=='local' else 'device,id,day'
+        clause=(' AND id=?' if source=='local' else ' AND device=? AND id=?') if key else ''
+        for row in db.execute(f'SELECT {columns} FROM {table} WHERE start<? AND end>?'+clause,(hi,lo,*(key or ()))):
+            yield tuple(row[:-1]),row[-1]
+    else:
+        # Only timestamp fields are extracted from JSON here, never the transcript.
+        # Stored hub epoch seconds are truncated; exact ISO offsets are decisive.
+        import hub
+        sql="SELECT uid,day,json_extract(payload,'$.start'),json_extract(payload,'$.end') FROM hub_events WHERE kind=? AND start<=? AND end>=?"+(' AND uid=?' if key else '')
+        for uid,day,start,end in db.execute(sql,(source,hi,lo,*(key or ()))):
+            x,y=hub.instant(start).astimezone(UTC),hub.instant(end).astimezone(UTC)
+            overlap=(a<=x<b if x==y else x<b and y>a)
+            if overlap and (source=='phone' or a<=x and y<=b):yield (uid,),day
+
+
 def refs(db,scope):
-    """Scan authorized sources only. Clip using timestamps, not stored date alone."""
-    first=(scope.first-timedelta(days=33)).isoformat()
-    last=(scope.last+timedelta(days=2)).isoformat()
+    """Fetch only authorized exact candidates; redact partial foreground references."""
     result=[]; scanned=0; chars=0
     for source in sorted(scope.sources):
-        dates=(scope.first.isoformat(),scope.last.isoformat()) if source=="notes" else (first,last)
-        for rec in kb.records(db,source,dates):
+        for key,day in _source_keys(db,scope,source):
             scanned+=1
+            if scanned>LIMIT:
+                raise ValueError('授权范围记录超过 5 万条，请缩小范围。')
+            rec=next(kb.records(db,source,(day,day),key),None)
+            if rec is None:continue
             chars+=len(rec.title)+len(rec.body)
-            if scanned>LIMIT or chars>50000000:
-                raise ValueError('授权范围记录超过 5 万条或文字超过 5 千万字，请缩小范围。')
-            ref=_event(db,rec)
-            if _inside(ref,scope): result.append(ref)
+            if chars>50000000:raise ValueError('授权范围文字超过 5 千万字，请缩小范围。')
+            ref=_visible(_event(db,rec),scope)
+            if ref is not None:result.append(ref)
     return sorted(result,key=lambda r:(r.start,r.kind,r.key),reverse=True)
-
 
 def exists(db):
     return db.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',('table',TABLE)).fetchone() is not None
@@ -155,7 +201,7 @@ def manual(db,scope,ref,kind,alias):
 def edges(db,scope,records=None):
     result=[]
     for ref in refs(db,scope) if records is None else records:
-        read(db,scope,ref)
+        _verified_record(db,scope,ref)
         for row in _rows(db,ref):
             eid,kind,alias,marker,node,name=row
             if node:result.append(Edge(eid,ref,kind,alias,marker,node,name))
@@ -238,7 +284,7 @@ def project_history(db,scope,node,confirmed):
     if 'notes' not in scope.sources:return []
     import event_sources
     selected={(e.ref.kind,e.ref.key) for e in confirmed if e.entity_id==node and e.kind=='项目'}
-    allowed={(r.kind,r.key):r for r in refs(db,scope)}
+    allowed={(r.kind,r.key):r for r in refs(db,scope) if _full(r,scope)}
     lines=['关联事件与任务变更（仅有效、授权原件；不按名字推断）']
     for i,row in enumerate(db.execute('SELECT id FROM notes WHERE day BETWEEN ? AND ? AND substr(title,1,?)=?',(scope.first.isoformat(),scope.last.isoformat(),len(event_sources.event.SAVED),event_sources.event.SAVED))):
         if i>=LIMIT:raise ValueError('事件候选过多，请缩小日期范围。')
