@@ -9,6 +9,7 @@ import re
 
 import hub
 import memory
+import review_stats
 from memory_digest import ACTION, DAILY, IGNORE, PERIOD, SPLIT
 
 
@@ -153,8 +154,11 @@ def original_text(item, body):
     return "\n".join(details)
 
 
-def original(db, ref, zone=None):
+def original(db, ref, zone=None, *, bounds=None):
     current, body = _load(db, ref, zone)
+    if bounds is not None and current.kind == "audio" and not (
+            bounds[0] <= current.start.astimezone(UTC) <= current.end.astimezone(UTC) <= bounds[1]):
+        return "跨所选日期范围的录音：只显示区间依据，不展示无法按时段精确截断的转写、标题或标签。"
     details = original_text(replace(current, end=ref.end), body)
     if current.kind == "local" and current.end > ref.end:
         details += "\n当前活动已延长；草稿仍按生成时的快照计算。"
@@ -254,6 +258,8 @@ def _pieces(db, first, last, sources, zone):
             ref, _ = _convert(kind, row, zone)
             start, end = ref.start.astimezone(UTC), ref.end.astimezone(UTC)
             if (a <= start < b if start == end else start < b and end > a):
+                if ref.kind == "audio" and not (a <= start <= end <= b):
+                    ref = replace(ref, title="跨范围录音", project="", excerpt="", candidates=())
                 rows.append((ref, start, end))
                 if len(rows) > MAX_SOURCES:
                     raise GenerationLimit(f"范围内超过 {MAX_SOURCES} 条依据，请缩小日期范围或来源。")
@@ -313,14 +319,59 @@ def _hm(stamp, zone, day):
 def facts(event):
     counts = Counter(p.ref.kind for p in event.pieces)
     text = "、".join(f"{label} {counts[k]} 条" for k, label in SOURCES.items() if counts[k])
-    # Union is calculated per device class, with no inference about the person.
-    for kinds, label in (({"local", "archive"}, "电脑前台区间并集"),
-                         ({"phone"}, "手机前台区间并集")):
-        seconds = memory.span([dict(start=p.start.timestamp(), end=p.end.timestamp())
-                               for p in event.pieces if p.ref.kind in kinds])
-        if seconds:
-            text += f"；{label} {memory.fmt(int(seconds))}"
-    return text
+    return text + "；" + foreground_text((event,))
+
+
+def foreground_totals(events):
+    return review_stats.foreground_totals((p.ref.kind, p.start, p.end)
+                                         for e in events for p in e.pieces)
+
+
+def foreground_text(events):
+    return review_stats.foreground_text((p.ref.kind, p.start, p.end)
+                                        for e in events for p in e.pieces)
+
+
+def grouping_reasons(event):
+    """Explain candidate membership without implying that a meeting occurred."""
+    reasons = []
+    for i, piece in enumerate(event.pieces):
+        if not i:
+            reasons.append("按时间排序的首条依据")
+            continue
+        prior = event.pieces[:i]
+        reasons.append("区间重叠或时间点在区间内" if any(
+            piece.start < p.end and piece.end > p.start or
+            piece.start == piece.end and p.start <= piece.start < p.end or
+            p.start == p.end and piece.start <= p.start < piece.end
+            for p in prior) else
+            "相同项目或应用线索、时间相邻" if any(
+            piece.ref.project and piece.ref.project.casefold() == p.ref.project.casefold() or
+            piece.ref.app and piece.ref.app.casefold() == p.ref.app.casefold() for p in prior) else
+            "时间相邻；需人工确认")
+    return tuple(reasons)
+
+
+def continuations(events):
+    """Adjacent day suggestions only for a shared exact spanning source, not titles."""
+    starts = {}
+    projects = []
+    for i, group in enumerate(events):
+        projects.append({p.ref.project.casefold() for p in group.pieces if p.ref.project})
+        for p in group.pieces:
+            if p.start < p.end:
+                starts.setdefault((group.day, p.ref.identity(), p.ref.revision, p.start), []).append(i)
+    links = set()
+    for i, group in enumerate(events):
+        for p in group.pieces:
+            if p.start >= p.end:
+                continue
+            for j in starts.get((group.day + DAY, p.ref.identity(), p.ref.revision, p.end), ()):
+                if projects[i] and projects[j] and projects[i].isdisjoint(projects[j]):
+                    continue
+                links.add((i+1, j+1))
+    return tuple(sorted(links))
+
 
 
 def _cue_lines(event):
@@ -345,9 +396,9 @@ def render_event(event, *, zone=None):
     lines = ["记录事实 · 快照", f"{event.day.isoformat()}  {_hm(event.start, zone, event.day)}–{_hm(event.end, zone, event.day)}",
              facts(event), "时间接近只表示同一候选组，不证明同一活动或因果关系。",
              "", "自动线索 · 待核实", *_cue_lines(event), "", "来源快照 · 逐条核对"]
-    for i, p in enumerate(event.pieces, 1):
+    for i, (p, reason) in enumerate(zip(event.pieces, grouping_reasons(event)), 1):
         src = p.ref
-        lines.append(f"[{i}] {_hm(p.start, zone, p.day)}–{_hm(p.end, zone, p.day)}  {src.label()} · {src.title}")
+        lines.append(f"[{i}] {_hm(p.start, zone, p.day)}–{_hm(p.end, zone, p.day)}  {src.label()} · {src.title} · {reason}")
         if src.excerpt:
             lines.append("    " + src.excerpt)
     return "\n".join(lines)
@@ -359,7 +410,10 @@ def render_period(events, first, last, *, zone=None, names=None):
     lines = ["记录事实 · 定稿前请核对",
              f"{first.isoformat()} 至 {last.isoformat()} · {len(events)} 组 · {len(unique)} 个不同来源记录",
              "按本机日期分组；各组可能重叠，不把组间时长相加。",
+             foreground_text(events),
              ""]
+    for a, b in continuations(events):
+        lines.append(f"第 {a} 组与第 {b} 组可能跨日连续：同一来源跨越本地午夜。")
     for i, event in enumerate(events, 1):
         lines.append(f"[{i}] {event.day.isoformat()} {_hm(event.start, zone, event.day)}–{_hm(event.end, zone, event.day)} · {names[i - 1] or event.title}")
         lines.append("    " + facts(event))

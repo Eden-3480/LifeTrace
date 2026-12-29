@@ -19,6 +19,7 @@ from memory_digest import DAILY, PERIOD, digest
 import recap
 from knowledge_page import KnowledgePage
 from entities_page import EntitiesPage
+from evidence_report_page import EvidenceReportPage
 from cross_review_page import CrossReview
 from event_memory_page import EventMemoryPage
 from tasks_page import TasksPage
@@ -179,6 +180,8 @@ class MemoryPage(QWidget):
         tabs = self.tabs = QTabWidget()
         self.daily, self.audio = daily, audio = QWidget(), QWidget()
         tabs.addTab(daily, "每日总结")
+        self.evidence_report = EvidenceReportPage(window)
+        tabs.addTab(self.evidence_report, "证据日报与周报")
         self.knowledge = KnowledgePage(window)
         tabs.addTab(self.knowledge, "记忆问答")
         self.entities = EntitiesPage(window)
@@ -635,9 +638,11 @@ class MemoryPage(QWidget):
             self.toggle_queue()
 
     def busy(self):
-        return self.active is not None or (self.dialog is not None and self.dialog.job is not None)
+        return (self.active is not None or (self.dialog is not None and self.dialog.job is not None)
+                or self.evidence_report.busy())
 
     def stop(self):
+        self.evidence_report.lock()
         self.event_memory.lock()
         self.tasks.lock()
         self.cross_review.lock()

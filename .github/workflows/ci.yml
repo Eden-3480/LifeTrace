@@ -43,6 +43,12 @@ jobs:
       - name: Test executable and installer, verify portable bundle
         timeout-minutes: 5
         run: .\package.ps1
+      - name: Verify packaged MCP bridge with the official stdio client
+        timeout-minutes: 5
+        run: |
+          $env:LIFETRACE_MCP_TEST_EXE = (Resolve-Path .\dist\LifeTrace-MCP.exe).Path
+          python -m unittest -v test_mcp_memory.McpTests.test_real_client test_mcp_memory.McpTests.test_invalid_holder
+          if ($LASTEXITCODE) { throw "Packaged MCP client verification failed" }
       - name: Identify Windows package
         id: metadata
         shell: pwsh

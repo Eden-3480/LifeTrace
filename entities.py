@@ -157,25 +157,26 @@ class Reference:
         raise ValueError("原始记录已变更，请刷新后重试。")
 
 
-def scan(db,dates,sources,query=""):
-    """Search on demand. Keep only short titles and primary keys in the view."""
+def scan_records(db, records, query=""):
+    """Legacy label view projected from records already verified by caller."""
     term = kb.norm(query.strip())
     snapshot = index(db)
     refs = []
-    scanned = 0
-    for source in sources:
-        for rec in kb.records(db,source,dates):
-            scanned += 1
-            if scanned>50000:
-                raise ValueError("记录超过 5 万条，请缩短时段或减少来源。")
-            known = links(snapshot,rec)
-            if term and not any(term in kb.norm(v) for v in (rec.title,rec.body,*known.values(),
-                                                             *(alias for kind,alias in known))):
-                continue
-            names = tuple(sorted(set((kind,name) for (kind,alias),name in known.items())))
-            refs.append(Reference(rec.kind,rec.uid,rec.day,rec.stamp,rec.title[:80],kb.revision(rec),names))
+    for scanned,rec in enumerate(records,1):
+        if scanned>50000:
+            raise ValueError("记录超过 5 万条，请缩短时段或减少来源。")
+        known = links(snapshot,rec)
+        if term and not any(term in kb.norm(v) for v in (rec.title,rec.body,*known.values(),
+                                                         *(alias for kind,alias in known))):
+            continue
+        names = tuple(sorted(set((kind,name) for (kind,alias),name in known.items())))
+        refs.append(Reference(rec.kind,rec.uid,rec.day,rec.stamp,rec.title[:80],kb.revision(rec),names))
     return sorted(refs,key=lambda r:(r.day,r.stamp,r.source,r.uid),reverse=True)
 
+
+def scan(db,dates,sources,query=""):
+    """Keep 2.0 API; UI uses the authorized scoped record adapter."""
+    return scan_records(db,(rec for source in sources for rec in kb.records(db,source,dates)),query)
 
 def groups(refs):
     result=defaultdict(list)
@@ -212,3 +213,15 @@ def example(today):
     for kind,name in suggest(item):
         save(db,item,kind,name,name)
     return store
+
+
+def merge_scoped(db,kind,old,new,refs):
+    """Legacy UI renames only source revisions explicitly shown in its filter."""
+    new=label(new)
+    if old==new or kind not in KINDS:raise ValueError('请输入不同的统一名称。')
+    count=0
+    with atomic(db):
+        for ref in refs:
+            item=ref.read(db)
+            count+=db.execute('UPDATE entity_links SET name=? WHERE source=? AND device=? AND uid=? AND revision=? AND kind=? AND name=?',(new,*identity(item),kb.revision(item),kind,old)).rowcount
+    return count

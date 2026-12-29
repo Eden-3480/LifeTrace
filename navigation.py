@@ -49,9 +49,10 @@ def sections(window):
     memory = (
         Route("content-search", "内容搜索", w.content_search, aliases="统一搜索 原始记录 查找内容"),
         Route("daily", "每日总结", m, m.daily, "日报 daily"),
+        Route("evidence-report", "证据日报与周报", m, m.evidence_report, "来源 行动建议 有据报告"),
         Route("event-drafts", "事件草稿", m, m.event_memory, "事件整理 自动记忆 周草稿"),
         Route("tasks", "待办与决策", m, m.tasks, "行动项 确认 状态 决定 任务"),
-        Route("people", "人物与项目", m, m.entities, "关联 标签 project"),
+        Route("people", "人物与项目", m, m.entities, "关联 标签 project 地点 趋势"),
         Route("period", "长期回顾", m, m.period, "复盘 历史 月报 周报"),
         Route("cross", "跨设备回顾", m, m.cross_review, "证据 原文 同时段"),
         Route("transcribe", "录音转写", m, m.audio, "语音 whisper"),
@@ -75,6 +76,7 @@ def sections(window):
             Route("capture", "窗口识别", w.capture_page, aliases="OCR 截图"),
             Route("storage", "存储管理", w.storage_page, aliases="磁盘 容量 清理"),
             Route("archive", "加密归档", w.archive_page, aliases="备份 恢复 迁移 backup"),
+            Route("mcp", "本地只读 MCP", w.mcp_access, aliases="模型上下文协议 授权 本地接口"),
         )),
     )
 

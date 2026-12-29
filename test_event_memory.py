@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QDate
 
 import activity
 import event_memory as em
@@ -103,6 +104,52 @@ class Events(unittest.TestCase):
         end_only = em.generate(self.db, next_day, next_day, {"phone"}, zone=ZONE)
         self.assertEqual(end_only.events[0].pieces[0], right)
 
+    def test_cross_year_shared_meeting_totals_and_privacy(self):
+        midnight = datetime(2025, 12, 31, 23, 50, tzinfo=ZONE)
+        first, last = midnight.date(), midnight.date() + timedelta(days=1)
+        self.pc("pc-1", 0, 7, at=midnight, project="星桥")
+        self.pc("pc-2", 7, 8, at=midnight, project="星桥")
+        a, b = (midnight + timedelta(minutes=i) for i in (10, 20))
+        foreign = timezone(timedelta(hours=-5))
+        phone = dict(v=1, kind="phone", source="mock", device="phone", id="m",
+                     start=a.astimezone(foreign).isoformat(), end=b.astimezone(foreign).isoformat(),
+                     data={"app": "Mobile"})
+        row = hub.validate(phone)
+        self.assertEqual(hub.commit(self.db, [row]), 1)
+        self.assertEqual(hub.commit(self.db, [row]), 0)
+        add_hub(self.db, "audio", "A", midnight, b,
+                {"title":"#星桥 会议", "transcript":"Synthetic meeting", "duration_ms":1200000, "path":""})
+        memory.note(self.db, "#星桥 会议笔记", "确认待办", a + timedelta(minutes=2))
+        add_hub(self.db, "bill", "private", a, a, {"direction":"expense", "amount_fen":9876543,
+                "merchant":"PRIVATE_MERCHANT", "currency":"CNY", "category":"PRIVATE_TAG"})
+        before = self.db.total_changes
+        draft = em.generate(self.db, first, last, em.SOURCES, zone=ZONE)
+        self.assertEqual(draft.source_count, 5)
+        unit = 60 * 1_000_000
+        self.assertEqual(em.foreground_totals(draft.events), tuple(x*unit for x in (15,10,5,20)))
+        self.assertEqual(em.foreground_totals(draft.events[:1]), tuple(x*unit for x in (10,0,0,10)))
+        self.assertEqual(em.foreground_totals(draft.events[1:]), tuple(x*unit for x in (5,10,5,10)))
+        self.assertEqual(em.continuations(draft.events), ((1,2),))
+        body = em.render_period(draft.events, first, last, zone=ZONE)
+        self.assertIn("00:20:00",body)
+        self.assertIn("同一来源跨越本地午夜",body)
+        self.assertNotIn("PRIVATE_", body)
+        self.assertNotIn("98765", body)
+        self.assertEqual(before, self.db.total_changes)
+
+    def test_partial_recording_does_not_disclose_unbounded_transcript(self):
+        a = AT.replace(hour=23, minute=50)
+        b = a+timedelta(minutes=20)
+        add_hub(self.db,"audio","spanning",a,b,{"title":"SECRET_TITLE","transcript":"SECRET_BODY",
+                "duration_ms":1200000,"path":""})
+        draft = em.generate(self.db,DAY,DAY,{"audio"},zone=ZONE)
+        piece = draft.events[0].pieces[0]
+        self.assertNotIn("SECRET_",em.render_event(draft.events[0],zone=ZONE))
+        bounds=(em._boundary(DAY,ZONE),em._boundary(DAY+timedelta(days=1),ZONE))
+        self.assertNotIn("SECRET_",em.original(self.db,piece.ref,ZONE,bounds=bounds))
+        both = em.generate(self.db,DAY,DAY+timedelta(days=1),{"audio"},zone=ZONE)
+        self.assertIn("SECRET_BODY",em.render_event(both.events[0],zone=ZONE))
+
     def test_live_end_only_keeps_snapshot_and_tags_invalidate(self):
         t = activity.Tracker(self.store)
         t.mode = activity.ALL
@@ -183,6 +230,7 @@ class EventPage(unittest.TestCase):
 
     def setUp(self):
         self.store = demo(date.today())
+        self.enterContext(patch("windows.unlocked", return_value=True))
         self.host = SimpleNamespace(store=self.store, confirm=Mock(return_value=True))
         self.persist = Mock(return_value="")
         self.page = EventMemoryPage(self.host, self.persist)
@@ -240,6 +288,104 @@ class EventPage(unittest.TestCase):
         self.assertIn("已确认的标题", saved.body)
         self.assertEqual(len(saved.refs), 3)
         self.assertEqual({r.group for r in saved.refs}, {1, 2})
+
+    def test_refresh_keeps_exclusions_and_explicit_save_deduplicates(self):
+        p = self.page
+        p.generate_button.click()
+        p.events.setCurrentRow(1)
+        p.note.setPlainText("人工说明")
+        p.evidence.setCurrentRow(0)
+        p.exclude_button.click()
+        changed = tuple(p.groups[0].event.pieces)
+        p.generate_button.click()
+        self.assertEqual(tuple(p.groups[0].event.pieces), changed)
+        self.assertEqual(p.groups[0].note, "人工说明")
+        p.events.setCurrentRow(0)
+        p.save.click()
+        p.generate_button.click()
+        p.save.click()
+        d = date.today().isoformat()
+        self.assertEqual(len(refs.search(self.store.db, d, d)), 1)
+        p.auto.setChecked(True)
+        p.lock()
+        self.assertFalse(p.auto.isChecked())
+        self.assertFalse(p.refresh_timer.isActive())
+        self.assertFalse(p.report.toPlainText())
+
+    def test_saved_reference_cannot_escape_current_query_dates(self):
+        p = self.page
+        today = date.today()
+        earlier = today - timedelta(days=1)
+        a = datetime.combine(earlier, datetime.min.time()).astimezone()+timedelta(hours=10)
+        start = int(a.timestamp())
+        self.store.save("older-source", "OLDER_ONLY", start, start+60,
+                        int(a.utcoffset().total_seconds()/60))
+        events = em.generate(self.store.db, earlier, earlier,{"local"}).events
+        refs.save(self.store,em.SAVED+"historical snapshot","confirmed summary",
+                  datetime.combine(today,datetime.min.time()),events)
+        p.library_button.click()
+        p.library.first.setDate(QDate.currentDate())
+        p.library.last.setDate(QDate.currentDate())
+        p.library.search_button.click()
+        p.library.refs.setCurrentRow(0)
+        self.assertIn("超出当前查询日期",p.library.original.toPlainText())
+        self.assertNotIn("OLDER_ONLY",p.library.original.toPlainText())
+        self.assertEqual(p.library.note.toPlainText(),"confirmed summary")
+        p.library.first.setDate(QDate.currentDate().addDays(-1))
+        p.library.search_button.click()
+        p.library.refs.setCurrentRow(0)
+        self.assertIn("OLDER_ONLY",p.library.original.toPlainText())
+
+    def test_actual_session_probe_denies_real_read_even_without_callback(self):
+        p = self.page
+        with patch("windows.unlocked", return_value=False), patch.object(em, "generate") as generate:
+            p.generate()
+            self.assertFalse(generate.called)
+            self.assertIsNone(p.draft)
+        p.generate()
+        p.events.setCurrentRow(1)
+        with patch("windows.unlocked", return_value=False), patch.object(em,"original") as original:
+            p.evidence.setCurrentRow(0)
+            self.assertFalse(original.called)
+            self.assertFalse(p.report.toPlainText())
+
+    def test_opt_in_auto_suggestion_and_lock_before_queued_refresh(self):
+        from PySide6.QtTest import QTest
+        p = self.page
+        p.show()
+        self.addCleanup(p.hide)
+        before = self.store.db.total_changes
+        p.sources["notes"].setChecked(True)
+        QTest.qWait(300)
+        self.assertIsNone(p.draft)  # default no automatic reads
+        p.auto.setChecked(True)
+        QTest.qWait(400)
+        self.assertIsNotNone(p.draft)
+        self.assertEqual(before, self.store.db.total_changes)
+        p.sources["notes"].setChecked(False)
+        self.assertTrue(p.refresh_timer.isActive())
+        p.lock()
+        QTest.qWait(400)
+        self.assertIsNone(p.draft)
+        self.assertEqual(before, self.store.db.total_changes)
+
+    def test_revoke_source_clears_draft_and_denies_saved_original(self):
+        p = self.page
+        p.sources["notes"].setChecked(True)
+        p.generate_button.click()
+        p.events.setCurrentRow(0)
+        p.save.click()
+        p.sources["notes"].setChecked(False)
+        self.assertFalse(p.report.toPlainText())
+        p.library_button.click()
+        p.library.search_button.click()
+        self.assertFalse(p.library.note.toPlainText())
+        self.assertIsNone(p.library.result)
+        self.assertIn("未授权",p.library.notice.text())
+        self.assertIn("未授权",p.library.notes.item(0).text())
+        p.library.query.setText("核对一次断网重试")
+        p.library.search_button.click()
+        self.assertEqual(p.library.notes.count(), 0)
 
     def test_delete_during_confirm_rejects_stale_save(self):
         p = self.page

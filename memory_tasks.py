@@ -290,6 +290,54 @@ def create(store, kind, draft, day=None):
     return _write(store,task,"新建",None)
 
 
+def _report_draft(ref, quote):
+    # Only these types provide original action text to the report builder.
+    if ref.kind not in {"notes", "audio"} or ref.blocked:
+        raise ValueError("待办建议缺少可核对的原始来源。")
+    return clean(Draft(quote[:100], quote, refs=(ref,)))
+
+
+def _matching_report_task(db, draft):
+    """Match the initial confirmation, not the task's mutable current draft."""
+    if not _has(db):
+        return None
+    ref=draft.refs[0]
+    row=db.execute("""
+        SELECT n.id FROM memory_task_items t
+        JOIN memory_task_history h ON h.note_id=t.note_id AND h.seq=1
+        JOIN notes n ON n.id=t.note_id
+        WHERE t.kind='task' AND h.action='新建' AND h.state='open'
+        AND substr(n.title,1,?)=?
+        AND CASE WHEN json_valid(h.payload) THEN
+            json_extract(h.payload,'$.version')=1
+            AND json_extract(h.payload,'$.detail')=?
+            AND json_array_length(h.payload,'$.refs')=1
+            AND json_extract(h.payload,'$.refs[0][0]')=?
+            AND json_extract(h.payload,'$.refs[0][1]')=?
+            AND json_extract(h.payload,'$.refs[0][2]')=?
+        ELSE 0 END
+        ORDER BY n.day,n.stamp,n.id LIMIT 1
+        """, (len(PREFIX),PREFIX,draft.detail,ref.kind,hub.dump(list(ref.key)),ref.revision)).fetchone()
+    return load(db,row[0]) if row else None
+
+
+def report_task(db, ref, quote):
+    """Read-only lookup of an already confirmed report suggestion."""
+    draft=_report_draft(ref,quote)
+    _verify(db,draft.refs)
+    return _matching_report_task(db,draft)
+
+
+def create_report_task(store, ref, quote):
+    """Confirm an authorized report suggestion, reusing an exact prior task."""
+    day=date.today().isoformat()
+    draft=_report_draft(ref,quote)
+    _verify(store.db,draft.refs)
+    task=Task(str(uuid.uuid4()),day,"task","open",1,draft)
+    result=_write(store,task,"新建",None,dedupe_report=True)
+    return result,isinstance(result,Task)
+
+
 def revise(store, uid, expected, draft):
     old=_current(store.db,uid,expected)
     draft=clean(draft)
@@ -317,7 +365,7 @@ def _current(db, uid, expected):
     return v.task
 
 
-def _write(store,task,action,old):
+def _write(store,task,action,old,*,dedupe_report=False):
     db=store.db
     if db.in_transaction:
         raise ValueError("本机事务尚未结束，请稍后重试。")
@@ -336,6 +384,11 @@ def _write(store,task,action,old):
     blob=_pack(task.draft)
     db.execute("BEGIN IMMEDIATE")
     try:
+        # Re-check under the same write transaction as the insertion, without
+        # writing a duplicate index or copying any extra source text to disk.
+        if dedupe_report and (existing := _matching_report_task(db,task.draft)):
+            db.rollback()
+            return existing
         _ensure(db)
         if old:
             db.execute("UPDATE notes SET title=?,body=? WHERE id=?",(row[3],row[4],uid))

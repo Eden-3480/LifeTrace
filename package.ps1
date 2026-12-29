@@ -17,6 +17,7 @@ function Test-ReleaseProgram([string]$path) {
     if ($proc.ExitCode -ne 0) { throw "Package self-test failed ($($proc.ExitCode))" }
 }
 Test-ReleaseProgram $exe
+Test-ReleaseProgram "$PSScriptRoot\dist\LifeTrace-MCP.exe"
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:Microsoft.CSharp.dll /reference:System.Windows.Forms.dll "/resource:$exe,LifeTrace.exe" "/out:$setup" "packaging\Setup.cs" "build\AssemblyInfo.cs"
 if ($LASTEXITCODE) { throw "Installer build failed" }
 Test-ReleaseProgram $setup

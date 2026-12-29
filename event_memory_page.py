@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 import sqlite3
 
-from PySide6.QtCore import QDate, QSignalBlocker, Qt
+from PySide6.QtCore import QDate, QSignalBlocker, QTimer, Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDateEdit, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QPlainTextEdit, QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 import event_memory as engine
 import event_sources
+import windows
 from event_library import EventLibrary
 
 
@@ -60,7 +61,12 @@ class EventMemoryPage(QWidget):
         self.range.addItem("当日", 1)
         self.range.addItem("近七日（含截止日）", 7)
         self.demo = QCheckBox("示例")
-        self.generate_button = QPushButton("生成事件草稿")
+        self.generate_button = QPushButton("生成／刷新事件建议")
+        self.auto = QCheckBox("范围变化时自动建议")
+        self.auto.setToolTip("本次会话可关闭，只进行本地读取，不自动保存。")
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.setInterval(250)
         self.generate_button.setObjectName("primary")
         self.library_button = QPushButton("已存事件")
         toolbar.addWidget(text("截至"))
@@ -76,9 +82,10 @@ class EventMemoryPage(QWidget):
         for key, label in engine.SOURCES.items():
             box = QCheckBox(label)
             box.setChecked(key in engine.DEFAULT)
-            box.toggled.connect(self.reset)
+            box.toggled.connect(self.scope_changed)
             self.sources[key] = box
             filters.addWidget(box)
+        filters.addWidget(self.auto)
         filters.addStretch()
         layout.addLayout(filters)
 
@@ -123,8 +130,9 @@ class EventMemoryPage(QWidget):
         self.merge_button = QPushButton("与上一组合并")
         self.split_button = QPushButton("从所选依据拆分")
         self.ignore_button = QPushButton("忽略本组")
+        self.exclude_button = QPushButton("排除所选依据")
         self.save = QPushButton("确认并保存笔记")
-        for button in (self.merge_button, self.split_button, self.ignore_button):
+        for button in (self.merge_button, self.split_button, self.ignore_button, self.exclude_button):
             actions.addWidget(button)
         actions.addStretch()
         actions.addWidget(self.save)
@@ -132,8 +140,8 @@ class EventMemoryPage(QWidget):
         self.notice = text("")
         self.notice.setObjectName("hint")
         layout.addWidget(self.notice)
-        self.end.dateChanged.connect(self.reset)
-        self.range.currentIndexChanged.connect(self.reset)
+        self.end.dateChanged.connect(self.scope_changed)
+        self.range.currentIndexChanged.connect(self.scope_changed)
         self.demo.toggled.connect(self.toggle_demo)
         self.generate_button.clicked.connect(self.generate)
         self.events.currentRowChanged.connect(self.show_group)
@@ -143,8 +151,12 @@ class EventMemoryPage(QWidget):
         self.merge_button.clicked.connect(self.merge_group)
         self.split_button.clicked.connect(self.split_group)
         self.ignore_button.clicked.connect(self.ignore_group)
+        self.exclude_button.clicked.connect(self.exclude_source)
+        self.auto.toggled.connect(self.on_auto)
+        self.refresh_timer.timeout.connect(self.auto_generate)
         self.save.clicked.connect(self.keep)
-        self.library = EventLibrary(lambda: self.host.store.db, lambda: not self.demo.isChecked(), self)
+        self.library = EventLibrary(lambda: self.host.store.db, lambda: not self.demo.isChecked() and self.session_allowed(), self,
+                                    source_allowed=lambda kind: self.sources[kind].isChecked())
         self.library_button.clicked.connect(self.open_library)
         self.reset()
 
@@ -152,6 +164,40 @@ class EventMemoryPage(QWidget):
         super().showEvent(event)
         self.end.setMaximumDate(QDate.currentDate())
         self.reload()
+
+    def hideEvent(self, event):
+        self.refresh_timer.stop()
+        super().hideEvent(event)
+
+    def on_auto(self, enabled):
+        self.refresh_timer.stop()
+        if enabled:
+            self.refresh_timer.start()
+
+    def auto_generate(self):
+        if self.auto.isChecked() and self.isVisible():
+            self.generate()
+
+    def scope_changed(self, *_):
+        # Clear old sensitive views before any new selection is read.
+        self.reset()
+        if self.auto.isChecked():
+            self.refresh_timer.start()
+
+    def session_allowed(self):
+        # Isolated demo contains no personal data; every real lookup checks Windows.
+        if self.demo.isChecked():
+            return True
+        try:
+            return windows.unlocked() and not getattr(self.host, "blocked", False)
+        except OSError:
+            return False
+
+    def require_session(self):
+        if self.session_allowed():
+            return True
+        self.lock()
+        return False
 
     def db(self):
         return (self.example or self.host.store).db
@@ -167,12 +213,13 @@ class EventMemoryPage(QWidget):
         return [g for g in self.groups if not g.ignored]
 
     def open_library(self):
-        if self.demo.isChecked():
+        if self.demo.isChecked() or not self.require_session():
             return
         self.library.clear()
         self.library.open()
 
     def reset(self, *_, preserve_library=False):
+        self.refresh_timer.stop()
         if not preserve_library:
             self.library.lock()
         self.library_button.setEnabled(not self.demo.isChecked())
@@ -188,10 +235,11 @@ class EventMemoryPage(QWidget):
         with QSignalBlocker(self.events):
             self.events.clear()
         self.show_group()
-        self.notice.setText("只在点击生成时读取所选来源；不联网，不接入模型。"
+        self.notice.setText("点击生成或明确开启自动建议后读取所选来源；不联网，不接入模型。"
                             "录音和笔记需单独勾选，健康与账单不纳入。")
 
     def lock(self):
+        self.auto.setChecked(False)
         self.reset()
         with QSignalBlocker(self.demo):
             self.demo.setChecked(False)
@@ -201,6 +249,7 @@ class EventMemoryPage(QWidget):
                 box.setChecked(key in engine.DEFAULT)
 
     def toggle_demo(self, enabled):
+        self.auto.setChecked(False)
         self.reset()
         for key, box in self.sources.items():
             with QSignalBlocker(box):
@@ -209,26 +258,41 @@ class EventMemoryPage(QWidget):
             self.generate()
 
     def generate(self):
+        if not self.require_session():
+            return
         picked = {k for k, box in self.sources.items() if box.isChecked()}
         if not picked:
             self.notice.setText("请至少选择一种来源。")
             return
+        self.refresh_timer.stop()
         generation = self.generation
-        if self.edited and not self.host.confirm("重新生成事件草稿", "本次整理和用户说明将被替换。继续吗？"):
-            return
-        if generation != self.generation:
-            return
         last = self.end.date().toPython()
         first = last - timedelta(days=self.range.currentData() - 1)
-        self.reset()
         try:
-            if self.demo.isChecked():
+            if self.demo.isChecked() and self.example is None:
                 self.example = demo(last)
-            self.draft = engine.generate(self.db(), first, last, picked)
+            fresh = engine.generate(self.db(), first, last, picked)
+            if fresh == self.draft:
+                self.version = self.db().total_changes
+                self.notice.setText("已刷新，无来源变化；保留人工调整。")
+                return
+            if self.edited and not self.host.confirm("重新生成事件草稿", "来源已变化，重新整理将替换人工调整和说明。继续吗？"):
+                if generation == self.generation:
+                    engine.revalidate(self.db(), self._refs(self.groups))
+                return
+            if generation != self.generation or not self.require_session():
+                return
+            engine.revalidate(self.db(), [p.ref for e in fresh.events for p in e.pieces])
+            self.draft = fresh
+            self.edited = False
+            self.saved = None
+            self.generation += 1
         except engine.GenerationLimit as exc:
+            self.reset()
             self.notice.setText(str(exc))
             return
         except (sqlite3.Error, ValueError, OverflowError, KeyError, OSError):
+            self.reset()
             self.notice.setText("无法生成：日期无效或来源无法读取。请检查日期与来源后重试。")
             return
         self.groups = [ReviewedGroup(e) for e in self.draft.events]
@@ -299,6 +363,7 @@ class EventMemoryPage(QWidget):
         self.merge_button.setEnabled(bool(enabled and prev and not prev.ignored and
                                           prev.event.day == group.event.day))
         self.split_button.setEnabled(bool(enabled and self.evidence.currentRow() > 0))
+        self.exclude_button.setEnabled(bool(enabled and self.evidence.currentRow() >= 0))
         self.save.setEnabled(bool(self.draft and not self.example and (enabled if group else self._active())))
 
     def edit_group(self, *_):
@@ -313,17 +378,25 @@ class EventMemoryPage(QWidget):
             self.report.setPlainText(self._body(group))
 
     def show_source(self, index):
+        if not self.require_session():
+            return
         group = self._chosen()
         self.refresh_controls()
         if not group or not 0 <= index < len(group.event.pieces):
             return
+        ref = group.event.pieces[index].ref
+        if not self.sources[ref.kind].isChecked():
+            self.stale()
+            return
         try:
-            body = engine.original(self.db(), group.event.pieces[index].ref)
+            bounds = (engine._boundary(self.draft.first, None), engine._boundary(self.draft.last + engine.DAY, None))
+            body = engine.original(self.db(), ref, bounds=bounds)
         except (sqlite3.Error, ValueError, OverflowError, KeyError, OSError):
             self.stale()
             return
-        self.original.setPlainText(body)
-        self.tabs.setCurrentIndex(1)
+        if self.require_session():
+            self.original.setPlainText(body)
+            self.tabs.setCurrentIndex(1)
 
     def changed(self, row):
         self.generation += 1
@@ -363,6 +436,20 @@ class EventMemoryPage(QWidget):
             group.ignored = not group.ignored
             self.changed(self.events.currentRow())
 
+    def exclude_source(self):
+        group = self._chosen()
+        index = self.evidence.currentRow()
+        if not group or group.ignored or not 0 <= index < len(group.event.pieces):
+            return
+        pieces = tuple(p for i, p in enumerate(group.event.pieces) if i != index)
+        row = self.events.currentRow()
+        if not pieces:
+            self.groups.pop(row - 1)
+            self.changed(max(0, row - 1))
+        else:
+            group.event = engine.Event(group.event.day, pieces)
+            self.changed(row)
+
     def stale(self):
         self.reset(preserve_library=True)
         self.notice.setText("有来源记录已变更、删除或无法读取。草稿已清除，请重新生成。")
@@ -371,7 +458,7 @@ class EventMemoryPage(QWidget):
         # Reload is validation, never generation. Ignore harmless tracker extensions.
         if self.library.isVisible():
             self.library.validate()
-        if not self.draft:
+        if not self.draft or not self.require_session():
             return
         try:
             version = self.db().total_changes
@@ -382,6 +469,8 @@ class EventMemoryPage(QWidget):
             self.stale()
 
     def keep(self):
+        if not self.require_session():
+            return
         group = self._chosen()
         if not self.draft or self.example or group and group.ignored:
             return
@@ -403,7 +492,10 @@ class EventMemoryPage(QWidget):
         generation = self.generation
         if not self.host.confirm("保存事件草稿", "将预览、用户说明和原始记录引用保存为本机独立笔记？只保存快照和本机索引，不复制录音原件。"):
             return
-        if generation != self.generation or self._chosen() is not group or self._body(group) != body:
+        if generation != self.generation or not self.require_session() or self._chosen() is not group or self._body(group) != body:
+            return
+        if any(not self.sources[r.kind].isChecked() for r in self._refs(groups)):
+            self.stale()
             return
         try:
             engine.revalidate(self.db(), self._refs(groups))

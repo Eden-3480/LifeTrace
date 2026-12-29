@@ -180,6 +180,7 @@ class Vault(Store):
             schema = self.db.execute("PRAGMA schema_version").fetchone()[0]
             memory.initialize(self.db)
             hub.init(self.db)
+            self._upgrade_entity_review()
             if self.db.execute("PRAGMA schema_version").fetchone()[0] != schema:
                 self.checkpoint = -1
         except (sqlite3.Error, ValueError, RecursionError) as exc:
