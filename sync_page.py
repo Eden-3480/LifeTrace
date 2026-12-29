@@ -9,7 +9,7 @@ from PySide6.QtCore import QIODevice, QSaveFile, Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame, QCheckBox, QDialog,
                                QDialogButtonBox, QFileDialog, QMessageBox, QHBoxLayout, QLabel, QLineEdit,
-                               QPlainTextEdit, QScrollArea, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QScrollArea, QPushButton, QVBoxLayout, QWidget)
 from sync_server import REASONS, SyncCore, Listener, addresses
 from collection import VERSION
 
@@ -57,6 +57,7 @@ class SyncPage(QWidget):
         self.fill = fill
         self.table = table
         self.status_dialog = None
+        self.receipt_dialog = None
         self.report_dialog = None
         self.ids = []
         self.copied = None
@@ -282,6 +283,8 @@ class SyncPage(QWidget):
         except (OSError, ValueError):
             self.audio.setChecked(False)
             QMessageBox.warning(self,"无法接收录音","请检查本机加密库目录及可用空间。")
+        if not self.core.media.enabled:
+            self.core.clear_recording_checks()
         self.media_state.setText("仅限 WAV / M4A，单个 32 MiB" if self.core.media.enabled else "")
 
     def cleanup(self):
@@ -459,6 +462,60 @@ class SyncPage(QWidget):
         return [(diagnostics.RECEIPT_SOURCES[name], self.device_state(row), self.windows_state(row))
                 for name, row in self.core.source_status(key).items()]
 
+    def recording_rows(self, key):
+        rows = []
+        for entry in self.core.recording_status(key):
+            state,advice = diagnostics.RECORDING_STATES[entry["state"]]
+            if entry["offset"] is not None:
+                state += f' · {entry["offset"]}/{entry["size"]} 字节'
+            waiting = "端侧待传 / 待确认" if entry["awaiting"] else "端侧未声明待确认"
+            rows.append((entry["title"]+"\n摘要 "+entry["fingerprint"],state,waiting,advice))
+        if not rows:
+            rows.append(("未知", "未上报、旧端、已过期或未开放接收", "未知", "在已配对设备选择待传项并确认查询"))
+        return rows
+
+    def show_recording_status(self, key):
+        if key not in self.core.devices or self.receipt_dialog is not None:
+            return
+        owner = self.core.devices[key]["owner"]
+        dialog = QDialog(self)
+        self.receipt_dialog = dialog
+        dialog.setWindowTitle("逐条录音收件 · 当前配对")
+        dialog.resize(750, 495)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("只显示端侧明确同意核对的待传录音（10 分钟有效）。核对时状态不代表持续在线；"
+                      "未收到最终确认的录音仍留在设备待传列表。原件不自动删除、改动或上传。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        receipt = self.table(["设备已选录音", "Windows 核对时状态", "端侧上报", "操作建议"])
+        receipt.setAccessibleName("逐条录音收件核对")
+        receipt.verticalHeader().setDefaultSectionSize(72)
+        receipt.setWordWrap(True)
+        layout.addWidget(receipt)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        timer = QTimer(dialog)
+        previous = None
+        def update():
+            nonlocal previous
+            if self.core.devices.get(key, {}).get("owner") != owner:
+                dialog.reject()
+                return
+            rows = self.recording_rows(key)
+            if rows != previous:
+                self.fill(receipt, rows)
+                previous = rows
+        timer.timeout.connect(update)
+        timer.start(1000)
+        update()
+        try:
+            dialog.exec()
+        finally:
+            timer.stop()
+            self.receipt_dialog = None
+            dialog.deleteLater()
+
     def show_device_history(self):
         key = self.selected_device()
         if key not in self.core.devices or self.status_dialog is not None:
@@ -477,6 +534,9 @@ class SyncPage(QWidget):
         view.setAccessibleName("逐来源设备主动自检和 Windows 接收结果")
         view.verticalHeader().setDefaultSectionSize(46)
         layout.addWidget(view, 2)
+        receipt_button = QPushButton("逐条录音收件", dialog)
+        receipt_button.clicked.connect(lambda: self.show_recording_status(key))
+        layout.addWidget(receipt_button)
         history = QPlainTextEdit(dialog)
         history.setReadOnly(True)
         history.setAccessibleName("旧版与本机接收历史")
@@ -571,7 +631,7 @@ class SyncPage(QWidget):
 
     def stop(self):
         self.timer.stop()
-        for dialog in (self.status_dialog, self.report_dialog):
+        for dialog in (self.receipt_dialog, self.status_dialog, self.report_dialog):
             if dialog is not None:
                 dialog.reject()
         self.audio.setChecked(False)

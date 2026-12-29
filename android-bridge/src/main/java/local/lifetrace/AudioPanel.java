@@ -23,8 +23,9 @@ public final class AudioPanel {
     private int pendingCount, confirmed,total;
     private volatile File watchFile;
     private final boolean watch;
-    private Button discover, forget, batch, selfCheck;
+    private Button discover, forget, batch, selfCheck, receiptCheck;
     private AlertDialog confirmation;
+    private Runnable receiptExpiry;
     private Runnable pairingChanged=()->{};
 
     public AudioPanel(Activity host,LinearLayout box,boolean watch) {
@@ -44,6 +45,7 @@ public final class AudioPanel {
         backlog.setText("待传录音：检查中");
         box.addView(backlog);
         retry=button(box,"继续待传录音",this::retryPending);
+        receiptCheck=button(box,"逐条核对电脑收件",this::offerReceipts);
         discard=button(box,"清空录音待传列表",this::discardPending);
         stop=button(box,"停止本次发送",() -> {
             cancelled=true;
@@ -73,6 +75,8 @@ public final class AudioPanel {
         active=false;
         if (busy) paused=true;
         if (confirmation!=null) confirmation.dismiss();
+        clearReceiptExpiry();
+        status.setText("离开前台，收件结果未知；请重新核对。");
     }
 
     public void refreshQueue() {
@@ -108,6 +112,8 @@ public final class AudioPanel {
         send.setEnabled(!running && (!watch || watchFile!=null));
         retry.setVisibility(pendingCount>0 ? android.view.View.VISIBLE : android.view.View.GONE);
         retry.setEnabled(!running && pendingCount>0);
+        receiptCheck.setVisibility(pendingCount>0 ? android.view.View.VISIBLE : android.view.View.GONE);
+        receiptCheck.setEnabled(!running && pendingCount>0);
         discard.setVisibility(pendingCount!=0 ? android.view.View.VISIBLE : android.view.View.GONE);
         discard.setEnabled(!running && pendingCount!=0);
         stop.setEnabled(running && total>0);
@@ -125,10 +131,15 @@ public final class AudioPanel {
         if (!active || cancelled || paused || Thread.currentThread().isInterrupted())
             throw new InterruptedException();
     }
+    private void clearReceiptExpiry() {
+        if (receiptExpiry!=null) status.removeCallbacks(receiptExpiry);
+        receiptExpiry=null;
+    }
     interface Job { String run(SyncStore db) throws Exception; }
     private void run(Job job) { run(job,0); }
     private void run(Job job,int sending) {
         if (busy || !active || !alive()) return;
+        clearReceiptExpiry();
         cancelled=paused=false;
         confirmed=0;
         total=sending;
@@ -171,7 +182,15 @@ public final class AudioPanel {
                 if (!alive()) return;
                 busy=false;
                 showBacklog(remaining);
-                status.setText(message);
+                status.setText(active && !paused ? message : "离开前台，收件结果未知；请重新核对。");
+                if (active && !paused && message.startsWith("逐条核对（")) {
+                    receiptExpiry=()->{
+                        if (active && status.getText().toString().equals(message))
+                            status.setText("收件状态未知：本次核对已过期，请重新核对。");
+                        receiptExpiry=null;
+                    };
+                    status.postDelayed(receiptExpiry,600000);
+                }
             });
         });
     }
@@ -402,6 +421,79 @@ public final class AudioPanel {
             showPreview(endpoint,token,old,new ArrayList<>(unique.values()),notice);
             return "请核对接收电脑、大小和开始时间";
         });
+    }
+
+    private void offerReceipts() {
+        run(db->{
+            AudioQueue pending=db.audioQueue();
+            String endpoint=db.endpoint();
+            if (pending==null || pending.entries.isEmpty() || endpoint==null) return "无已配对的待传录音";
+            String token=db.token(endpoint);
+            if (!pending.binding.equals(AudioQueue.binding(endpoint,token))) return "配对变更，旧待传状态未知";
+            List<AudioQueue.Entry> entries=new ArrayList<>();
+            for (AudioQueue.Entry entry:pending.entries) if (entry.watch==watch) entries.add(entry);
+            if (entries.isEmpty()) return "无待核对录音";
+            host.runOnUiThread(()->{
+                if (!active || paused || cancelled || !alive()) return;
+                if (confirmation!=null) confirmation.dismiss();
+                String[] names=entries.stream().map(x->x.title+" · "+x.size+" 字节").toArray(String[]::new);
+                boolean[] selected=new boolean[names.length];
+                AlertDialog dialog=new AlertDialog.Builder(host).setTitle("核对所选待传文件：仅发送摘要、文件名、大小、开始时间及待传状态")
+                    .setMultiChoiceItems(names,selected,(d,i,checked)->selected[i]=checked)
+                    .setNegativeButton("取消",null).setPositiveButton("同意查询",(d,w)->{
+                        if (!active || paused || cancelled || busy || !alive()) return;
+                        List<AudioQueue.Entry> chosen=new ArrayList<>();
+                        for (int i=0;i<selected.length;i++) if (selected[i]) chosen.add(entries.get(i));
+                        if (chosen.isEmpty()) {status.setText("未选择录音，无查询");return;}
+                        run(store->queryReceipts(store,endpoint,token,pending,chosen));
+                    }).show();
+                confirmation=dialog;
+                dialog.setOnDismissListener(d->{if (confirmation==dialog) confirmation=null;});
+                dialog.getListView().setContentDescription("仅发送已选录音的摘要、文件名、大小、开始时间与待传状态；不发送录音正文或修改列表");
+            });
+            return "查询经同意仅发送所选录音的摘要、文件名、大小、开始时间与待传状态；不上传原件、不删除队列。";
+        });
+    }
+
+    private String queryReceipts(SyncStore db,String endpoint,String token,AudioQueue snapshot,
+                                 List<AudioQueue.Entry> entries) throws Exception {
+        Transport.Guard guard=()->{
+            check();
+            if (!db.samePair(endpoint,token)) throw new InterruptedException();
+            AudioQueue current=db.audioQueue();
+            if (current==null || !current.encode().equals(snapshot.encode())) throw new InterruptedException();
+        };
+        guard.check();
+        Transport server=new Transport(endpoint);
+        String capability;
+        try { capability=server.status(token); }
+        catch (IOException e) { return "收件状态未知：电脑离线、配对失效或安全连接异常；原件与待传列表保留。"; }
+        guard.check();
+        if (!MediaUpload.receiptSupported(capability))
+            return "旧版电脑不支持逐条核对，收件状态未知。可在电脑查原件并继续待传。";
+        StringBuilder report=new StringBuilder("逐条核对（本次结果并非持续在线证明；原件和待传列表保留）\n");
+        for (AudioQueue.Entry item:entries) {
+            guard.check();
+            MediaUpload.Receipt result=new MediaUpload.Receipt("unknown",-1);
+            boolean changed=false;
+            try {
+                MediaUpload current=new MediaUpload(source(item.locator),p->check());
+                if (item.matches(current)) result=MediaUpload.receipt(server,token,capability,item.digest,item.size,item.title,item.stamp,true,guard);
+                else changed=true;
+            } catch (Transport.Failure e) {
+                if (e.status==401) return "配对已撤销，收件状态未知；保留本机原件，核对配对。";
+            } catch (IOException | SecurityException | IllegalArgumentException e) { changed=true; }
+            String hint=switch(result.state()) {
+                case "missing" -> "缺少分片；继续待传";
+                case "partial" -> "分片 "+result.offset()+"/"+item.size+" 字节；继续待传以校验";
+                case "received" -> "电脑已完整校验；端侧仍待确认，请继续待传核对最终确认";
+                case "conflict" -> "冲突；保留原件及队列，核对日期、大小和原配对，不强行覆盖";
+                default -> changed?"未知：核对本机文件、授权和网络":"未知：检查电脑接收、存储、保留期及版本";
+            };
+            report.append(item.title).append(" · ").append(item.digest.substring(0,12)).append("：").append(hint).append('\n');
+        }
+        guard.check();
+        return report.toString();
     }
 
     private void retryPending() {
