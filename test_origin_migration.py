@@ -140,6 +140,29 @@ class OriginMigration(unittest.TestCase):
         self.assert_task(third.db,0,True)
         self.assert_task(third.db,1,True)
 
+    def test_partial_selection_from_same_authenticated_v2_archive(self):
+        # Unlike a separately created partial point, all origin dependencies
+        # are physically present here but can be explicitly left unselected.
+        archive.backup(self.fixture.a,self.disk,PASSWORD,include_audio=True,memory_options=FULL)
+        for i,options in enumerate((FULL-{"projects"},FULL-{"segments"},FULL-{"tasks"})):
+            with self.subTest(options=options):
+                target=self.vault(f"selected-{i}")
+                plan=archive.preview(target,self.disk,PASSWORD,True,memory_options=options)
+                self.assertTrue(plan.ready)
+                archive.backup(target,self.disk,PASSWORD,restore=True,include_audio=True,
+                               memory_options=options,confirmed=plan)
+                if "tasks" in options:
+                    self.assert_task(target.db,0,True)
+                else:
+                    self.assertIsNone(tasks.load(target.db,self.task[0].uid).task)
+                all_plan=archive.preview(target,self.disk,PASSWORD,True,memory_options=FULL)
+                self.assertTrue(all_plan.ready)
+                archive.backup(target,self.disk,PASSWORD,restore=True,include_audio=True,
+                               memory_options=FULL,confirmed=all_plan)
+                self.assert_task(target.db,0,"tasks" in options)
+                self.assertEqual(archive.backup(target,self.disk,PASSWORD,restore=True,include_audio=True,
+                                               memory_options=FULL)[0],0)
+
     def test_revoke_reconfirm_cannot_rebind_prior_task(self):
         f=self.fixture
         self.assertTrue(relations.disassociate(f.a,self.projects[0],self.refs[0]))
