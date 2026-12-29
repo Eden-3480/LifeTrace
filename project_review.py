@@ -445,6 +445,24 @@ def task_version(db,scope,project_id,row,*,history=False,text=False):
     return change
 
 
+def _metric_permissions(sources):
+    computer=bool({"local","archive"}.intersection(sources))
+    phone="phone" in sources
+    return dict(zip(STAT_NAMES,(computer,phone,computer and phone,computer and phone,"audio" in sources)))
+
+
+def _evidence_present(rows,lo,hi):
+    return any(r.category in {"evidence","segment"} and (lo<=r.start<hi if r.start==r.end else r.start<hi and r.end>lo) for r in rows)
+
+
+def _metric_status(sources,found):
+    return {k:("verified" if found else "no_evidence") if permitted else "not_granted" for k,permitted in _metric_permissions(sources).items()}
+
+
+def _masked_metrics(values,status):
+    return {k:(n if status[k]=="verified" else None) for k,n in values.items()}
+
+
 @dataclass(frozen=True)
 class Comparison:
     base: Result
@@ -460,9 +478,20 @@ class Comparison:
         states={w["history"] for w in self.weeks}
         return "unknown" if "unknown" in states else "verified" if "verified" in states else "not_granted"
     @property
-    def days(self): return self.base.days
+    def day_metric_status(self):
+        scope=self.base.scope
+        return {d:_metric_status(scope.sources,_evidence_present(self.base.rows,*scope.boundaries(date.fromisoformat(d)))) for d in self.base.days}
     @property
-    def totals(self): return self.base.totals
+    def days(self):
+        statuses=self.day_metric_status
+        return {d:_masked_metrics(values,statuses[d]) for d,values in self.base.days.items()}
+    @property
+    def metric_status(self):
+        # Never turn an unverified week into a zero contribution to the full total.
+        return {k:("not_granted" if any(w["metric_status"][k]=="not_granted" for w in self.weeks) else
+                   "verified" if all(w["metric_status"][k]=="verified" for w in self.weeks) else "no_evidence") for k in STAT_NAMES}
+    @property
+    def totals(self): return _masked_metrics(self.base.totals,self.metric_status)
     @property
     def version(self): return _version(self.base.version,self.weeks,tuple((r.key,r.proof) for r in self.rows))
 
@@ -481,7 +510,8 @@ def compare(db,scope,project_id,*,history=False,text=False):
         first=scope.first+timedelta(days=7*week);last=first+timedelta(days=6)
         lo=scope.boundaries(first)[0];hi=scope.boundaries(last)[1]
         totals={k:sum(base.days[(first+timedelta(days=i)).isoformat()][k] for i in range(7)) for k in STAT_NAMES}
-        found=any(r.category in {"evidence","segment"} and (lo<=r.start<hi if r.start==r.end else r.start<hi and r.end>lo) for r in base.rows)
+        found=_evidence_present(base.rows,lo,hi)
+        metric_status=_metric_status(scope.sources,found)
         hrows=list(_history(db,scope,selected,{},(lo,hi))) if history and "notes" in scope.sources else []
         if len(rows)+len(hrows)>MAX_ROWS:raise ValueError("双周历史超过查询上限。")
         unknown=not history or "notes" not in scope.sources or any(r.category=="history_unknown" or any(k in {"start_state","end_state"} and v=="unknown" for k,v in r.details) for r in hrows)
@@ -494,7 +524,7 @@ def compare(db,scope,project_id,*,history=False,text=False):
         counts["decision_changes"]=sum(r.category=="change" and dict(r.details).get("state") in {"active","superseded"} and dict(r.details).get("action")!="新建" for r in hrows)
         state="not_granted" if not history or "notes" not in scope.sources else "unknown" if unknown else "verified"
         weeks.append(dict(first=first.isoformat(),last=last.isoformat(),evidence="verified" if found else "no_evidence",history=state,
-                          totals=totals if found else {k:None for k in totals},counts=counts if not unknown else {k:None for k in counts}))
+                          totals=_masked_metrics(totals,metric_status),metric_status=metric_status,counts=counts if not unknown else {k:None for k in counts}))
         for r in hrows:
             rows.append(Row(("week",week,*r.key),r.category,r.source,r.start,r.end,r.title,r.excerpt,r.clipped,r.details+(("week",week+1),),_version(r.proof,week),r.clip,r.support))
     return Comparison(base,tuple(weeks),tuple(rows))

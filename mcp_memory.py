@@ -200,7 +200,7 @@ class Session:
         self.check()
         payload=dict(project=project_review.public_text(result.label),history=result.history_status,source_count=result.source_count,
                     count=len(result.rows),records=records,next_cursor=next_,totals=result.totals,days=result.days)
-        if comparison:payload["weeks"]=result.weeks
+        if comparison:payload.update(weeks=result.weeks,metric_status=result.metric_status,day_metric_status=result.day_metric_status)
         return payload
 
     def _project_source(self,state):

@@ -169,14 +169,14 @@ class ProjectReviewDialog(QDialog):
                 return
             r=self.result
             history=STATE.get(r.history_status,r.history_status)
-            totals=" · ".join(f"{METRIC[k]} {n/60:g} 分" for k,n in r.totals.items())
-            days="\n".join(f"{d} 前台并集 {x['combined_seconds']/60:g} 分" for d,x in r.days.items())
+            totals=" · ".join(f"{METRIC[k]} {n/60:g} 分" if n is not None else f"{METRIC[k]} 未知" for k,n in r.totals.items())
+            days="\n".join(f"{d} 前台并集 {x['combined_seconds']/60:g} 分" if x["combined_seconds"] is not None else f"{d} 前台并集 未知" for d,x in r.days.items())
             self.summary.setPlainText(f"{r.label} · {r.source_count} 个独立原件 · 任务历史：{history}\n{totals}\n{days}")
             if isinstance(r,service.Comparison):
                 counts={"new":"新增","completed":"曾完成","final_completed":"最终完成","reopened":"重开","still_open":"仍未完成","decisions_new":"新增决定","decisions_superseded":"被取代","decision_changes":"决定变更"}
                 lines=[]
                 for w in r.weeks:
-                    m=" · ".join(f"{METRIC[k]} {n/60:g} 分" if n is not None else f"{METRIC[k]} 未知" for k,n in w["totals"].items())
+                    m=" · ".join(f"{METRIC[k]} {n/60:g} 分" if n is not None else f"{METRIC[k]} {'未授权' if w['metric_status'][k]=='not_granted' else '未知（无证据）'}" for k,n in w["totals"].items())
                     c=" · ".join(f"{counts[k]} {n if n is not None else '未知'}" for k,n in w["counts"].items())
                     lines.append(f"{w['first']} — {w['last']} · {STATE.get(w['history'],w['history'])}\n{m}\n{c}")
                 self.summary.setPlainText(r.label+"\n"+"\n".join(lines))

@@ -63,8 +63,9 @@ class Questions(unittest.TestCase):
                     self.assertIsNone(a['totals']['combined_seconds']);self.assertEqual(b['totals']['combined_seconds'],0)
                     self.assertIn('另一项目秘密',rendered)
                 elif variant==7:
-                    self.assertEqual((a['totals']['combined_seconds'],b['totals']['combined_seconds']),(600,300))
-                    self.assertEqual(r.totals['audio_seconds'],0)
+                    self.assertEqual((a['totals']['computer_seconds'],b['totals']['computer_seconds']),(600,300))
+                    self.assertEqual((a['totals']['combined_seconds'],b['totals']['combined_seconds']),(None,None))
+                    self.assertIsNone(r.totals['audio_seconds'])
                 else:
                     self.assertEqual((a['totals']['combined_seconds'],b['totals']['combined_seconds']),(600,600))
                     self.assertEqual((a['totals']['overlap_seconds'],b['totals']['overlap_seconds']),(0,300))
@@ -138,6 +139,42 @@ class ActualWorkflow(unittest.TestCase):
         with self.assertRaisesRegex(mcp_memory.Denied,'STALE_SOURCE'):self.session.run('get_source',{'ref':ref})
         audio.save(self.s,src,(trans.segments[0],audio.Segment(615000,619000,'改稿',True),trans.segments[2]),expected=trans.revision)
         self.assertEqual(links.export_rows(self.db),())
+
+    def test_metric_permissions_and_evidence_known_zero(self):
+        for kinds in ({"notes"},{"phone"},{"local","notes"},{"local","phone","notes","audio"}):
+            with self.subTest(sources=kinds):
+                scope=trend.Scope(self.scope.first,self.scope.last,frozenset(kinds),ZONE)
+                r=service.compare(self.db,scope,self.x.node)
+                session=mcp_memory.Session(self.db,scope.first.isoformat(),scope.last.isoformat(),sorted(scope.sources),zone=ZONE,project=self.x.node,comparison=True,unlocked=lambda:True)
+                wire=session.run("get_project_comparison",args(scope))
+                self.assertEqual(wire["totals"],r.totals);self.assertEqual(wire["metric_status"],r.metric_status)
+                self.assertEqual(wire["days"],r.days);self.assertEqual(wire["day_metric_status"],r.day_metric_status)
+                self.assertEqual(wire["weeks"],r.weeks)
+                second=r.weeks[1]
+                if kinds=={"notes"}:
+                    self.assertEqual(second["evidence"],"verified")
+                    self.assertTrue(all(v is None for v in second["totals"].values()))
+                    self.assertTrue(all(v=="not_granted" for v in second["metric_status"].values()))
+                    self.assertTrue(all(v is None for v in r.totals.values()))
+                elif kinds=={"phone"}:
+                    self.assertEqual(second["totals"]["phone_seconds"],600)
+                    self.assertEqual(second["metric_status"]["phone_seconds"],"verified")
+                    self.assertIsNone(second["totals"]["combined_seconds"])
+                    self.assertIsNone(second["totals"]["overlap_seconds"])
+                    self.assertIsNone(r.totals["phone_seconds"])
+                    self.assertEqual(r.metric_status["phone_seconds"],"no_evidence")
+                elif kinds=={"local","notes"}:
+                    self.assertEqual(r.totals["computer_seconds"],900)
+                    self.assertIsNone(r.totals["combined_seconds"])
+                    self.assertIsNone(r.totals["overlap_seconds"])
+                else:
+                    self.assertEqual(r.weeks[0]["totals"]["phone_seconds"],0)
+                    self.assertEqual(r.weeks[0]["metric_status"]["phone_seconds"],"verified")
+                    self.assertEqual(r.weeks[0]["totals"]["overlap_seconds"],0)
+                    self.assertEqual(r.totals["combined_seconds"],1200)
+                    # Ordinary v2.2 review compatibility: previous zero semantics are unchanged.
+                    old=service.build(self.db,trend.Scope(scope.first,scope.last,frozenset({"notes"}),ZONE),self.x.node)
+                    self.assertEqual(old.totals["combined_seconds"],0)
 
     def test_first_link_failed_flush_retries_cleanly(self):
         _,_,refs=self.recording()
