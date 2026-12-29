@@ -227,6 +227,7 @@ def _write(store,op):
     prior_guards={name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='trigger'") if name in guards}
     checkpoint_clean=getattr(store,"checkpoint",None)==db.total_changes
     initial_changes=db.total_changes
+    initial_schema=db.execute("PRAGMA schema_version").fetchone()[0]
     committed=False
     try:
         with db:
@@ -234,7 +235,9 @@ def _write(store,op):
             if not retired_existed or existed and DELETE_MARKER not in prior_guards:upgrade_index(db)
             result=op(db)
         committed=True
-        if result or db.total_changes!=initial_changes:store.flush()
+        schema_changed=db.execute("PRAGMA schema_version").fetchone()[0]!=initial_schema
+        if schema_changed and hasattr(store,"checkpoint"):store.checkpoint=-1
+        if result or db.total_changes!=initial_changes or schema_changed:store.flush()
         return result
     except BaseException:
         db.rollback()
