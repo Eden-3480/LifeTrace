@@ -191,6 +191,169 @@ class CompletePortable(unittest.TestCase):
             self.restore(confirmed=plan)
         self.assertEqual(self.b.db.serialize(),before)
 
+    def test_every_partial_selection_protects_task_and_decision(self):
+        from itertools import combinations
+        all_options=OPTIONS|{"segments"}
+        self.save(all_options)
+        self.restore(all_options)
+        newer=tasks.transition(self.b,self.t.uid,2,"open")
+        decision=tasks.revise(self.b,self.d.uid,3,tasks.Draft("目标决定修订"))
+        histories=[tasks.history(self.b.db,t.uid) for t in (newer,decision)]
+        before=self.b.db.serialize()
+        changes=self.b.db.total_changes
+        for k in range(1,len(all_options)+1):
+            for choice in combinations(sorted(all_options),k):
+                with self.subTest(choice=choice):
+                    plan=self.preview(choice)
+                    self.assertFalse(plan.ready)
+                    self.assertGreaterEqual(plan.conflicts,2)
+                    with self.assertRaisesRegex(ValueError,"conflict"):
+                        self.restore(choice,confirmed=plan)
+                    with self.assertRaisesRegex(ValueError,"conflict"):
+                        self.restore(choice)
+                    self.assertEqual((self.b.db.serialize(),self.b.db.total_changes),(before,changes))
+        for t,h in zip((newer,decision),histories):
+            self.assertEqual(tasks.load(self.b.db,t.uid).task,t)
+            self.assertEqual(tasks.history(self.b.db,t.uid),h)
+
+    def test_legacy_snapshot_blocks_indexed_report_and_tasks(self):
+        # Source archive has only old ordinary snapshots; target already
+        # owns the newer editable tasks and an indexed report snapshot.
+        self.save()
+        self.restore()
+        tasks.transition(self.b,self.t.uid,2,"open")
+        # Model a distinct report with same ID and current, verified index.
+        with self.b.db:
+            self.b.db.execute("UPDATE notes SET body=body||? WHERE id=?",("目标报告",self.report))
+            row=self.b.db.execute("SELECT * FROM notes WHERE id=?",(self.report,)).fetchone()
+            self.b.db.execute("UPDATE evidence_report_sources SET note_revision=? WHERE note_id=?",
+                              (report_index._hash(row),self.report))
+        refs=report_index.refs(self.b.db,self.report,SCOPE)
+        self.assertTrue(refs)
+        original=self.b.db.serialize()
+        for audio in (False,True):
+            for evidence in (False,True):
+                with self.subTest(audio=audio,evidence=evidence):
+                    archive.backup(self.a,self.root,PASSWORD,include_audio=audio,include_refs=evidence)
+                    plan=archive.preview(self.b,self.root,PASSWORD,audio,include_refs=evidence)
+                    self.assertFalse(plan.ready)
+                    self.assertGreaterEqual(plan.conflicts,2)
+                    with self.assertRaisesRegex(ValueError,"conflict"):
+                        archive.backup(self.b,self.root,PASSWORD,restore=True,include_audio=audio,include_refs=evidence)
+                    self.assertEqual(self.b.db.serialize(),original)
+        self.assertEqual(report_index.refs(self.b.db,self.report,SCOPE),refs)
+        self.assertTrue(all(report.read_reference(self.b.db,r,SCOPE) for r in refs))
+
+    def test_preview_becomes_stale_and_merge_guard_uses_actual_target(self):
+        self.save()
+        self.restore()
+        stale=self.preview({"projects"})
+        self.assertTrue(stale.ready)
+        old_snapshot=archive.snapshot(self.b.db,memory_options={"projects"})
+        task=tasks.transition(self.b,self.t.uid,2,"open")
+        before=self.b.db.serialize()
+        with self.assertRaisesRegex(ValueError,"preview changed"):
+            self.restore({"projects"},confirmed=stale)
+        # A caller supplying a stale ordinary snapshot to the mutation
+        # helper still cannot bypass the transaction's check.
+        with self.assertRaisesRegex(ValueError,"conflict"):
+            archive.merge(self.b.db,old_snapshot,old_snapshot)
+        self.assertEqual(self.b.db.serialize(),before)
+        self.assertEqual(tasks.load(self.b.db,task.uid).task,task)
+
+    def test_same_snapshot_different_history_is_not_overwritten(self):
+        self.save()
+        self.restore()
+        # Same exact parent, same final revision/state, but a divergent
+        # earlier historical stamp in the existing valid chain.
+        history=tasks.history(self.b.db,self.d.uid)
+        with self.b.db:
+            self.b.db.execute("UPDATE memory_task_history SET stamp=? WHERE note_id=? AND seq=1",
+                              ((NOW-timedelta(minutes=5)).isoformat(),self.d.uid))
+        divergent=tasks.history(self.b.db,self.d.uid)
+        self.assertNotEqual(history,divergent)
+        self.assertEqual(tasks.load(self.b.db,self.d.uid).task,self.d)
+        self.assertFalse(self.preview({"tasks"}).ready)
+        with self.assertRaisesRegex(ValueError,"conflict"):
+            self.restore({"tasks"})
+        # With history omitted, exact ordinary parents are safe no-ops.
+        for choice in ({"projects"},{"reports"},{"projects","reports"}):
+            self.assertTrue(self.preview(choice).ready)
+            self.assertEqual(self.restore(choice),0)
+            self.assertEqual(tasks.history(self.b.db,self.d.uid),divergent)
+
+    def test_existing_report_index_and_version_conflicts(self):
+        self.save()
+        self.restore()
+        row=self.b.db.execute("SELECT * FROM evidence_report_sources WHERE note_id=?",
+                              (self.report,)).fetchone()
+        dates,kinds,refs=report_index.decode_portable(row[2])
+        self.assertGreater(len(refs),1)
+        # Different source index on an otherwise identical saved report.
+        with self.b.db:
+            self.b.db.execute("UPDATE evidence_report_sources SET payload=? WHERE note_id=?",
+                              (report_index.pack_portable(dates,kinds,refs[:-1]),self.report))
+        existing=report_index.refs(self.b.db,self.report,SCOPE)
+        self.assertEqual(existing,refs[:-1])
+        self.assertFalse(self.preview({"reports"}).ready)
+        with self.assertRaisesRegex(ValueError,"conflict"):
+            self.restore({"reports"})
+        self.assertEqual(self.restore({"projects"}),0)
+        self.assertEqual(report_index.refs(self.b.db,self.report,SCOPE),existing)
+        # Divergent report parent must now stop even projects-only restores.
+        with self.b.db:
+            self.b.db.execute("UPDATE notes SET body=body||? WHERE id=?",("复核报告",self.report))
+            note=self.b.db.execute("SELECT * FROM notes WHERE id=?",(self.report,)).fetchone()
+            self.b.db.execute("UPDATE evidence_report_sources SET note_revision=? WHERE note_id=?",
+                              (report_index._hash(note),self.report))
+        before=self.b.db.serialize()
+        for choice in ({"projects"},{"reports"},{"tasks"}):
+            plan=self.preview(choice)
+            self.assertEqual(plan.protected_notes,1)
+            self.assertFalse(plan.ready)
+            with self.assertRaisesRegex(ValueError,"conflict"):
+                self.restore(choice,confirmed=plan)
+            self.assertEqual(self.b.db.serialize(),before)
+        self.assertEqual(report_index.refs(self.b.db,self.report,SCOPE),existing)
+
+    def test_persistent_target_and_page_block_before_confirmation(self):
+        root=self.root/"indexed-target"
+        root.mkdir()
+        self.b=Vault(root)
+        self.save()
+        self.restore()
+        task=tasks.transition(self.b,self.t.uid,2,"open")
+        history=tasks.history(self.b.db,task.uid)
+        original=self.b.path.read_bytes()
+        app=QApplication.instance() or QApplication([])
+        host=Mock(store=self.b,sync_page=Mock(),mcp_access=Mock(),auto_start=Mock())
+        page=archive.ArchivePage(host)
+        self.addCleanup(page.close)
+        page.memory_checks["projects"].setChecked(True)
+        page.path.setText(str(self.root))
+        page.secret.setText(PASSWORD)
+        with patch("archive_page.windows.unlocked",return_value=True), \
+                patch.object(QMessageBox,"question",return_value=QMessageBox.Yes) as confirm:
+            page.restore()
+        confirm.assert_not_called()
+        host.stop.assert_not_called()
+        self.assertIn("冲突",page.status.text())
+        self.assertIn("即使未勾选",page.status.text())
+        self.assertEqual(self.b.path.read_bytes(),original)
+        self.b.db.close()
+        with closing(Vault(root).db) as db:
+            self.assertEqual(tasks.load(db,task.uid).task,task)
+            self.assertEqual(tasks.history(db,task.uid),history)
+        target=Vault(root)
+        try:
+            final=tasks.transition(target,task.uid,3,"done")
+            self.assertEqual(final.revision,4)
+        finally:
+            target.db.close()
+        with closing(Vault(root).db) as db:
+            self.assertEqual(tasks.load(db,task.uid).task,final)
+            self.assertEqual(len(tasks.history(db,task.uid)),4)
+
     def test_changed_archive_after_preview_and_wrong_password(self):
         self.save()
         review=self.preview(); before=self.b.db.serialize()

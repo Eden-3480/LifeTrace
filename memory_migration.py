@@ -61,6 +61,25 @@ def _parent(table, row):
     return {"local":"activity_intervals","notes":"notes"}.get(source,"hub_events"),uid
 
 
+def protected_notes(db, incoming):
+    """Existing indexed snapshots are indivisible, independent of archive options.
+
+    The ordinary notes section always participates in a restore, even if its
+    optional indexes were not selected or are absent from that archive format.
+    Read actual destination rows, not only the selection-dependent export,
+    including stale indexes that must never be accidentally destroyed.
+    """
+    conflicts=set()
+    for table in ("memory_task_items",reports.TABLE):
+        if not exists(db,table):
+            continue
+        for note in db.execute(f"SELECT n.* FROM notes n JOIN {table} i ON i.note_id=n.id"):
+            key=("notes",note[0])
+            if key in incoming and tuple(note)!=tuple(incoming[key]):
+                conflicts.add(key)
+    return conflicts
+
+
 def _task_rows(db):
     # Iterate the existing table, not snapshots of every note.
     if not tasks._has(db):

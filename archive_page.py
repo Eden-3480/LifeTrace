@@ -247,6 +247,10 @@ def merge(db, current, incoming, install=None, *, reset_access=False):
     with db:
         if not db.in_transaction:
             db.execute("BEGIN")
+        # Enforce the same invariant inside the mutation transaction, even
+        # for a legacy archive, independent of the chosen extension indexes.
+        if memory_index.protected_notes(db,incoming):
+            raise ValueError("conflicting indexed note snapshots")
         for k, row in incoming.items():
             if k[0]==migration.LINKS or k[0] in evidence.TABLES or k[0] in memory_index.TABLES:
                 continue
