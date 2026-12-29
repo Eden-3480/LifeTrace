@@ -238,6 +238,32 @@ asyncio.run(run())
             finally:
                 if exe.poll() is None:exe.kill()
 
+    def test_access_page_compact_scroll_and_privacy_footer(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QApplication,QWidget
+        from mcp_access_page import AccessPage
+        import main
+        global QT_APP
+        QT_APP=QApplication.instance() or QApplication([])
+        host=QWidget();page=AccessPage(host);page.setStyleSheet(main.STYLE)
+        # Deliberately reduce the viewport height and increase only the real page
+        # font. All fields must still be reachable; revoke stays outside scrolling.
+        page.setFont(QFont("Microsoft YaHei UI",14))
+        host.resize(640,475);page.resize(640,475);host.show();page.show()
+        try:
+            QT_APP.processEvents()
+            self.assertGreaterEqual(page.height(),page.minimumSizeHint().height())
+            self.assertGreater(page.scroll.verticalScrollBar().maximum(),0)
+            for control in (page.first,page.project_load,page.project_comparison,page.output):
+                page.scroll.ensureWidgetVisible(control);QT_APP.processEvents()
+                viewport=page.scroll.viewport()
+                self.assertTrue(viewport.rect().intersects(control.geometry().translated(control.parentWidget().mapTo(viewport,QPoint(0,0)))))
+            for control in (page.consent,page.start_button,page.stop_button,page.status):
+                self.assertTrue(page.rect().contains(control.geometry()))
+                self.assertIs(control.parentWidget(),page)
+        finally:page.stop();host.close();host.deleteLater()
+
     def test_actual_desktop_two_weeks(self):
         from PySide6.QtWidgets import QApplication
         from PySide6.QtCore import QDate,QTimer

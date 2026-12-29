@@ -3,7 +3,7 @@ from datetime import date,timedelta
 import sqlite3
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,
-    QLineEdit,QCheckBox,QPushButton,QPlainTextEdit,QComboBox)
+    QLineEdit,QCheckBox,QPushButton,QPlainTextEdit,QComboBox,QScrollArea)
 import windows
 import mcp_memory
 from mcp_broker import Broker
@@ -13,7 +13,16 @@ class AccessPage(QWidget):
         super().__init__(window)
         self.window=window
         self.broker=None
-        layout=QVBoxLayout(self)
+        shell=QVBoxLayout(self)
+        shell.setContentsMargins(0,0,0,0)
+        # Keep the privacy controls visible even if the form needs scrolling at
+        # a narrow window, larger system font or per-monitor DPI.
+        self.scroll=QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        shell.addWidget(self.scroll,1)
+        panel=QWidget()
+        self.scroll.setWidget(panel)
+        layout=QVBoxLayout(panel)
         intro=QLabel("本地只读 MCP 默认关闭。仅授权本次连接；锁屏、关闭或撤销后断开。"
                      "只把一次性令牌交给受信任的客户端；客户端可能向其模型发送结果。")
         intro.setWordWrap(True)
@@ -58,7 +67,7 @@ class AccessPage(QWidget):
                                (self.project_comparison,self.project_comparison.toggled)):
             signal.connect(lambda *_:self.stop(keep_project=True))
         self.consent=QCheckBox("我确认以上日期和来源，并信任将接收结果的本机客户端。")
-        layout.addWidget(self.consent)
+        shell.addWidget(self.consent)
         self.start_button=QPushButton("生成一次性客户端授权")
         self.stop_button=QPushButton("撤销授权")
         self.start_button.clicked.connect(self.start)
@@ -66,14 +75,14 @@ class AccessPage(QWidget):
         buttons=QHBoxLayout()
         buttons.addWidget(self.start_button)
         buttons.addWidget(self.stop_button)
-        layout.addLayout(buttons)
+        shell.addLayout(buttons)
         self.output=QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setUndoRedoEnabled(False)
         self.output.setMaximumBlockCount(8)
         layout.addWidget(self.output,1)
         self.status=QLabel("未授权")
-        layout.addWidget(self.status)
+        shell.addWidget(self.status)
         self.timer=QTimer(self)
         self.timer.timeout.connect(self.pump)
         for edit in (self.first,self.last):edit.textChanged.connect(self.stop)
