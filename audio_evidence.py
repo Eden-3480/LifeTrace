@@ -138,6 +138,19 @@ def local_clip(source,selected,phrase):
     return raw,offset
 
 
+def dispose_process(proc):
+    # PySide signal lambdas retain both the widget and its QProcess. Disconnect
+    # them before killing/waiting: the wait emits finished synchronously, and
+    # leaving the closure registered until DeferredDelete can abort the next Qt
+    # modal event loop on Windows. Delete only after the current callback unwinds.
+    proc.finished.disconnect()
+    proc.errorOccurred.disconnect()
+    if proc.state()!=QProcess.NotRunning:
+        proc.kill()
+        proc.waitForFinished(2000)
+    proc.deleteLater()
+
+
 class PlaybackBar(QWidget):
     def __init__(self,host):
         super().__init__()
@@ -282,10 +295,7 @@ class PlaybackBar(QWidget):
         self.guard.stop()
         self.end.setEnabled(False)
         if proc:
-            if proc.state()!=QProcess.NotRunning:
-                proc.kill()
-                proc.waitForFinished(2000)
-            proc.deleteLater()
+            dispose_process(proc)
             self.start.setEnabled(True)
             self.status.setText("试听已停止")
 
@@ -418,10 +428,7 @@ class RangePlayback(QWidget):
         self.permission=None
         self.cancel.setEnabled(False)
         if proc:
-            if proc.state()!=QProcess.NotRunning:
-                proc.kill()
-                proc.waitForFinished(2000)
-            proc.deleteLater()
+            dispose_process(proc)
             self.status.setText("原声已停止。")
 
     def hideEvent(self,event):

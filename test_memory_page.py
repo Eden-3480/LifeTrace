@@ -10,7 +10,9 @@ import unittest
 from unittest.mock import patch, Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import QCoreApplication,QEvent
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 import hub
 import memory
 import memory_page as page
@@ -107,8 +109,11 @@ class MemoryTests(unittest.TestCase):
         with patch("recording_review.WORKER", "import time; time.sleep(60)"):
             p.tick()
             self.assertTrue(p.busy())
+            proc=p.process
             p.cancel_clip()
             self.assertFalse(p.busy())
+            QCoreApplication.sendPostedEvents(proc,QEvent.DeferredDelete)
+            self.assertFalse(isValid(proc))
         with patch("recording_review.WORKER", "import sys; sys.exit(3)"):
             p.retry_clip()
             p.tick()
@@ -117,7 +122,11 @@ class MemoryTests(unittest.TestCase):
         with patch("recording_review.WORKER", "import sys; assert sys.stdin.buffer.read()==b'synthetic'; print('ok')"):
             p.retry_clip()
             p.tick()
+            proc=p.process
             self.wait_done()
+            if isValid(proc):
+                QCoreApplication.sendPostedEvents(proc,QEvent.DeferredDelete)
+            self.assertFalse(isValid(proc))
         self.assertEqual(p.editor.toPlainText(), "ok")
         self.assertFalse(self.db.execute("SELECT 1 FROM notes").fetchone())
         p.editor.setPlainText("校对")

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QInputDialog, QL
                                QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout)
 
 import audio_segments as seg
-from audio_evidence import RangePlayback, display
+from audio_evidence import RangePlayback, display, dispose_process
 from media_sync import MAX_SIZE
 import recording_review
 import windows
@@ -288,10 +288,7 @@ class SegmentEditor(QDialog):
         self.analyze_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         if proc:
-            if proc.state()!=QProcess.NotRunning:
-                proc.kill()
-                proc.waitForFinished(2000)
-            proc.deleteLater()
+            dispose_process(proc)
             self.hint.setText("分析已停止。")
 
     def toggle_suggestion(self):

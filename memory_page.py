@@ -26,6 +26,7 @@ from event_memory_page import EventMemoryPage
 from tasks_page import TasksPage
 import recording_review
 import audio_segments
+from audio_evidence import dispose_process
 import segment_page
 import windows
 
@@ -637,8 +638,9 @@ class MemoryPage(QWidget):
             return
         clip = self.active
         self.process = self.active = None
-        draft, segments = recording_review.parse_result(bytes(process.readAllStandardOutput()),clip.duration)
-        process.deleteLater()
+        raw = bytes(process.readAllStandardOutput())
+        dispose_process(process)
+        draft, segments = recording_review.parse_result(raw,clip.duration)
         if not windows.unlocked():
             self.lock()
             return
@@ -658,9 +660,7 @@ class MemoryPage(QWidget):
         process = self.process
         self.process = self.active = None
         if process:
-            process.kill()
-            process.waitForFinished(2000)
-            process.deleteLater()
+            dispose_process(process)
 
     def cancel_clip(self):
         if self.current is self.active:

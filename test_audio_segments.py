@@ -17,7 +17,9 @@ from unittest.mock import Mock, patch
 import wave
 
 os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 from activity import Store
 import audio_evidence
 import audio_segments as s
@@ -305,9 +307,14 @@ class Desktop(unittest.TestCase):
             self.assertFalse(player.start(self.src,((2600,2900),),self.grant,True))
             self.host.confirm.return_value=True
             self.assertTrue(player.start(self.src,((2600,2900),),self.grant,True))
+            proc=player.process
             self.unlocked.return_value=False
             player.check()
             self.assertIsNone(player.process)
+            # Explicitly deliver Qt's real queued deletion while the wrapper
+            # is still referenced; this used to abort the following modal event loop.
+            QCoreApplication.sendPostedEvents(proc,QEvent.DeferredDelete)
+            self.assertFalse(isValid(proc))
 
     def test_silence_apply_undo_changes_no_bytes(self):
         x=SegmentEditor(None,self.host,self.src,CUES,self.grant)
@@ -316,7 +323,11 @@ class Desktop(unittest.TestCase):
         with patch("recording_review.local_runtime",return_value=sys.executable):
             x.analyze()
             self.assertIsNotNone(x.analysis)
-            self.assertTrue(x.analysis.waitForFinished(10000))
+            proc=x.analysis
+            self.assertTrue(proc.waitForFinished(10000))
+            self.assertIsNone(x.analysis)
+            QCoreApplication.sendPostedEvents(proc,QEvent.DeferredDelete)
+            self.assertFalse(isValid(proc))
         self.assertEqual(x.suggestions,((1000,3000),))
         x.toggle_suggestion()
         self.assertTrue(x.suggested)
