@@ -488,7 +488,8 @@ from mcp import Client, StdioServerParameters
 name,base,first,last=sys.argv[1:]
 params=StdioServerParameters(command=sys.executable,args=['mcp_bridge.py',name],env={
     "LIFETRACE_MCP_TOKEN":os.environ["LIFETRACE_MCP_TOKEN"],
-    "PYTHONPATH":os.environ["PYTHONPATH"]})
+    # CI installs dependencies into site-packages; local isolated builds may set PYTHONPATH.
+    **({"PYTHONPATH":os.environ["PYTHONPATH"]} if "PYTHONPATH" in os.environ else {})})
 async def run():
     async with Client(params,mode="legacy") as c:
         assert c.protocol_version=='2025-11-25'
