@@ -195,8 +195,8 @@ class ReviewBoard(QDialog):
         try:
             read_original(self.media,src.digest)
         except (ValueError,OSError):
-            self.note.setText("原件缺失或校验失败，请重新接收。")
             self.refresh()
+            self.note.setText("原件缺失或校验失败，请重新接收。")
             return
         from segment_page import SegmentEditor
         clip=self.session().get(key[0])
