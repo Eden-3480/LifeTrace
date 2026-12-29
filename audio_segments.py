@@ -202,6 +202,15 @@ def _init(db):
                 BEGIN DELETE FROM audio_segment_sets WHERE uid={row}.uid; END""")
 
 
+def version(db, src):
+    """Return only the current transcript revision; no private text is read."""
+    if not isinstance(src, Source) or source(db, src.key)!=src or not _exists(db):
+        return None
+    row=db.execute("SELECT revision FROM audio_segment_sets WHERE uid=? AND source_revision=?",
+                   (src.key[0],src.revision)).fetchone()
+    return row[0] if row and _digest(row[0]) else None
+
+
 def get(db, src):
     """Load only the expected current media version."""
     if not isinstance(src, Source) or source(db, src.key) != src:

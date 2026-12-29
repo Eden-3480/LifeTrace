@@ -1,10 +1,13 @@
 """Locate quoted text and audition a short, explicitly requested clip in memory."""
 from dataclasses import dataclass
+import ctypes as c
+from ctypes import wintypes as w
 import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
+import stat
 
 from PySide6.QtCore import QProcess, QTimer, Qt
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QLabel, QPushButton, QFileDialog
@@ -136,6 +139,54 @@ def local_clip(source,selected,phrase):
     if offset is None:
         raise ValueError()
     return raw,offset
+
+
+class _FileBasicInfo(c.Structure):
+    _fields_ = [(name,c.c_longlong) for name in
+                ("creation","access","write","change")] + [("attributes",w.DWORD)]
+
+
+_open_attributes=windows.bind(windows.kernel,"CreateFileW",w.HANDLE,w.LPCWSTR,
+                             w.DWORD,w.DWORD,c.c_void_p,w.DWORD,w.DWORD,w.HANDLE)
+_file_basic=windows.bind(windows.kernel,"GetFileInformationByHandleEx",w.BOOL,w.HANDLE,
+                         c.c_int,c.c_void_p,w.DWORD)
+
+
+def original_stamp(media,digest):
+    """Check identity/size/change metadata, not the contents, on a live guard tick."""
+    try:
+        path=media.clip(digest)
+        info=path.stat()
+        if (not stat.S_ISREG(info.st_mode) or not 0<info.st_size<=MAX_SIZE+65536
+                or path.is_symlink() or path.parent.is_symlink() or path.parent.is_junction()):
+            return None
+        # Python's Windows st_ctime denotes creation, not NTFS change time.
+        # Read attributes only, share all access and close immediately; a
+        # same-size write with restored mtime still changes ChangeTime.
+        handle=_open_attributes(str(path),0x80,7,None,3,0x00200000,None)
+        if handle==c.c_void_p(-1).value:
+            return None
+        try:
+            basic=_FileBasicInfo()
+            if not _file_basic(handle,0,c.byref(basic),c.sizeof(basic)) or basic.attributes&0x400:
+                return None
+        finally:
+            windows.close(handle)
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,
+                info.st_ctime_ns,basic.change)
+    except (OSError,ValueError,AttributeError):
+        return None
+
+
+def read_original(media,digest,expected=None):
+    before=original_stamp(media,digest)
+    if before is None or expected is not None and before!=expected:
+        raise ValueError("original unavailable")
+    raw=media.read(digest)
+    if (not raw or len(raw)>MAX_SIZE or hashlib.sha256(raw).hexdigest()!=digest
+            or original_stamp(media,digest)!=before):
+        raise ValueError("original changed")
+    return raw,before
 
 
 def dispose_process(proc):
@@ -340,7 +391,7 @@ class RangePlayback(QWidget):
     def __init__(self, host, media):
         super().__init__()
         self.host, self.media = host, media
-        self.process = self.permission = None
+        self.process = self.permission = self.original = None
         self.guard = QTimer(self)
         self.guard.timeout.connect(self.check)
         self.deadline = QTimer(self)
@@ -383,15 +434,14 @@ class RangePlayback(QWidget):
         if not self.host.confirm("确认播放原声",desc) or not self.allowed(permission):
             return False
         try:
-            raw=self.media.read(source.digest)
-            if len(raw)>MAX_SIZE or hashlib.sha256(raw).hexdigest()!=source.digest:
-                raise ValueError()
+            raw,stamp=read_original(self.media,source.digest)
         except (ValueError,OSError):
             self.status.setText("本机加密原件缺失或校验失败。")
             return False
         if not self.allowed(permission):
             return False
         self.permission=permission
+        self.original=(source.digest,stamp)
         proc=self.process=QProcess(self)
         proc.setStandardErrorFile(QProcess.nullDevice())
         proc.setStandardOutputFile(QProcess.nullDevice())
@@ -411,7 +461,9 @@ class RangePlayback(QWidget):
         return self.process is proc
 
     def check(self):
-        if self.process is not None and not self.allowed(self.permission):
+        original=self.original
+        if self.process is not None and (not original or not self.allowed(self.permission)
+                or original_stamp(self.media,original[0])!=original[1]):
             self.stop()
             self.status.setText("本次权限或原件已失效，播放已停止。")
 
@@ -425,7 +477,7 @@ class RangePlayback(QWidget):
         self.guard.stop()
         self.deadline.stop()
         proc,self.process=self.process,None
-        self.permission=None
+        self.permission=self.original=None
         self.cancel.setEnabled(False)
         if proc:
             dispose_process(proc)

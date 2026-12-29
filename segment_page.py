@@ -1,5 +1,4 @@
 """Local segment editor and one authorization-scoped citation viewer."""
-import hashlib
 import sqlite3
 import weakref
 
@@ -8,8 +7,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QInputDialog, QL
                                QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout)
 
 import audio_segments as seg
-from audio_evidence import RangePlayback, display, dispose_process
-from media_sync import MAX_SIZE
+from audio_evidence import RangePlayback, display, dispose_process, original_stamp, read_original
 import recording_review
 import windows
 
@@ -42,21 +40,11 @@ def _media(host):
 
 
 def _file_available(media, src):
-    try:
-        path=media.clip(src.digest)
-        return (path.is_file() and not path.is_symlink() and not path.parent.is_symlink()
-                and not path.parent.is_junction() and 0 < path.stat().st_size <= MAX_SIZE+65536)
-    except (ValueError,OSError,AttributeError):
-        return False
+    return original_stamp(media,src.digest) is not None
 
 
 def _original(media, src):
-    if not _file_available(media,src):
-        raise ValueError("原件缺失或内容校验失败。")
-    data=media.read(src.digest)
-    if not data or len(data)>MAX_SIZE or hashlib.sha256(data).hexdigest()!=src.digest:
-        raise ValueError("原件缺失或内容校验失败。")
-    return data
+    return read_original(media,src.digest)[0]
 
 
 class SegmentEditor(QDialog):
@@ -346,10 +334,16 @@ class ScopedDialog(QDialog):
         self.media=_media(host)
         self.viewer_source=seg.source(self.db,key) if _ok(host,allowed) else None
         self.revision=None
+        self.transcript_revision=self.file_stamp=None
+        self.file_verified=False
+        self.permits=(False,False)
+        self.selection_epoch=0
+        self.closed=False
         self.setWindowTitle("已校对录音片段 · 本次回查")
         self.resize(650,470)
         layout=QVBoxLayout(self)
-        self.note=_hint("仅显示本次日期内的片段。跨界和未校对的文字不展示；收听原声需单独允许。")
+        self.intro="仅显示本次日期内的片段。跨界和未校对的文字不展示；收听原声需单独允许。请选中需要的时间段。"
+        self.note=_hint(self.intro)
         layout.addWidget(self.note)
         toggles=QHBoxLayout()
         layout.addLayout(toggles)
@@ -381,60 +375,118 @@ class ScopedDialog(QDialog):
         self.refresh()
 
     def current(self):
-        return (_ok(self.host,self.allowed) and self.viewer_source is not None
-                and seg.source(self.db,self.key)==self.viewer_source)
+        try:
+            return (not self.closed and _ok(self.host,self.allowed) and self.viewer_source is not None
+                    and self.host.store.db is self.db and seg.source(self.db,self.key)==self.viewer_source)
+        except (ValueError,sqlite3.Error,RuntimeError):
+            return False
+
+    def selection(self):
+        i=self.list.currentRow()
+        return (self.rows[i].start,self.rows[i].end) if 0<=i<len(self.rows) else None
 
     def visible_rows(self):
-        text_allowed=self.text_ok.isChecked() and _file_available(self.media,self.viewer_source)
-        return seg.scoped(self.db,self.key,self.since,self.until,audio_allowed=True,text_allowed=text_allowed)
+        return seg.scoped(self.db,self.key,self.since,self.until,audio_allowed=True,
+                          text_allowed=self.text_ok.isChecked() and self.file_verified)
 
     def refresh(self,*_):
-        self.player.stop()
+        if not self.current():
+            self.reject()
+            return
+        selection=self.selection()
+        db_revision=self.db.total_changes
+        permits=(self.text_ok.isChecked(),self.audio_ok.isChecked())
+        stamp=original_stamp(self.media,self.viewer_source.digest)
         try:
-            self.rows=self.visible_rows() if self.current() else ()
-        except (ValueError,sqlite3.Error):
-            self.rows=()
-        self.revision=self.db.total_changes
-        with QSignalBlocker(self.list):
-            self.list.clear()
-            for row in self.rows:
-                self.list.addItem(f"{row.start.isoformat(timespec='milliseconds')} — "
-                                  f"{row.end.isoformat(timespec='milliseconds')}")
-            self.list.setCurrentRow(0 if self.rows else -1)
-        self.pick(self.list.currentRow())
-        if self.viewer_source and not _file_available(self.media,self.viewer_source):
-            self.note.setText("本机原件缺失。仅显示时间；重新接收原件后可核对文字和原声。")
+            revision=seg.version(self.db,self.viewer_source)
+            initialized=self.revision is not None
+            revoked=any(old and not new for old,new in zip(self.permits,permits))
+            invalidated=initialized and (revoked or revision!=self.transcript_revision or stamp!=self.file_stamp)
+            if stamp!=self.file_stamp:
+                self.file_verified=False
+            if stamp is not None and any(permits) and not self.file_verified and (
+                    not initialized or stamp!=self.file_stamp or permits!=self.permits):
+                # The first grant or changed on-disk identity is verified once.
+                # Unrelated DB writes and timer ticks never decrypt/hash it again.
+                try:
+                    read_original(self.media,self.viewer_source.digest,stamp)
+                    self.file_verified=True
+                except (ValueError,OSError):
+                    self.file_verified=False
+            rows=self.visible_rows()
+        except (ValueError,sqlite3.Error,RuntimeError):
+            self.reject()
+            return
+        if not self.current() or original_stamp(self.media,self.viewer_source.digest)!=stamp:
+            self.reject()
+            return
+        self.revision,self.transcript_revision=db_revision,revision
+        self.file_stamp,self.permits=stamp,permits
+        # No index-based fallback. A selection is valid only for this exact
+        # source/transcript revision and the same authorized time boundaries.
+        index=next((i for i,r in enumerate(rows) if (r.start,r.end)==selection),-1)
+        if invalidated or index<0 and selection is not None:
+            self.selection_epoch+=1
+            self.player.stop()
+            index=-1
+        if rows!=self.rows or index!=self.list.currentRow():
+            self.rows=rows
+            with QSignalBlocker(self.list):
+                self.list.clear()
+                for row in rows:
+                    self.list.addItem(f"{row.start.isoformat(timespec='milliseconds')} — "
+                                      f"{row.end.isoformat(timespec='milliseconds')}")
+                self.list.setCurrentRow(index)
+        # A no-op refresh must not stop a playing selection or reset its row.
+        self.render_selection(index)
+        if stamp is None or any(permits) and not self.file_verified:
+            self.note.setText("本机原件缺失或校验失败。仅显示时间；重新接收原件后请重新选段。")
+        else:
+            self.note.setText(self.intro)
+
+    def render_selection(self,i):
+        row=self.rows[i] if 0<=i<len(self.rows) else None
+        body=(row.text or "只显示授权区间时间：未授权文字、未核对或跨界。") if row else ""
+        if self.body.toPlainText()!=body:
+            self.body.setPlainText(body)
+        self.play_button.setEnabled(bool(row and self.audio_ok.isChecked() and self.file_verified))
 
     def pick(self,i):
+        self.selection_epoch+=1
         self.player.stop()
-        row=self.rows[i] if 0<=i<len(self.rows) else None
-        self.body.setPlainText((row.text or "只显示授权区间时间：未授权文字、未核对或跨界。") if row else "")
-        self.play_button.setEnabled(bool(row and self.audio_ok.isChecked() and
-                                         _file_available(self.media,self.viewer_source)))
+        self.render_selection(i)
 
     def guard(self):
         if not self.current():
             self.reject()
-        elif self.revision!=self.db.total_changes or not _file_available(self.media,self.viewer_source):
+        elif (self.revision!=self.db.total_changes or
+              self.file_stamp!=original_stamp(self.media,self.viewer_source.digest)):
             self.refresh()
 
     def play(self):
-        i=self.list.currentRow()
-        if not self.audio_ok.isChecked() or not 0<=i<len(self.rows) or not self.current():
+        self.guard()
+        selection=self.selection()
+        if not selection or not self.audio_ok.isChecked() or not self.file_verified or not self.current():
             return
-        row=self.rows[i]
         src=self.viewer_source
+        revision,stamp,epoch=self.transcript_revision,self.file_stamp,self.selection_epoch
         # Round inward; even a non-millisecond scope must not disclose samples
         # outside the authorized window.
         def micros(dt):
             instant=dt-src.start
             return (instant.days*86400+instant.seconds)*1_000_000+instant.microseconds
-        a=(micros(row.start)+999)//1000
-        b=micros(row.end)//1000
-        self.player.start(src,((a,b),),lambda:self.audio_ok.isChecked() and self.current()
-                          and _file_available(self.media,src) and row in self.visible_rows())
+        a=(micros(selection[0])+999)//1000
+        b=micros(selection[1])//1000
+        def permitted():
+            return (self.current() and self.audio_ok.isChecked() and self.selection_epoch==epoch
+                    and self.selection()==selection and self.file_verified and self.file_stamp==stamp
+                    and original_stamp(self.media,src.digest)==stamp
+                    and seg.version(self.db,src)==revision)
+        self.player.start(src,((a,b),),permitted)
 
     def wipe(self,*_):
+        self.closed=True
+        self.selection_epoch+=1
         self.poll.stop()
         self.player.stop()
         with QSignalBlocker(self.list),QSignalBlocker(self.text_ok),QSignalBlocker(self.audio_ok):
@@ -443,6 +495,8 @@ class ScopedDialog(QDialog):
             self.audio_ok.setChecked(False)
         self.body.clear()
         self.rows=()
+        self.file_verified=False
+        self.play_button.setEnabled(False)
 
 
 def open_scoped(parent, host, key, since, until, allowed):
@@ -452,7 +506,8 @@ def open_scoped(parent, host, key, since, until, allowed):
     dialog=ScopedDialog(parent,host,key,since,until,allowed)
     _SCOPED.add(dialog)
     try:
-        dialog.exec()
+        if not dialog.closed:
+            dialog.exec()
     finally:
         _SCOPED.discard(dialog)
         dialog.wipe()
