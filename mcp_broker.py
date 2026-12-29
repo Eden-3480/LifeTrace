@@ -70,11 +70,10 @@ class Broker:
                     if exc.winerror==536:return
                     if exc.winerror!=535:raise
                 self.connected=True
-            try:
-                _,data=file.ReadFile(self.handle,MAX_FRAME)
-            except self.api[-1].error as exc:
-                if exc.winerror in (232,536):return
-                raise
+            # Peek distinguishes an idle connection from a broken pipe. Failure revokes.
+            _,available,_=pipe.PeekNamedPipe(self.handle,0)
+            if not available:return
+            _,data=file.ReadFile(self.handle,min(available,MAX_FRAME))
             self.pending+=data
             if len(self.pending)>MAX_FRAME:raise ValueError("MESSAGE_TOO_LARGE")
             if b"\n" not in self.pending:return

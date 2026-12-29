@@ -129,3 +129,68 @@ class McpTests(unittest.TestCase):
                 self.assertEqual((snapshot(),store.db.serialize(),store.db.total_changes),(files,db,changes))
                 s.stop()
             finally:store.db.close()
+    @unittest.skipUnless(sys.platform=="win32","Windows only")
+    def test_disconnect_invalidates_token(self):
+        broker=mcp_broker.Broker(self.session)
+        try:
+            client=mcp_broker.Client(broker.name,broker.token)
+            broker.pump()
+            self.assertTrue(broker.connected)
+            self.assertTrue(self.session.enabled)
+            client.close()
+            for _ in range(20):
+                broker.pump()
+                if broker.handle is None:break
+                time.sleep(.01)
+            self.assertIsNone(broker.handle)
+            self.assertFalse(self.session.enabled)
+            self.assertFalse(broker.token)
+        finally:broker.stop()
+
+    @unittest.skipUnless(sys.platform=="win32","Windows only")
+    def test_access_page_explicit_scope_and_lock(self):
+        import tempfile
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication,QWidget
+        from vault import Vault
+        from mcp_access_page import AccessPage
+        global QT_APP
+        QT_APP=QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as d:
+            store=Vault(Path(d));parent=QWidget()
+            parent.store=store
+            parent.ready=True
+            parent.blocked=False
+            page=AccessPage(parent)
+            try:
+                page.resize(900,640)
+                self.assertLess(page.minimumSizeHint().height(),500)
+                self.assertLess(page.minimumSizeHint().width(),850)
+                self.assertIsNone(page.broker)
+                with patch("windows.unlocked",return_value=True):
+                    page.sources["notes"].setChecked(True)
+                    page.start()
+                    self.assertIsNone(page.broker)
+                    page.consent.setChecked(True)
+                    self.assertTrue(page.start_button.isEnabled())
+                    page.start()
+                    self.assertIsNotNone(page.broker)
+                    token=page.broker.token
+                    self.assertIn(token,page.output.toPlainText())
+                    page.sources["phone"].setChecked(True)
+                    self.assertIsNone(page.broker)
+                    self.assertEqual(page.output.toPlainText(),"")
+                    self.assertFalse(page.consent.isChecked())
+                    page.output.undo()
+                    self.assertEqual(page.output.toPlainText(),"")
+                    page.consent.setChecked(True);page.start()
+                    self.assertNotEqual(page.broker.token,token)
+                    parent.blocked=True
+                    page.pump()
+                    self.assertIsNone(page.broker)
+                    self.assertEqual(page.output.toPlainText(),"")
+                    self.assertFalse(page.consent.isChecked())
+            finally:
+                page.stop()
+                parent.deleteLater()
+                store.db.close()
