@@ -148,6 +148,9 @@ class EventLibrary(QDialog):
         except (ValueError, sqlite3.Error):
             self.notice.setText("无法查找；请核对日期范围（最多366天）。")
             return
+        if not self.allowed():
+            self.lock()
+            return
         self.page = page
         self.prev.setEnabled(page > 0)
         self.next.setEnabled(len(self.entries) > sources.PAGE_SIZE)
@@ -182,6 +185,9 @@ class EventLibrary(QDialog):
         except (ValueError, sqlite3.Error):
             self.notice.setText("无法读取已存事件。")
             return
+        if not self.allowed():
+            self.lock()
+            return
         if not self.result:
             self.notice.setText("这份事件已删除。")
             return
@@ -214,7 +220,17 @@ class EventLibrary(QDialog):
         if not self.source_allowed(ref.kind):
             self.original.setPlainText("该来源当前未授权。")
             return
-        resolved = sources.resolve(self.db(), ref)
+        a = event_memory._boundary(self.first.date().toPython(), None)
+        b = event_memory._boundary(self.last.date().toPython() + event_memory.DAY, None)
+        # The saved note date can differ from its source dates. Refuse any
+        # reference whose saved slice is outside the currently selected dates.
+        if not (a <= ref.first.astimezone(event_memory.UTC) < b and ref.last.astimezone(event_memory.UTC) <= b):
+            self.original.setPlainText("引用超出当前查询日期；请重新选择日期范围。")
+            return
+        resolved = sources.resolve(self.db(), ref, bounds=(a, b))
+        if not self.allowed():
+            self.lock()
+            return
         self.original.setPlainText(resolved.status + ("\n\n" + resolved.original if resolved.original else ""))
         if activate:
             self.readers.setCurrentIndex(1)

@@ -154,8 +154,11 @@ def original_text(item, body):
     return "\n".join(details)
 
 
-def original(db, ref, zone=None):
+def original(db, ref, zone=None, *, bounds=None):
     current, body = _load(db, ref, zone)
+    if bounds is not None and current.kind == "audio" and not (
+            bounds[0] <= current.start.astimezone(UTC) <= current.end.astimezone(UTC) <= bounds[1]):
+        return "跨所选日期范围的录音：只显示区间依据，不展示无法按时段精确截断的转写、标题或标签。"
     details = original_text(replace(current, end=ref.end), body)
     if current.kind == "local" and current.end > ref.end:
         details += "\n当前活动已延长；草稿仍按生成时的快照计算。"
@@ -255,6 +258,8 @@ def _pieces(db, first, last, sources, zone):
             ref, _ = _convert(kind, row, zone)
             start, end = ref.start.astimezone(UTC), ref.end.astimezone(UTC)
             if (a <= start < b if start == end else start < b and end > a):
+                if ref.kind == "audio" and not (a <= start <= end <= b):
+                    ref = replace(ref, title="跨范围录音", project="", excerpt="", candidates=())
                 rows.append((ref, start, end))
                 if len(rows) > MAX_SOURCES:
                     raise GenerationLimit(f"范围内超过 {MAX_SOURCES} 条依据，请缩小日期范围或来源。")

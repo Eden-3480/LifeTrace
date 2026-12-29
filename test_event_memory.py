@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QDate
 
 import activity
 import event_memory as em
@@ -136,6 +137,19 @@ class Events(unittest.TestCase):
         self.assertNotIn("98765", body)
         self.assertEqual(before, self.db.total_changes)
 
+    def test_partial_recording_does_not_disclose_unbounded_transcript(self):
+        a = AT.replace(hour=23, minute=50)
+        b = a+timedelta(minutes=20)
+        add_hub(self.db,"audio","spanning",a,b,{"title":"SECRET_TITLE","transcript":"SECRET_BODY",
+                "duration_ms":1200000,"path":""})
+        draft = em.generate(self.db,DAY,DAY,{"audio"},zone=ZONE)
+        piece = draft.events[0].pieces[0]
+        self.assertNotIn("SECRET_",em.render_event(draft.events[0],zone=ZONE))
+        bounds=(em._boundary(DAY,ZONE),em._boundary(DAY+timedelta(days=1),ZONE))
+        self.assertNotIn("SECRET_",em.original(self.db,piece.ref,ZONE,bounds=bounds))
+        both = em.generate(self.db,DAY,DAY+timedelta(days=1),{"audio"},zone=ZONE)
+        self.assertIn("SECRET_BODY",em.render_event(both.events[0],zone=ZONE))
+
     def test_live_end_only_keeps_snapshot_and_tags_invalidate(self):
         t = activity.Tracker(self.store)
         t.mode = activity.ALL
@@ -216,6 +230,7 @@ class EventPage(unittest.TestCase):
 
     def setUp(self):
         self.store = demo(date.today())
+        self.enterContext(patch("windows.unlocked", return_value=True))
         self.host = SimpleNamespace(store=self.store, confirm=Mock(return_value=True))
         self.persist = Mock(return_value="")
         self.page = EventMemoryPage(self.host, self.persist)
@@ -296,6 +311,43 @@ class EventPage(unittest.TestCase):
         self.assertFalse(p.auto.isChecked())
         self.assertFalse(p.refresh_timer.isActive())
         self.assertFalse(p.report.toPlainText())
+
+    def test_saved_reference_cannot_escape_current_query_dates(self):
+        p = self.page
+        today = date.today()
+        earlier = today - timedelta(days=1)
+        a = datetime.combine(earlier, datetime.min.time()).astimezone()+timedelta(hours=10)
+        start = int(a.timestamp())
+        self.store.save("older-source", "OLDER_ONLY", start, start+60,
+                        int(a.utcoffset().total_seconds()/60))
+        events = em.generate(self.store.db, earlier, earlier,{"local"}).events
+        refs.save(self.store,em.SAVED+"historical snapshot","confirmed summary",
+                  datetime.combine(today,datetime.min.time()),events)
+        p.library_button.click()
+        p.library.first.setDate(QDate.currentDate())
+        p.library.last.setDate(QDate.currentDate())
+        p.library.search_button.click()
+        p.library.refs.setCurrentRow(0)
+        self.assertIn("超出当前查询日期",p.library.original.toPlainText())
+        self.assertNotIn("OLDER_ONLY",p.library.original.toPlainText())
+        self.assertEqual(p.library.note.toPlainText(),"confirmed summary")
+        p.library.first.setDate(QDate.currentDate().addDays(-1))
+        p.library.search_button.click()
+        p.library.refs.setCurrentRow(0)
+        self.assertIn("OLDER_ONLY",p.library.original.toPlainText())
+
+    def test_actual_session_probe_denies_real_read_even_without_callback(self):
+        p = self.page
+        with patch("windows.unlocked", return_value=False), patch.object(em, "generate") as generate:
+            p.generate()
+            self.assertFalse(generate.called)
+            self.assertIsNone(p.draft)
+        p.generate()
+        p.events.setCurrentRow(1)
+        with patch("windows.unlocked", return_value=False), patch.object(em,"original") as original:
+            p.evidence.setCurrentRow(0)
+            self.assertFalse(original.called)
+            self.assertFalse(p.report.toPlainText())
 
     def test_opt_in_auto_suggestion_and_lock_before_queued_refresh(self):
         from PySide6.QtTest import QTest

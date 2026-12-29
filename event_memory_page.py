@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 import event_memory as engine
 import event_sources
+import windows
 from event_library import EventLibrary
 
 
@@ -154,7 +155,7 @@ class EventMemoryPage(QWidget):
         self.auto.toggled.connect(self.on_auto)
         self.refresh_timer.timeout.connect(self.auto_generate)
         self.save.clicked.connect(self.keep)
-        self.library = EventLibrary(lambda: self.host.store.db, lambda: not self.demo.isChecked(), self,
+        self.library = EventLibrary(lambda: self.host.store.db, lambda: not self.demo.isChecked() and self.session_allowed(), self,
                                     source_allowed=lambda kind: self.sources[kind].isChecked())
         self.library_button.clicked.connect(self.open_library)
         self.reset()
@@ -183,6 +184,21 @@ class EventMemoryPage(QWidget):
         if self.auto.isChecked():
             self.refresh_timer.start()
 
+    def session_allowed(self):
+        # Isolated demo contains no personal data; every real lookup checks Windows.
+        if self.demo.isChecked():
+            return True
+        try:
+            return windows.unlocked() and not getattr(self.host, "blocked", False)
+        except OSError:
+            return False
+
+    def require_session(self):
+        if self.session_allowed():
+            return True
+        self.lock()
+        return False
+
     def db(self):
         return (self.example or self.host.store).db
 
@@ -197,7 +213,7 @@ class EventMemoryPage(QWidget):
         return [g for g in self.groups if not g.ignored]
 
     def open_library(self):
-        if self.demo.isChecked():
+        if self.demo.isChecked() or not self.require_session():
             return
         self.library.clear()
         self.library.open()
@@ -242,6 +258,8 @@ class EventMemoryPage(QWidget):
             self.generate()
 
     def generate(self):
+        if not self.require_session():
+            return
         picked = {k for k, box in self.sources.items() if box.isChecked()}
         if not picked:
             self.notice.setText("请至少选择一种来源。")
@@ -262,7 +280,7 @@ class EventMemoryPage(QWidget):
                 if generation == self.generation:
                     engine.revalidate(self.db(), self._refs(self.groups))
                 return
-            if generation != self.generation:
+            if generation != self.generation or not self.require_session():
                 return
             engine.revalidate(self.db(), [p.ref for e in fresh.events for p in e.pieces])
             self.draft = fresh
@@ -360,6 +378,8 @@ class EventMemoryPage(QWidget):
             self.report.setPlainText(self._body(group))
 
     def show_source(self, index):
+        if not self.require_session():
+            return
         group = self._chosen()
         self.refresh_controls()
         if not group or not 0 <= index < len(group.event.pieces):
@@ -369,12 +389,14 @@ class EventMemoryPage(QWidget):
             self.stale()
             return
         try:
-            body = engine.original(self.db(), ref)
+            bounds = (engine._boundary(self.draft.first, None), engine._boundary(self.draft.last + engine.DAY, None))
+            body = engine.original(self.db(), ref, bounds=bounds)
         except (sqlite3.Error, ValueError, OverflowError, KeyError, OSError):
             self.stale()
             return
-        self.original.setPlainText(body)
-        self.tabs.setCurrentIndex(1)
+        if self.require_session():
+            self.original.setPlainText(body)
+            self.tabs.setCurrentIndex(1)
 
     def changed(self, row):
         self.generation += 1
@@ -436,7 +458,7 @@ class EventMemoryPage(QWidget):
         # Reload is validation, never generation. Ignore harmless tracker extensions.
         if self.library.isVisible():
             self.library.validate()
-        if not self.draft:
+        if not self.draft or not self.require_session():
             return
         try:
             version = self.db().total_changes
@@ -447,6 +469,8 @@ class EventMemoryPage(QWidget):
             self.stale()
 
     def keep(self):
+        if not self.require_session():
+            return
         group = self._chosen()
         if not self.draft or self.example or group and group.ignored:
             return
@@ -468,7 +492,7 @@ class EventMemoryPage(QWidget):
         generation = self.generation
         if not self.host.confirm("保存事件草稿", "将预览、用户说明和原始记录引用保存为本机独立笔记？只保存快照和本机索引，不复制录音原件。"):
             return
-        if generation != self.generation or self._chosen() is not group or self._body(group) != body:
+        if generation != self.generation or not self.require_session() or self._chosen() is not group or self._body(group) != body:
             return
         if any(not self.sources[r.kind].isChecked() for r in self._refs(groups)):
             self.stale()

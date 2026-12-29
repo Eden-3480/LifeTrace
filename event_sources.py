@@ -160,7 +160,7 @@ def load(db, uid):
     return Saved(note, body, refs, "")
 
 
-def resolve(db, ref):
+def resolve(db, ref, *, bounds=None):
     if ref.blocked:
         return Resolved("归档迁移时来源缺失、过期或版本不符，旧引用不可核验。")
     try:
@@ -173,6 +173,9 @@ def resolve(db, ref):
             item.start != ref.start or (item.end < ref.end if item.kind == "local" else item.end != ref.end)
         )):
             return Resolved("来源已修改，旧引用失效。")
+        if bounds is not None and item.kind == "audio" and not (
+                bounds[0] <= item.start.astimezone(event.UTC) <= item.end.astimezone(event.UTC) <= bounds[1]):
+            return Resolved("跨所选日期范围的录音；不能精确截断全文转写，已隐藏原文。")
         extended = item.kind == "local" and item.end > ref.end
         item = replace(item, start=ref.start, end=ref.end)
         details = event.original_text(item, body)
