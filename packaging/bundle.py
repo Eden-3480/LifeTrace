@@ -83,6 +83,7 @@ def package(android):
                  "navigation_guide.md","event_memory_guide.md","review_sources_guide.md","memory_tasks_guide.md",
                  "long_memory_alpha2_guide.md","sync_device_guide.md","search_theme_guide.md","ui_beta_guide.md",
                  "evidence_report_guide.md","entity_trends_guide.md","mcp_memory_guide.md",
+                 "audio_segments_guide.md","project_review_guide.md",
                  "examples/windows-activity.v1.jsonl","examples/hub/events.jsonl","examples/hub/phone.csv",
                  "examples/hub/health.csv","packaging/prepare-speech.ps1","packaging/先读我.md"):
         members[name.removeprefix("packaging/")]=ROOT/name
