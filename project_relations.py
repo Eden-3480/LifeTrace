@@ -1,0 +1,174 @@
+"""Explicit project links for exact checked timed audio versions; no auto-association."""
+from collections import Counter
+import re
+import uuid
+from datetime import timedelta
+
+import audio_segments as audio
+import entity_trends as trend
+
+TABLE='project_segment_relations'
+LIMIT=50000
+_HEX=re.compile(r'[a-f0-9]{64}')
+_ID=re.compile(r'[a-f0-9]{32}')
+
+
+def _exists(db):
+    return db.execute('SELECT 1 FROM sqlite_schema WHERE type=? AND name=?',('table',TABLE)).fetchone() is not None
+
+
+def _init(db):
+    db.execute(f'''CREATE TABLE IF NOT EXISTS {TABLE} (
+       id TEXT PRIMARY KEY, uid TEXT NOT NULL, source_revision TEXT NOT NULL,
+       transcript_revision TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+       project TEXT NOT NULL, UNIQUE(uid,source_revision,transcript_revision,start_ms,end_ms,project))''')
+    for action in ('DELETE','UPDATE'):
+        where='' if action=='DELETE' else 'WHEN OLD.uid IS NOT NEW.uid OR OLD.source_revision IS NOT NEW.source_revision OR OLD.revision IS NOT NEW.revision'
+        db.execute(f'''CREATE TRIGGER IF NOT EXISTS project_segment_transcript_{action} AFTER {action}
+            ON audio_segment_sets {where} BEGIN DELETE FROM {TABLE} WHERE uid=OLD.uid; END''')
+    # The ordinary project relation is the stable independently confirmed identity.
+    for action in ('DELETE','UPDATE'):
+        db.execute(f'''CREATE TRIGGER IF NOT EXISTS project_segment_anchor_{action} AFTER {action}
+            ON {trend.TABLE} WHEN OLD.kind='项目' AND OLD.entity_id<>'' AND NOT EXISTS
+            (SELECT 1 FROM {trend.TABLE} WHERE kind='项目' AND entity_id=OLD.entity_id)
+            BEGIN DELETE FROM {TABLE} WHERE project=OLD.entity_id; END''')
+
+
+def _names(db):
+    if not trend.exists(db):return {}
+    names={}
+    for i,(project,name) in enumerate(db.execute(f"SELECT DISTINCT entity_id,name FROM {trend.TABLE} WHERE kind='项目' AND entity_id<>'' ORDER BY entity_id,name")):
+        if i>=LIMIT:raise ValueError('项目关系超过上限。')
+        names.setdefault(project,set()).add(name)
+    return {k:' / '.join(sorted(v))[:100] for k,v in names.items()}
+
+
+def choices(db):
+    names=_names(db)
+    counts=Counter(names.values())
+    return tuple((k,name+(f' · {k[:8]}' if counts[name]>1 else '')) for k,name in sorted(names.items(),key=lambda p:(p[1],p[0])))
+
+
+def _ref(row):return audio.SegmentRef((row[1],),row[2],row[3],row[4],row[5])
+
+
+def _valid(db,ref):
+    if not isinstance(ref,audio.SegmentRef):return False
+    if hasattr(audio,'validate_ref'):return audio.validate_ref(db,ref)
+    src=audio.source(db,ref.key)
+    if not src or src.revision!=ref.source_revision:return False
+    trans=audio.get(db,src)
+    return bool(trans and trans.revision==ref.transcript_revision and any(s.checked and s.start_ms==ref.start_ms and s.end_ms==ref.end_ms for s in trans.segments))
+
+
+def validate_row(row):
+    if not isinstance(row,(tuple,list)) or len(row)!=7:raise ValueError('无效片段项目关系。')
+    r=tuple(row)
+    if (not isinstance(r[0],str) or not _ID.fullmatch(r[0]) or any(not isinstance(x,str) or not _HEX.fullmatch(x) for x in r[1:4])
+        or type(r[4]) is not int or type(r[5]) is not int or not 0<=r[4]<r[5]<=audio.MAX_MS
+        or not isinstance(r[6],str) or not _ID.fullmatch(r[6])):raise ValueError('无效片段项目关系。')
+    return r
+
+
+def _logical(db,row):
+    if not _exists(db):return None
+    return db.execute(f'SELECT * FROM {TABLE} WHERE uid=? AND source_revision=? AND transcript_revision=? AND start_ms=? AND end_ms=? AND project=?',row[1:]).fetchone()
+
+
+def _native_row(db,row):
+    if _valid(db,_ref(row)):return row
+    src=audio.source(db,(row[1],))
+    if not src or src.revision!=row[2]:return None
+    doc=audio.get(db,src)
+    if doc is None:return None
+    checked=tuple(c for c in doc.segments if c.checked)
+    if not checked or audio._hash(audio._encoded(src,checked))!=row[3]:return None
+    native=(*row[:3],doc.revision,*row[4:])
+    return native if _valid(db,_ref(native)) else None
+
+
+def classify_row(db,row):
+    row=validate_row(row)
+    row=_native_row(db,row)
+    if row is None or row[-1] not in _names(db):return 'missing'
+    if _exists(db):
+        same_id=db.execute(f'SELECT * FROM {TABLE} WHERE id=?',(row[0],)).fetchone()
+        if same_id:return 'same' if tuple(same_id)==row else 'conflict'
+    return 'conflict' if _logical(db,row) else 'new'
+
+
+def restore_row(db,row):
+    state=classify_row(db,row)
+    if state=='same':return False
+    if state!='new':raise ValueError('片段关系来源缺失或冲突。')
+    _init(db)
+    db.execute(f'INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?)',_native_row(db,tuple(row)))
+    return True
+
+
+def export_rows(db):
+    if not _exists(db):return ()
+    portable={r[0]:r[2] for r in audio.export_rows(db)}
+    return tuple((*r[:3],portable[r[1]],*r[4:]) for r in db.execute(f'SELECT * FROM {TABLE} ORDER BY id') if r[1] in portable and classify_row(db,tuple(r))=='same')
+
+
+def _write(store,op):
+    db=store.db
+    if db.in_transaction:raise ValueError('本机事务尚未结束。')
+    existed=_exists(db)
+    before=tuple(tuple(r) for r in db.execute(f"SELECT * FROM {TABLE}")) if existed else ()
+    checkpoint_clean=getattr(store,"checkpoint",None)==db.total_changes
+    try:
+        with db: result=op(db)
+        if result:store.flush()
+        return result
+    except BaseException:
+        # Restore only this index; deserialize after DDL can retain stale SQLite schema cache.
+        db.rollback()
+        with db:
+            if existed:
+                db.execute(f"DELETE FROM {TABLE}")
+                db.executemany(f"INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?)",before)
+            elif _exists(db):
+                for action in ("DELETE","UPDATE"):
+                    db.execute(f"DROP TRIGGER IF EXISTS project_segment_transcript_{action}")
+                    db.execute(f"DROP TRIGGER IF EXISTS project_segment_anchor_{action}")
+                db.execute(f"DROP TABLE {TABLE}")
+        if checkpoint_clean:store.checkpoint=db.total_changes
+        raise
+
+
+def associate(store,project_id,ref):
+    if not _valid(store.db,ref):raise ValueError('仅能关联当前已校对片段。')
+    row=(uuid.uuid4().hex,ref.key[0],ref.source_revision,ref.transcript_revision,ref.start_ms,ref.end_ms,project_id)
+    row=validate_row(row)
+    return _write(store,lambda db:False if _logical(db,row) and project_id in _names(db) else restore_row(db,row))
+
+
+def disassociate(store,project_id,ref):
+    if not _valid(store.db,ref):raise ValueError('当前片段版本已改变。')
+    def op(db):
+        if not _exists(db):return False
+        return bool(db.execute(f'DELETE FROM {TABLE} WHERE uid=? AND source_revision=? AND transcript_revision=? AND start_ms=? AND end_ms=? AND project=?',(*ref.key,ref.source_revision,ref.transcript_revision,ref.start_ms,ref.end_ms,project_id)).rowcount)
+    return _write(store,op)
+
+
+def associations(db,ref):
+    if not _exists(db) or not _valid(db,ref):return ()
+    names=_names(db)
+    return tuple(p for p, in db.execute(f'SELECT project FROM {TABLE} WHERE uid=? AND source_revision=? AND transcript_revision=? AND start_ms=? AND end_ms=? ORDER BY project',(*ref.key,ref.source_revision,ref.transcript_revision,ref.start_ms,ref.end_ms)) if p in names)
+
+
+def scoped(db,scope,project_id=None):
+    """Only exact confirmed versions overlapping the authorized half-open range."""
+    if 'audio' not in scope.sources or not _exists(db):return ()
+    lo,hi=scope.bounds();names=_names(db);out=[]
+    sql=f'SELECT * FROM {TABLE}'+(' WHERE project=?' if project_id else '')+' ORDER BY id'
+    for i,row in enumerate(db.execute(sql,(project_id,) if project_id else ())):
+        if i>=LIMIT:raise ValueError('片段关系超过上限。')
+        if row[-1] not in names:continue
+        ref=_ref(row);src=audio.source(db,ref.key)
+        if not src or src.revision!=ref.source_revision:continue
+        a=src.start+timedelta(milliseconds=ref.start_ms);b=src.start+timedelta(milliseconds=ref.end_ms)
+        if a<hi and b>lo and _valid(db,ref):out.append((tuple(row),src,a,b,names[row[-1]]))
+    return tuple(out)
