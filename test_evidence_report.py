@@ -12,6 +12,7 @@ import evidence_report_page as ui
 import evidence_report_sources as es
 import hub
 import memory
+import memory_tasks as tasks
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
@@ -155,6 +156,82 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(p.output.toPlainText(),"")
         self.assertEqual(p.original.toPlainText(),"")
         self.assertIsNone(p.report)
+
+    @patch("evidence_report_page.windows.unlocked",return_value=True)
+    def test_regenerate_reuses_existing_task_without_resetting_state(self,unlocked):
+        p=self.p
+        p.generate()
+        p.create()
+        rows=lambda:[row[0] for row in self.store.db.execute(
+            "SELECT id FROM notes WHERE title LIKE ?",(tasks.PREFIX+"%",))]
+        uid=rows()[0]
+        saved=tasks.transition(self.store,uid,1,"done")
+        p.generate()
+        self.host.confirm.reset_mock()
+        p.create()
+        self.assertEqual(rows(),[uid])
+        self.assertEqual(tasks.load(self.store.db,uid).task,saved)
+        self.assertEqual(len(tasks.history(self.store.db,uid)),2)
+        self.host.confirm.assert_not_called()
+        self.assertIn("待办与决策",p.status.text())
+        self.assertIn("已完成",p.status.text())
+
+    @patch("evidence_report_page.windows.unlocked",return_value=True)
+    def test_report_task_distinguishes_same_title_source_and_revision(self,unlocked):
+        p=self.p
+        memory.note(self.store.db,"会议","待办：核对会议记录。",datetime.now())
+        p.generate()
+        self.assertEqual(p.action.count(),2)
+        for i in range(2):
+            p.action.setCurrentIndex(i)
+            p.create()
+        read_ids=lambda:{row[0] for row in self.store.db.execute(
+            "SELECT id FROM notes WHERE title LIKE ?",(tasks.PREFIX+"%",))}
+        first_ids=read_ids()
+        self.assertEqual(len(first_ids),2)
+        seen_refs={tasks.load(self.store.db,uid).task.draft.refs[0].key for uid in first_ids}
+        self.assertEqual(len(seen_refs),2)
+        changed_key=p.report.records[0].ref.key
+        with self.store.db:
+            self.store.db.execute("UPDATE notes SET body=body || ? WHERE id=?",("\n新的原始内容",*changed_key))
+        p.create()
+        self.assertEqual(read_ids(),first_ids)
+        p.generate()
+        p.action.setCurrentIndex(0)
+        self.assertEqual(p.report.records[0].ref.key,changed_key)
+        p.create()
+        newer_ids=read_ids()-first_ids
+        self.assertEqual(len(newer_ids),1)
+        current=tasks.load(self.store.db,newer_ids.pop()).task.draft.refs[0]
+        self.assertEqual(current.key,changed_key)
+        previous=next(tasks.load(self.store.db,uid).task.draft.refs[0] for uid in first_ids
+                      if tasks.load(self.store.db,uid).task.draft.refs[0].key==changed_key)
+        self.assertNotEqual(current.revision,previous.revision)
+
+    @patch("evidence_report_page.windows.unlocked",return_value=True)
+    def test_report_task_confirmation_does_not_outlive_revocation_or_lock(self,unlocked):
+        p=self.p
+        for lock in (False,True):
+            with self.subTest(lock=lock):
+                p.sources["notes"].setChecked(True)
+                unlocked.return_value=True
+                p.generate()
+
+                def confirm(*_):
+                    if lock:
+                        unlocked.return_value=False
+                    else:
+                        p.sources["notes"].setChecked(False)
+                    return True
+
+                self.host.confirm.reset_mock()
+                self.host.confirm.side_effect=confirm
+                p.create()
+                self.host.confirm.assert_called_once()
+                self.assertIsNone(p.report)
+                self.assertEqual(p.original.toPlainText(),"")
+                self.assertIsNone(self.store.db.execute(
+                    "SELECT 1 FROM notes WHERE title LIKE ?",(tasks.PREFIX+"%",)).fetchone())
 
     @patch("evidence_report_page.windows.unlocked",return_value=True)
     @patch("evidence_report_page.ai.request_model")

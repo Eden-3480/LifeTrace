@@ -1,4 +1,5 @@
 """Beta task/decision state and evidence tests; synthetic SQLite only."""
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 import os
 from pathlib import Path
@@ -99,6 +100,81 @@ class TaskData(unittest.TestCase):
         self.assertIsNone(tasks.load(self.db,t.uid))
         self.assertEqual(self.db.execute("SELECT count(*) FROM memory_task_items").fetchone()[0],0)
         self.assertEqual(self.db.execute("SELECT count(*) FROM memory_task_history").fetchone()[0],0)
+
+    def test_report_task_matches_legacy_initial_draft_until_retained_note_expires(self):
+        quote="待办：先做测试"
+        initial=tasks.Draft(quote,quote,refs=(self.ref,))
+        yesterday=(date.today()-timedelta(days=1)).isoformat()
+        # Simulate a task saved by the first v2.1 candidate with no new index.
+        legacy=tasks.create(self.store,"task",initial,yesterday)
+        revised=tasks.revise(self.store,legacy.uid,legacy.revision,tasks.Draft("修订标题","保留用户修改"))
+        done=tasks.transition(self.store,revised.uid,revised.revision,"done")
+        # The note wall-clock interpretation can change across time zones;
+        # a matching key, revision and quote still identify the same candidate.
+        translated=replace(self.ref,end=self.ref.end+timedelta(hours=1))
+        self.assertEqual(tasks.report_task(self.db,translated,quote).task,done)
+        before=self.db.total_changes
+        with patch.object(self.store,"flush") as flush:
+            view,created=tasks.create_report_task(self.store,translated,quote)
+            flush.assert_not_called()
+        self.assertFalse(created)
+        self.assertEqual(view.task,done)
+        self.assertEqual(self.db.total_changes,before)
+        another,new=tasks.create_report_task(self.store,self.ref,"待办：再做一项")
+        self.assertTrue(new)
+        self.assertNotEqual(another.uid,done.uid)
+        with self.db:
+            retention.prune(self.db,{"notes":1},date.today())
+        self.assertIsNone(tasks.load(self.db,legacy.uid))
+        self.assertIsNone(tasks.report_task(self.db,self.ref,quote))
+        recreated,created=tasks.create_report_task(self.store,self.ref,quote)
+        self.assertTrue(created)
+        self.assertNotEqual(recreated.uid,legacy.uid)
+
+    def test_report_task_archive_restores_snapshot_not_dedupe_history(self):
+        quote="待办：先做测试"
+        task,created=tasks.create_report_task(self.store,self.ref,quote)
+        self.assertTrue(created)
+        other=Store(":memory:")
+        self.addCleanup(other.db.close)
+        with tempfile.TemporaryDirectory() as folder:
+            archive_page.backup(self.store,Path(folder),"synthetic-test-passphrase")
+            archive_page.backup(other,Path(folder),"synthetic-test-passphrase",restore=True)
+        self.assertIsNone(tasks.load(other.db,task.uid).task)
+        self.assertIsNone(tasks.report_task(other.db,self.ref,quote))
+        self.assertIsNone(other.db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name=?",(tasks.HISTORY,)).fetchone())
+
+    @unittest.skipUnless(os.name=="nt","Windows DPAPI")
+    def test_report_task_failed_flush_and_vault_reopen(self):
+        from vault import Vault
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)
+            store=Vault(path)
+            try:
+                memory.note(store.db,"合成源","待办：复查交付")
+                store.flush()
+                hit=kb.search(store.db,"今天 “复查交付”",{"notes"}).hits[0]
+                ref=tasks.reference(store.db,hit)
+                quote="待办：复查交付"
+                snapshot=store.path.read_bytes()
+                with patch.object(store,"flush",side_effect=OSError("synthetic failure")):
+                    with self.assertRaises(OSError):
+                        tasks.create_report_task(store,ref,quote)
+                self.assertEqual(store.path.read_bytes(),snapshot)
+                self.assertIsNone(tasks.report_task(store.db,ref,quote))
+                task,created=tasks.create_report_task(store,ref,quote)
+                self.assertTrue(created)
+            finally:
+                store.db.close()
+            reopened=Vault(path)
+            try:
+                match,created=tasks.create_report_task(reopened,ref,quote)
+                self.assertFalse(created)
+                self.assertEqual(match.task,task)
+                self.assertEqual(len(tasks.history(reopened.db,task.uid)),1)
+            finally:
+                reopened.db.close()
 
     def test_corrupt_history_refuses_edit(self):
         t=tasks.create(self.store,"task",self.draft)

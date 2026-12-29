@@ -31,7 +31,6 @@ class EvidenceReportPage(QWidget):
         self.report=self.pending=self.job=None
         self.generation=0
         self.enhanced=None
-        self.created=set()
         self.watch_revision=None
         self.saved_refs=()
         self.saved_uid=None
@@ -159,7 +158,6 @@ class EvidenceReportPage(QWidget):
     def clear(self,*_):
         self.generation+=1
         self.pending=self.report=self.enhanced=None
-        self.created.clear()
         self.watch_revision=None
         self.saved_refs=()
         self.saved_uid=None
@@ -364,14 +362,31 @@ class EvidenceReportPage(QWidget):
         if not selected:return
         n,quote=selected
         ref=self.report.records[n-1].ref
-        if ref.kind not in memory_tasks.SOURCE_KINDS or (n,quote) in self.created:return
+        db=self.host.store.db
         generation=self.generation
-        if not self.host.confirm("核对待办建议",quote+"\n查看原件并确认建议？"):return
-        if generation!=self.generation or not self.valid():return
-        if not self.host.confirm("确认新建待办",quote) or generation!=self.generation or not self.valid():return
         try:
-            memory_tasks.create(self.host.store,"task",memory_tasks.Draft(quote[:100],quote,refs=(ref,)))
-            self.created.add((n,quote))
-            self.status.setText("待办已保存，未自动确认决定。")
+            existing=memory_tasks.report_task(db,ref,quote)
+            if existing:
+                self.existing_task(existing)
+                return
+            original=self.report.read(db,n,self.scope())
+            if original is None:
+                self.valid()
+                return
+            self.number.setValue(n)
+            self.original.setPlainText(original)
+            if not self.host.confirm("核对待办建议",quote+"\n请核对页面下方显示的原件。"):return
+            if generation!=self.generation or not self.valid():return
+            if not self.host.confirm("确认新建待办",quote) or generation!=self.generation or not self.valid():return
+            result,created=memory_tasks.create_report_task(self.host.store,ref,quote)
+            if created:
+                self.status.setText("待办已保存，未自动确认决定。")
+            else:
+                self.existing_task(result)
         except (ValueError,OSError,sqlite3.Error) as e:
             self.status.setText(str(e) if isinstance(e,ValueError) else "无法确认待办保存。")
+
+    def existing_task(self, view):
+        state=memory_tasks.STATES["task"][view.task.state] if view.task else "仅快照"
+        self.status.setText(f"此建议已有待办（{view.day} · {state}），未重复新建。"
+                            "请到「数字记忆 → 待办与决策」按记录日期回查。")
