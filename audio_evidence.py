@@ -292,3 +292,138 @@ class PlaybackBar(QWidget):
     def hideEvent(self,event):
         self.stop()
         super().hideEvent(event)
+
+
+# Structured playback slices only explicitly selected millisecond ranges.
+# Audio is decrypted to stdin and decoded in this killable child process;
+# neither the source nor the audition sequence is ever written to disk.
+RANGE_SLICE = r"""
+import json,wave
+ranges=json.loads(sys.argv[1])
+if not isinstance(ranges,list) or not 1<=len(ranges)<=2000:
+    sys.exit(4)
+last=0
+buf=io.BytesIO()
+with wave.open(buf,"wb") as clip:
+    clip.setparams((1,2,16000,0,"NONE",""))
+    for a,b in ranges:
+        if not (type(a) is int and type(b) is int and last<=a<b<=1800000):
+            sys.exit(4)
+        data=samples[a*32:b*32]
+        if not data:
+            sys.exit(4)
+        clip.writeframesraw(data)
+        last=b
+"""
+PLAY_RANGES = recording_review.DECODER + RANGE_SLICE + r"""
+import winsound
+raw=buf.getvalue()
+while True:
+    winsound.PlaySound(raw,winsound.SND_MEMORY|winsound.SND_NODEFAULT)
+    if sys.argv[2]!="1":
+        break
+"""
+
+
+class RangePlayback(QWidget):
+    """A shared in-memory player for explicitly selected checked ranges."""
+    def __init__(self, host, media):
+        super().__init__()
+        self.host, self.media = host, media
+        self.process = self.permission = None
+        self.guard = QTimer(self)
+        self.guard.timeout.connect(self.check)
+        self.deadline = QTimer(self)
+        self.deadline.setSingleShot(True)
+        self.deadline.timeout.connect(self.stop)
+        layout=QHBoxLayout(self)
+        layout.setContentsMargins(0,0,0,0)
+        self.status=QLabel("尚未播放原声。")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
+        self.cancel=QPushButton("停止原声")
+        self.cancel.setEnabled(False)
+        self.cancel.clicked.connect(self.stop)
+        layout.addWidget(self.status,1)
+        layout.addWidget(self.cancel)
+
+    def allowed(self, check):
+        try:
+            return windows.unlocked() and not getattr(self.host,"blocked",False) and bool(check())
+        except (OSError, ValueError, sqlite3.Error, RuntimeError):
+            return False
+
+    def start(self, source, ranges, permission, loop=False):
+        self.stop()
+        previous=0
+        if not isinstance(ranges,(tuple,list)) or not 1<=len(ranges)<=2000:
+            return False
+        for a,b in ranges:
+            if type(a) is not int or type(b) is not int or not previous<=a<b<=source.duration_ms:
+                return False
+            previous=b
+        if not self.allowed(permission):
+            return False
+        runtime=recording_review.local_runtime()
+        if not runtime:
+            self.status.setText("请安装本机 Python 与 PyAV，未打开原件。")
+            return False
+        desc=("将只播放本次所选的原声音频区间。确认周围环境适合播放；"
+              "锁屏、权限失效或关闭窗口立即停止。")
+        if not self.host.confirm("确认播放原声",desc) or not self.allowed(permission):
+            return False
+        try:
+            raw=self.media.read(source.digest)
+            if len(raw)>MAX_SIZE or hashlib.sha256(raw).hexdigest()!=source.digest:
+                raise ValueError()
+        except (ValueError,OSError):
+            self.status.setText("本机加密原件缺失或校验失败。")
+            return False
+        if not self.allowed(permission):
+            return False
+        self.permission=permission
+        proc=self.process=QProcess(self)
+        proc.setStandardErrorFile(QProcess.nullDevice())
+        proc.setStandardOutputFile(QProcess.nullDevice())
+        proc.finished.connect(lambda code,_: self.finished(proc,code))
+        proc.errorOccurred.connect(lambda error:self.finished(proc,-1)
+                                   if error==QProcess.FailedToStart else None)
+        timer=300000 if loop else sum(b-a for a,b in ranges)+60000
+        argv=["-I","-c",PLAY_RANGES,json.dumps(ranges,separators=(",",":")),"1" if loop else "0"]
+        self.guard.start(200)
+        self.deadline.start(timer)
+        self.cancel.setEnabled(True)
+        self.status.setText("播放中 · "+display(ranges[0][0])+("（循环最多 5 分钟）" if loop else ""))
+        proc.start(runtime,argv)
+        if self.process is proc:
+            proc.write(raw)
+            proc.closeWriteChannel()
+        return self.process is proc
+
+    def check(self):
+        if self.process is not None and not self.allowed(self.permission):
+            self.stop()
+            self.status.setText("本次权限或原件已失效，播放已停止。")
+
+    def finished(self,proc,code):
+        if proc is self.process:
+            self.stop()
+            self.status.setText("播放完成。" if code==0 else
+                                "无法播放；请核对本机 Python、PyAV、音频设备与原件时间码。")
+
+    def stop(self,*_):
+        self.guard.stop()
+        self.deadline.stop()
+        proc,self.process=self.process,None
+        self.permission=None
+        self.cancel.setEnabled(False)
+        if proc:
+            if proc.state()!=QProcess.NotRunning:
+                proc.kill()
+                proc.waitForFinished(2000)
+            proc.deleteLater()
+            self.status.setText("原声已停止。")
+
+    def hideEvent(self,event):
+        self.stop()
+        super().hideEvent(event)

@@ -1,5 +1,5 @@
 """Explicit offline speech recognition, editable draft and time-adjacent activity."""
-from datetime import timedelta
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushB
                                QPlainTextEdit, QFileDialog, QMessageBox)
 import hub
 import memory
+import audio_segments
+import windows
 
 # Static child program. -I isolates the external interpreter from the checkout and .deps.
 # Data arrives through stdin, never through argv. The only model accepted is local Whisper tiny.
@@ -41,6 +43,108 @@ for segment in out.get("segments",()):
 result="\n".join(lines) or out["text"].strip()
 sys.stdout.buffer.write(result.encode("utf-8"))
 """
+# Same default offline engine, but explicitly version the machine result. The
+# human-readable text remains available for legacy untimed, editable notes.
+STRUCTURED_RESULT = r"""
+import json,math
+lines=[]
+segments=[]
+for part in out.get("segments",())[:2000]:
+    text=part["text"].strip()
+    if not text:
+        continue
+    a,b=part.get("start"),part.get("end")
+    if type(a) in (int,float) and math.isfinite(a) and a>=0:
+        seconds,ms=divmod(round(a*1000),1000)
+        lines.append(f"[{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}.{ms:03}] {text}")
+        if type(b) in (int,float) and math.isfinite(b) and b>a:
+            segments.append([round(a*1000),round(b*1000),text])
+    else:
+        lines.append(text)
+result=("\n".join(lines) or out.get("text","").strip())[:100000]
+try:
+    payload=json.dumps({"text":result,"segments":segments},ensure_ascii=False,separators=(",",":"))
+    if len(payload)>680000:
+        payload=json.dumps({"text":result,"segments":[]},ensure_ascii=False,separators=(",",":"))
+    sys.stdout.buffer.write(("LifeTraceSegments/1\n"+payload).encode("utf-8"))
+except UnicodeError:
+    sys.exit(4)
+"""
+
+
+def parse_result(raw, duration):
+    from audio_segments import Segment, _validated
+    if not isinstance(raw, bytes) or len(raw)>2_800_000:
+        return "", ()
+    try:
+        output=raw.decode("utf8").strip()
+    except UnicodeError:
+        return "", ()
+    marker="LifeTraceSegments/1\n"
+    if not output.startswith(marker):
+        return output[:100000], ()
+    try:
+        doc=json.loads(output[len(marker):])
+        body=doc["text"]
+        spans=doc["segments"]
+        if not isinstance(body,str) or len(body)>100000 or "\0" in body or not isinstance(spans,list):
+            return "", ()
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return "", ()
+    try:
+        cues=_validated([Segment(*item) for item in spans],duration) if spans else ()
+    except (ValueError, TypeError):
+        # Do not guess boundaries or synthesize trusted timecodes.
+        cues=()
+    return body, cues
+
+
+# 20 ms frames, absolute threshold around -42 dBFS, bridge gaps shorter
+# than 200ms. Output suggestions only; no modified audio ever leaves the worker.
+SILENCE = DECODER + r"""
+import array,json
+pcm=array.array("h")
+pcm.frombytes(samples)
+if sys.byteorder!="little":
+    pcm.byteswap()
+active=[]
+step=320
+for i in range(0,len(pcm),step):
+    frame=pcm[i:i+step]
+    if sum(n*n for n in frame) >= len(frame)*260**2:
+        a=i*1000//16000
+        b=(i+len(frame))*1000//16000
+        if b>a:
+            if active and a-active[-1][1]<200:
+                active[-1][1]=b
+            else:
+                active.append([a,b])
+duration=int(sys.argv[1])
+suggestions=[[a,min(b,duration)] for a,b in active if 0<=a<min(b,duration)]
+sys.stdout.buffer.write(json.dumps(suggestions[:2000]).encode("ascii"))
+"""
+
+
+def parse_silence(raw, duration):
+    if not isinstance(raw,bytes) or len(raw)>80_000:
+        raise ValueError("静音建议超出限制。")
+    try:
+        data=json.loads(raw)
+    except (UnicodeError, RecursionError) as exc:
+        raise ValueError("静音建议无效。") from exc
+    if not isinstance(data,list) or len(data)>2000:
+        raise ValueError("静音建议无效。")
+    result=[]
+    last=0
+    for pair in data:
+        if (not isinstance(pair,list) or len(pair)!=2 or any(type(x) is not int for x in pair)
+                or not last<=pair[0]<pair[1]<=duration):
+            raise ValueError("静音建议时间无效。")
+        a,b=pair
+        result.append((a,b))
+        last=b
+    return tuple(result)
+
 WORKER = r"""
 import hashlib,sys,os
 from pathlib import Path
@@ -55,7 +159,7 @@ torch.set_num_threads(min(4,os.cpu_count() or 1))
 audio=np.frombuffer(samples,np.int16).astype(np.float32)/32768
 net=whisper.load_model(str(model),device="cpu")
 out=net.transcribe(audio,fp16=False,verbose=None,temperature=0,condition_on_previous_text=False)
-""" + FORMAT_SEGMENTS
+""" + STRUCTURED_RESULT
 
 
 def local_runtime():
@@ -93,8 +197,18 @@ def local_tools(parent):
 def nearby(db, event):
     a,b=hub.instant(event["start"]),hub.instant(event["end"])
     start,end=a.timestamp()-900,b.timestamp()+900
-    rows=hub.timeline(db,(a.date()-timedelta(days=2)).isoformat(),(b.date()+timedelta(days=2)).isoformat())
-    return [r for r in rows if r["kind"]!="audio" and r["start"]<=end and r["end"]>=start][:100]
+    # The recording review action authorizes surrounding activity, not
+    # health, bills, or other recordings. Filter before decoding payloads.
+    rows=[dict(kind="phone",start=stamp,event=json.loads(payload))
+          for stamp,payload in db.execute("""SELECT start,payload FROM hub_events
+              WHERE kind='phone' AND start<=? AND end>=? ORDER BY start DESC,uid LIMIT 100""",(end,start))]
+    for table in ("activity_intervals","archive"):
+        for app,left,right,off in db.execute(f"""SELECT app,start,end,offset FROM {table}
+                WHERE start<=? AND end>=? ORDER BY start DESC,id LIMIT 100""",(end,start)):
+            rows.append(dict(kind="windows",start=left,event=dict(kind="windows",
+                start=memory.local(left,off).isoformat(),end=memory.local(right,off).isoformat(),
+                data=dict(app=app))))
+    return sorted(rows,key=lambda r:r["start"],reverse=True)[:100]
 
 
 def launch_assistant(window, event):
@@ -116,6 +230,9 @@ class Review(QDialog):
         self.setWindowTitle("录音复盘")
         self.resize(740,540)
         self.sending=False
+        self.segments=()
+        self.segment_dialog=None
+        self.source=audio_segments.source(window.store.db,(hub.validate(event,True)[0],))
         self.process=QProcess(self)
         self.process.setStandardErrorFile(QProcess.nullDevice())
         self.process.finished.connect(self.complete)
@@ -123,7 +240,9 @@ class Review(QDialog):
         self.limit=QTimer(self)
         self.limit.setSingleShot(True)
         self.limit.timeout.connect(self.stop)
-        self.finished.connect(self.stop)
+        self.guard=QTimer(self)
+        self.guard.timeout.connect(self.check)
+        self.finished.connect(self.wipe)
         layout=QVBoxLayout(self)
         self.state=QLabel("可粘贴文字或调用本机 Whisper tiny，最长 30 分钟。保留段首时间码可在记忆问答中定位试听。")
         self.state.setWordWrap(True)
@@ -149,6 +268,36 @@ class Review(QDialog):
         add("查看同时段记录",self.related)
         self.save=add("保存笔记",lambda:self.commit(False))
         self.ask=add("保存并转到 AI 助理",lambda:self.commit(True))
+        self.segment_button=add("校对片段…",self.open_segments)
+        self.segment_button.setEnabled(self.source is not None)
+
+    def current_source(self):
+        return (self.source is not None and windows.unlocked() and not getattr(self.host,"blocked",False)
+                and self.source.digest==self.digest
+                and audio_segments.source(self.host.store.db,self.source.key)==self.source)
+
+    def check(self):
+        if not windows.unlocked() or getattr(self.host,"blocked",False):
+            self.reject()
+        elif self.process.state()!=QProcess.NotRunning and not self.current_source():
+            self.stop()
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        self.guard.start(200)
+
+    def open_segments(self):
+        import segment_page
+        if not self.current_source() or not segment_page._file_available(self.media,self.source):
+            self.state.setText("原件缺失、已变化或超过 30 分钟；普通文字可独立保存。")
+            return
+        dialog=self.segment_dialog=segment_page.SegmentEditor(
+            self,self.host,self.source,self.segments,self.current_source)
+        try:
+            dialog.exec()
+        finally:
+            self.segment_dialog=None
+            dialog.deleteLater()
 
     def related(self):
         rows=nearby(self.host.store.db,self.record)
@@ -160,6 +309,7 @@ class Review(QDialog):
         for b in (self.run,self.save,self.ask):
             b.setEnabled(not on)
         self.cancel.setEnabled(on)
+        self.segment_button.setEnabled(not on and self.source is not None)
         self.text.setReadOnly(on)
 
     def recognize(self):
@@ -174,7 +324,10 @@ class Review(QDialog):
             return
         if not model:
             return
-        if not self.host.confirm("本地转写",f"将解密这一段录音，交给本机 Python、PyAV 和 Whisper 识别。请确认程序可信。\n{python}\n不会请求云端模型。继续？"):
+        if not self.current_source():
+            self.state.setText("录音原件已失效，无法生成分段转写。")
+            return
+        if not self.host.confirm("本地转写",f"将解密这一段录音，交给本机 Python、PyAV 和 Whisper 识别。请确认程序可信。\n{python}\n不会请求云端模型。继续？") or not self.current_source():
             return
         try:
             raw=self.media.read(self.digest)
@@ -196,6 +349,15 @@ class Review(QDialog):
             self.state.setText("已停止转写。")
         self.running(False)
 
+    def wipe(self,*args):
+        self.guard.stop()
+        if self.segment_dialog is not None:
+            self.segment_dialog.reject()
+        self.stop()
+        self.segments=()
+        self.text.clear()
+        self.context.clear()
+
     def failed(self,*args):
         self.limit.stop()
         self.running(False)
@@ -204,8 +366,12 @@ class Review(QDialog):
     def complete(self,code,*args):
         self.limit.stop()
         self.running(False)
-        draft=bytes(self.process.readAllStandardOutput()).decode("utf-8",errors="replace").strip()
+        raw=bytes(self.process.readAllStandardOutput())
+        if not self.current_source():
+            return
+        draft,cues=parse_result(raw,self.source.duration_ms)
         if code==0 and draft:
+            self.segments=cues
             self.text.setPlainText(draft)
             self.state.setText("已生成草稿。分段时间为估算值，请校对时间码、文字和人名后再保存。")
         elif code==3:
