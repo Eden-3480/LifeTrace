@@ -7,7 +7,7 @@ import time
 
 from PySide6.QtCore import QDate,QTimer
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QCheckBox,QComboBox,
-    QDateEdit,QPushButton,QLineEdit,QPlainTextEdit,QSpinBox,QListWidget)
+    QDateEdit,QPushButton,QLineEdit,QPlainTextEdit,QSpinBox,QListWidget,QScrollArea)
 import assistant_page as ai
 import evidence_report as er
 import evidence_report_sources as es
@@ -32,9 +32,16 @@ class EvidenceReportPage(QWidget):
         self.generation=0
         self.enhanced=None
         self.created=set()
+        self.watch_revision=None
         self.saved_refs=()
         self.saved_uid=None
-        layout=QVBoxLayout(self)
+        outer=QVBoxLayout(self)
+        scroll=QScrollArea()
+        scroll.setWidgetResizable(True)
+        panel=QWidget()
+        scroll.setWidget(panel)
+        outer.addWidget(scroll)
+        layout=QVBoxLayout(panel)
         def row(*widgets):
             line=QHBoxLayout()
             for w in widgets: line.addWidget(w)
@@ -112,6 +119,10 @@ class EvidenceReportPage(QWidget):
         for field in (self.model,self.key): field.textChanged.connect(self.invalidate_preview)
         self.timer=QTimer(self)
         self.timer.timeout.connect(self.poll)
+        self.watch=QTimer(self)
+        self.watch.setInterval(750)
+        self.watch.timeout.connect(self.check_visible)
+        self.watch.start()
         self.change()
         self.refresh()
 
@@ -149,6 +160,7 @@ class EvidenceReportPage(QWidget):
         self.generation+=1
         self.pending=self.report=self.enhanced=None
         self.created.clear()
+        self.watch_revision=None
         self.saved_refs=()
         self.saved_uid=None
         self.citations.clear()
@@ -168,6 +180,36 @@ class EvidenceReportPage(QWidget):
             self.sources[k].setChecked(False)
         self.key.clear()
         self.clear()
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        self.watch_revision=None
+        self.check_visible()
+
+    def check_visible(self):
+        # Foreground capture and other pages may update the same database while
+        # a report is open. Do not leave old evidence visible until the next click.
+        if not self.isVisible():return
+        if (self.report or self.saved_refs) and not windows.unlocked():
+            self.lock()
+            return
+        if self.watch_revision==self.host.store.db.total_changes:return
+        self.watch_revision=self.host.store.db.total_changes
+        if self.report:
+            self.valid()
+        elif self.saved_refs:
+            if not windows.unlocked():
+                self.lock()
+                return
+            try:
+                if es.refs(self.host.store.db,self.saved_uid,self.scope())!=self.saved_refs:
+                    self.clear()
+                    return
+                if any(er.read_reference(self.host.store.db,ref,self.scope()) is None for ref in self.saved_refs):
+                    self.original.clear()
+                    self.status.setText("部分原始来源已失效；请重新核对。")
+            except (ValueError,sqlite3.Error,OSError):
+                self.clear()
 
     def valid(self):
         if not windows.unlocked():
@@ -298,8 +340,8 @@ class EvidenceReportPage(QWidget):
             except (ValueError,sqlite3.Error):return self.clear()
             ref=self.saved_refs[self.number.value()-1]
             if ref.kind not in self.scope().kinds:return self.clear()
-            resolved=review_sources.resolve(self.host.store.db,ref)
-            self.original.setPlainText(resolved.body[:4000] if resolved.item is not None else "来源已失效。")
+            content=er.read_reference(self.host.store.db,ref,self.scope())
+            self.original.setPlainText(content if content is not None else "来源已失效。")
             return
         if self.valid():
             content=self.report.read(self.host.store.db,self.number.value(),self.scope())

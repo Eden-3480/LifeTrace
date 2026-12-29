@@ -50,6 +50,34 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             e.build(self.db,e.Scope(self.scope.first,self.scope.last,frozenset(("bill",)),frozenset()))
 
+    def test_partial_reports_and_saved_reference_never_reveal_outside_range(self):
+        raw=hub.validate(dict(v=1,kind="phone",source="mock",device="mock",id="partial",start=self.a.isoformat(),
+              end=(self.a+timedelta(minutes=20)).isoformat(),data={"app":"OUTSIDE-PHONE"}))
+        hub.commit(self.db,[raw])
+        self.store.set(days=0)
+        for day in (self.scope.first,self.scope.last):
+            scope=e.Scope(day,day,frozenset(("audio","phone")),frozenset(("audio",)),self.z)
+            report=e.build(self.db,scope)
+            self.assertNotIn("检查会议记录",report.text())
+            self.assertNotIn("OUTSIDE-PHONE",report.text())
+            self.assertNotIn("会议录音",report.text())
+            self.assertFalse(report.candidates)
+            for i,record in enumerate(report.records,1):
+                if record.ref.kind=="audio" or "跨越授权边界" in record.excerpt:
+                    self.assertIn("跨越授权边界",report.read(self.db,i,scope))
+                    self.assertNotIn("检查会议记录",report.read(self.db,i,scope))
+            url="https://api.openai.com/v1/chat/completions"
+            body=e.proposal(report,url,"mock")
+            self.assertNotIn("检查会议记录".encode(),body)
+            self.assertNotIn(b"OUTSIDE-PHONE",body)
+            audio=next(i+1 for i,r in enumerate(report.records) if r.ref.kind=="audio")
+            bad={"choices":[{"message":{"content":json.dumps({"order":[{"id":audio,"quote":"检查会议记录"}]})}}]}
+            with self.assertRaises(ValueError):e.validate_response(report,url,bad)
+            uid=es.save(self.store,report,scope,report.text())
+            refs=es.refs(self.db,uid,scope)
+            self.assertTrue(refs)
+            self.assertTrue(all("检查会议记录" not in e.read_reference(self.db,ref,scope) for ref in refs))
+
     def test_mock_schema_and_three_providers(self):
         report=e.build(self.db,self.scope)
         result={"order":[{"id":i+1,"quote":r.excerpt[:8]} for i,r in enumerate(report.records)]}
@@ -172,3 +200,31 @@ class DesktopTests(unittest.TestCase):
         self.store.db.execute("UPDATE notes SET body='edited again' WHERE title='会议'")
         p.submit()
         request.assert_not_called()
+
+
+    @patch("evidence_report_page.windows.unlocked",return_value=True)
+    def test_compact_scroll_and_visible_stale_invalidation(self,unlocked):
+        from PySide6.QtWidgets import QScrollArea
+        p=self.p
+        p.resize(900,640)
+        p.show()
+        self.app.processEvents()
+        self.assertEqual((p.width(),p.height()),(900,640))
+        scroll=p.findChild(QScrollArea)
+        self.assertIsNotNone(scroll)
+        self.assertGreaterEqual(scroll.verticalScrollBar().maximum(),0)
+        p.generate()
+        self.assertIn("核对会议记录",p.output.toPlainText())
+        p.read()
+        self.assertIn("核对会议记录",p.original.toPlainText())
+        self.store.db.execute("UPDATE notes SET body='edited' WHERE title='会议'")
+        p.check_visible()
+        self.assertIsNone(p.report)
+        self.assertEqual(p.output.toPlainText(),"")
+        self.assertEqual(p.original.toPlainText(),"")
+        p.generate()
+        unlocked.return_value=False
+        p.check_visible()
+        self.assertIsNone(p.report)
+        self.assertEqual(p.output.toPlainText(),"")
+        p.hide()

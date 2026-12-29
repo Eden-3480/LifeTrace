@@ -20,6 +20,7 @@ MAX_RECORDS = 4000
 MAX_TOKENS = 60
 MAX_BODY = 32000
 MAX_EXCERPT = 400
+PARTIAL = '跨越授权边界，需扩展日期才能回查完整原件。'
 
 
 def boundary(day, zone):
@@ -52,6 +53,42 @@ class Scope:
             raise ValueError("敏感来源需单独明确授权。")
 
 
+def scoped_metadata(start,end,scope):
+    """Return only clipped instants if the source crosses today's authorized dates."""
+    a,b=boundary(scope.first,scope.zone),boundary(scope.last+timedelta(days=1),scope.zone)
+    start,end=start.astimezone(UTC),end.astimezone(UTC)
+    if not (a<=start<b if start==end else start<b and end>a):
+        return None
+    clipped=(max(a,start),min(b,end))
+    partial=start<a or end>b
+    when=clipped[0].astimezone(scope.zone).strftime("%Y-%m-%d %H:%M")
+    details=(when+" — "+clipped[1].astimezone(scope.zone).strftime("%Y-%m-%d %H:%M")
+             +" / "+PARTIAL)
+    return partial,clipped,when,details
+
+
+def read_reference(db,ref,scope):
+    """Revalidate identity and date/source permission before returning any body."""
+    scope.check()
+    if ref.kind not in scope.kinds:
+        return None
+    # Resolve verifies identity, but its returned body alone does not enforce report scope.
+    result=review_sources.resolve(db,ref)
+    if result.item is None:
+        return None
+    item=result.item
+    if item.kind=="notes":
+        _,row=review.source_row(db,item.kind,item.key)
+        if row is None or not scope.first.isoformat()<=row[1]<=scope.last.isoformat():
+            return None
+        return result.body[:4000]
+    metadata=scoped_metadata(item.start,item.end,scope)
+    if metadata is None:
+        return None
+    partial,_,_,details=metadata
+    return details if partial else result.body[:4000]
+
+
 @dataclass(frozen=True)
 class Report:
     scope: Scope
@@ -71,8 +108,7 @@ class Report:
         evidence = self.records[number-1]
         if evidence.ref.kind not in current.kinds:
             return None
-        result = review_sources.resolve(db, evidence.ref)
-        return result.body[:4000] if result.item is not None else None
+        return read_reference(db,evidence.ref,current)
 
     def text(self, enhanced=None):
         lines = [f"{self.scope.first} — {self.scope.last}  ·  本地证据报告",
@@ -135,10 +171,10 @@ def build(db, scope):
         if len(result)>=MAX_RECORDS:
             raise ValueError("记录过多，请缩小范围；不返回不完整统计。")
         ref=review_sources.Reference(e.kind,e.key,e.revision.hex(),e.end)
-        txt=review.source_body(e,row)
-        interval=(max(a,start),min(b,end))
-        display=start.astimezone(scope.zone).strftime("%Y-%m-%d %H:%M")
-        result.append(Evidence(ref,display,e.title,txt[:MAX_EXCERPT],interval))
+        partial,interval,display,details=scoped_metadata(start,end,scope)
+        title=SOURCES[e.kind] if partial else e.title
+        txt=details if partial else review.source_body(e,row)
+        result.append(Evidence(ref,display,title,txt[:MAX_EXCERPT],interval))
     result.sort(key=lambda e:(e.interval[0],e.ref.kind,e.ref.key))
     totals=[]
     for n in range((scope.last-scope.first).days+1):
