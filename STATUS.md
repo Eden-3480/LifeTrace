@@ -4,6 +4,8 @@
 
 ## 2.2.0 · 开发与候选验收
 
+- [PR #23](https://github.com/Eden-3480/LifeTrace/pull/23) 首轮独立验收发现三项缺陷、四条失败复现，原分支补充修复与自动化回归；保持等待 Codex 独立复验和维护者审查，CI 结果以最终 PR head 为准。
+
 - 从 [main fa80d1b](https://github.com/Eden-3480/LifeTrace/commit/fa80d1be8a33e640a67a9c7c1b74e0d21ae5f625)（[主线 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52493239691) 成功）认领 [#22](https://github.com/Eden-3480/LifeTrace/issues/22)，四线独立工作树，独立集成分支 dot/lifetrace-v2.2。待实际验收与维护者审查；未合并、未发布。
 
 ## 2.1.0 · 已发布 / 已合入
