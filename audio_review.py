@@ -130,5 +130,6 @@ def entries(store,media,prepared,session,offset=0,limit=200):
             state="待校对"
         else:
             state="已收未处理" if prepared else "已收未处理 · 缺模型"
-        result.append(Entry(key,start,title,state,progress,available))
+        result.append(Entry(key,start if isinstance(start,str) else "时间未知",
+                            title if isinstance(title,str) else "录音",state,progress,available))
     return tuple(result),len(rows)>limit

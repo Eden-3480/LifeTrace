@@ -160,8 +160,11 @@ class ReviewBoard(QDialog):
             self.reject()
             return
         try:
-            self.rows,more=audio_review.entries(self.host.store,self.media,
-                    self.prepared() or recording_review.model_prepared(),self.session(),self.offset)
+            prepared=self.prepared() or recording_review.model_prepared()
+            self.rows,more=audio_review.entries(self.host.store,self.media,prepared,self.session(),self.offset)
+            self.note.setText("仅显示已接收原件及安全进度，不加载转写正文。选中后单独授权校对。"
+                if prepared else "缺模型：请在本机准备 Python 3.12、PyAV、openai-whisper 及官方多语言 tiny.pt；"
+                "从录音转写入口手动选模型，不自动下载。也可直接授权并手工校对。")
         except (ValueError,sqlite3.Error,OSError):
             self.rows=()
             more=False
