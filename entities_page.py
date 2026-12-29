@@ -409,6 +409,7 @@ class ScopedRelations(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.owner=parent
+        self.project_dialog=None
         self.scope=None; self.records=[]; self.links=[]; self.candidates=[]; self.page=0; self.version=-1
         self.setWindowTitle('关系核对与长期趋势')
         self.resize(770,550)
@@ -442,7 +443,9 @@ class ScopedRelations(QDialog):
         self.project=QComboBox();self.project.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon);self.project.setMinimumContentsLength(12)
         self.project.currentIndexChanged.connect(self.project_changed)
         self.project_only=QCheckBox('只列当前项目证据');self.project_only.toggled.connect(self.project_changed)
+        self.project_review_button=button('项目回顾…',self.open_project,True)
         box.addLayout(row(QLabel('已确认项目'),self.project,self.project_only,button('图/趋势',self.toggle_graph)))
+        box.addLayout(row(self.project_review_button))
         self.summary=QPlainTextEdit();self.summary.setReadOnly(True)
         self.vis=QStackedWidget();self.vis.addWidget(self.summary);self.graph=Graph();self.vis.addWidget(self.graph);box.addWidget(self.vis,1);self.graph.selected.connect(self.graph_source)
         self.timeline.currentRowChanged.connect(self.open_row);self.timeline.itemActivated.connect(lambda _:self.open_row(self.timeline.currentRow()))
@@ -451,7 +454,26 @@ class ScopedRelations(QDialog):
     def toggle_graph(self):
         self.vis.setCurrentIndex(1-self.vis.currentIndex())
 
+    def open_project(self):
+        try:
+            self.valid()
+            node=self.project.currentData()
+            if not node:
+                return
+            scope=self.scope
+            from project_review_page import ProjectReviewDialog
+            dialog=self.project_dialog=ProjectReviewDialog(self,scope,node,
+                lambda:self.scope==scope and self.project.currentData()==node)
+            try:
+                dialog.exec()
+            finally:
+                self.project_dialog=None
+                dialog.deleteLater()
+        except ValueError as exc:
+            self.status.setText(str(exc))
+
     def project_changed(self,*_):
+        self.project_review_button.setEnabled(self.scope is not None and self.project.currentData() is not None)
         if self.scope:
             self.page=0;self.populate();self.render_trends()
 
@@ -472,6 +494,9 @@ class ScopedRelations(QDialog):
 
     def db(self):return self.owner.store().db
     def clear(self,*_):
+        if self.project_dialog:
+            self.project_dialog.reject()
+        self.project_review_button.setEnabled(False)
         self.scope=None;self.records=[];self.links=[];self.candidates=[];self.page=0;self.version=-1
         for widget in (self.timeline,self.choice,self.target,self.project):
             with QSignalBlocker(widget):widget.clear()

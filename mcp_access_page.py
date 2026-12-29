@@ -1,8 +1,9 @@
 """Explicit local desktop MCP authorization. Does not persist credentials."""
 from datetime import date,timedelta
+import sqlite3
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,
-    QLineEdit,QCheckBox,QPushButton,QPlainTextEdit)
+    QLineEdit,QCheckBox,QPushButton,QPlainTextEdit,QComboBox)
 import windows
 import mcp_memory
 from mcp_broker import Broker
@@ -32,6 +33,27 @@ class AccessPage(QWidget):
             self.sources[kind]=box
             choices.addWidget(box,i//3,i%3)
         layout.addLayout(choices)
+        self.project_enabled=QCheckBox("另行授权项目回顾")
+        self.project_load=QPushButton("查找范围内已确认项目")
+        self.project=QComboBox()
+        self.project.setAccessibleName("本次授权的已确认项目")
+        self.project.setMinimumContentsLength(10)
+        self.project.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        project_row=QHBoxLayout()
+        for field in (self.project_enabled,self.project_load,self.project):
+            project_row.addWidget(field)
+        layout.addLayout(project_row)
+        self.project_history=QCheckBox("允许读取已确认任务历史")
+        self.project_text=QCheckBox("允许读取已校对片段文字")
+        extra=QHBoxLayout()
+        extra.addWidget(self.project_history);extra.addWidget(self.project_text)
+        layout.addLayout(extra)
+        self.project_enabled.toggled.connect(self._project_toggled)
+        self.project_load.clicked.connect(self.load_projects)
+        for control,signal in ((self.project,self.project.currentIndexChanged),
+                               (self.project_history,self.project_history.toggled),
+                               (self.project_text,self.project_text.toggled)):
+            signal.connect(lambda *_:self.stop(keep_project=True))
         self.consent=QCheckBox("我确认以上日期和来源，并信任将接收结果的本机客户端。")
         layout.addWidget(self.consent)
         self.start_button=QPushButton("生成一次性客户端授权")
@@ -56,6 +78,45 @@ class AccessPage(QWidget):
         self.consent.toggled.connect(self._consent_changed)
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(False)
+        self._project_controls()
+
+    def _project_controls(self):
+        enabled=self.project_enabled.isChecked()
+        self.project_load.setEnabled(enabled)
+        self.project.setEnabled(enabled)
+        self.project_history.setEnabled(enabled and self.sources["notes"].isChecked())
+        self.project_text.setEnabled(enabled and self.sources["audio"].isChecked())
+
+    def _project_toggled(self,*_):
+        self.stop()
+        self._project_controls()
+
+    def load_projects(self,*_):
+        self.stop()
+        if not self.project_enabled.isChecked():
+            return
+        try:
+            import entity_trends
+            import project_review
+            from vault import Vault
+            self.store=self.window.store
+            if not isinstance(self.store,Vault) or not self.allowed():
+                raise ValueError()
+            first,last=mcp_memory.range_days(self.first.text(),self.last.text())
+            sources=mcp_memory.kinds([k for k,v in self.sources.items() if v.isChecked()])
+            scope=entity_trends.Scope(first,last,sources)
+            choices=project_review.projects(self.store.db,scope)
+            if not self.allowed():
+                raise ValueError()
+            from PySide6.QtCore import QSignalBlocker
+            with QSignalBlocker(self.project):
+                self.project.addItem("请选择项目（同名仍独立）",None)
+                for idx,(key,label) in enumerate(choices,1):
+                    self.project.addItem(f"{label} · {idx}（本次序号）",key)
+            self.status.setText("请选项目，按需勾选历史或片段文字，然后确认本次授权。" if choices else
+                                "范围内无可核对的已确认项目。")
+        except (ValueError,TypeError,sqlite3.Error,AttributeError):
+            self.status.setText("未载入项目，请检查日期、来源与当前会话。")
 
     def _consent_changed(self,checked):
         if not checked:self.stop()
@@ -67,17 +128,23 @@ class AccessPage(QWidget):
 
     def start(self):
         if not self.consent.isChecked():return
-        self.stop()
+        self.stop(keep_project=True)
         try:
             from vault import Vault
             self.store=self.window.store
             if not isinstance(self.store,Vault) or not self.allowed():raise ValueError()
             selected=[k for k,v in self.sources.items() if v.isChecked()]
-            session=mcp_memory.Session(self.store.db,self.first.text(),self.last.text(),selected,unlocked=self.allowed)
+            project=self.project.currentData() if self.project_enabled.isChecked() else None
+            if self.project_enabled.isChecked() and project is None:
+                self.status.setText("请先加载并明确选择一个已确认项目。")
+                return
+            session=mcp_memory.Session(self.store.db,self.first.text(),self.last.text(),selected,
+              unlocked=self.allowed,project=project,history=self.project_history.isChecked(),
+              text=self.project_text.isChecked())
             self.broker=Broker(session)
             self.timer.start(20)
             self.stop_button.setEnabled(True)
-            self.status.setText("已授权本次连接")
+            self.status.setText("已授权本次连接（含选定项目回顾）" if project else "已授权本次连接")
             self.output.setPlainText("仅将以下一次性授权交给受信任的本机客户端：\n"
                "命令：LifeTrace-MCP.exe "+self.broker.name+"\n"
                "环境变量 LIFETRACE_MCP_TOKEN="+self.broker.token)
@@ -90,7 +157,7 @@ class AccessPage(QWidget):
             self.broker.pump()
             if self.broker.handle is None:self.stop()
 
-    def stop(self,*_):
+    def stop(self,*_,keep_project=False):
         self.timer.stop()
         if self.broker:self.broker.stop();self.broker=None
         self.output.clear()
@@ -100,3 +167,10 @@ class AccessPage(QWidget):
         self.consent.blockSignals(True)
         self.consent.setChecked(False)
         self.consent.blockSignals(False)
+        if not keep_project:
+            from PySide6.QtCore import QSignalBlocker
+            with QSignalBlocker(self.project), QSignalBlocker(self.project_history), QSignalBlocker(self.project_text):
+                self.project.clear()
+                self.project_history.setChecked(False)
+                self.project_text.setChecked(False)
+            self._project_controls()

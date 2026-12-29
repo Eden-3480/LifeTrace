@@ -19,6 +19,9 @@ TOOLS=[
 tool("search_memory","Search explicitly authorized local source snippets.",dict(base,query={"type":"string","maxLength":240}),["first","last","sources","query"]),
 tool("get_timeline","Read authorized timeline with clipped non-overlapping totals.",base,["first","last","sources"]),
 tool("get_source","Recheck a session reference and return a bounded excerpt.",{"ref":{"type":"string"}},["ref"])]
+PROJECT_TOOL=tool("get_project_review","Read the explicitly granted project's verified evidence and history. The project is fixed by the desktop grant.",
+                  base,["first","last","sources"])
+
 def emit(value):
     sys.stdout.buffer.write(json.dumps(value,ensure_ascii=False,separators=(",",":")).encode("utf-8")+b"\n")
     sys.stdout.buffer.flush()
@@ -50,12 +53,24 @@ def serve(client):
             elif method=="ping":
                 response["result"]={}
             elif ready and method=="tools/list":
-                response["result"]={"tools":TOOLS}
+                try:
+                    profile=client.call("_tool_profile",{})
+                    response["result"]={"tools":[*TOOLS,PROJECT_TOOL] if profile.get("project_review") is True else TOOLS}
+                except ValueError as exc:
+                    # An authorized older broker has no profile command. It
+                    # supports only the original three tools; never infer an
+                    # extension when the session or transport is unavailable.
+                    if str(exc)=="UNKNOWN_TOOL":
+                        response["result"]={"tools":TOOLS}
+                    else:
+                        return 2
+                except Exception:
+                    return 2
             elif ready and method=="tools/call":
                 params=req.get("params",{})
                 try:
                     name=params["name"]
-                    if name not in {x["name"] for x in TOOLS}:raise ValueError("UNKNOWN_TOOL")
+                    if name not in {x["name"] for x in (*TOOLS,PROJECT_TOOL)}:raise ValueError("UNKNOWN_TOOL")
                     value=client.call(name,params.get("arguments",{}))
                     response["result"]={"content":[{"type":"text","text":json.dumps(value,ensure_ascii=False)}],
                                         "structuredContent":value}
@@ -71,7 +86,7 @@ def serve(client):
 
 def main():
     if sys.argv[1:]==["--self-test"]:
-        assert len(TOOLS)==3 and VERSION=="2025-11-25"
+        assert len(TOOLS)==3 and PROJECT_TOOL["name"]=="get_project_review" and VERSION=="2025-11-25"
         return 0
     if len(sys.argv)!=2:return 2
     try:client=Client(sys.argv[1],os.environ.pop("LIFETRACE_MCP_TOKEN",""))
