@@ -145,6 +145,39 @@ def parse_silence(raw, duration):
         last=b
     return tuple(result)
 
+# 100 ms bins retain the original resampled timeline. No waveform or plain
+# audio is written; the same process computes silence suggestions.
+WAVEFORM = SILENCE.rsplit("sys.stdout.buffer.write",1)[0] + r"""
+peaks=[max(abs(n) for n in pcm[i:i+1600]) for i in range(0,len(pcm),1600)]
+sys.stdout.buffer.write(json.dumps({"peaks":peaks[:(duration+99)//100],"active":suggestions[:2000]},
+                                  separators=(",",":")).encode("ascii"))
+"""
+
+
+def parse_waveform(raw,duration):
+    if not isinstance(raw,bytes) or len(raw)>220000:
+        raise ValueError("波形输出超出限制。")
+    try:
+        data=json.loads(raw)
+        peaks=data["peaks"]
+        if (not isinstance(data,dict) or set(data)!={"peaks","active"} or not isinstance(peaks,list)
+                or not 1<=len(peaks)<=(duration+99)//100
+                or any(type(p) is not int or not 0<=p<=32768 for p in peaks)):
+            raise ValueError()
+        active=parse_silence(json.dumps(data["active"]).encode("ascii"),duration)
+        return tuple(peaks),active
+    except (ValueError,TypeError,KeyError,UnicodeError,RecursionError) as exc:
+        raise ValueError("波形时间轴无效。") from exc
+
+
+def model_prepared():
+    """Passive, no picker, download or model execution."""
+    home=os.environ.get("LOCALAPPDATA")
+    root=Path(sys.executable).parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent
+    return bool(local_runtime() and ((root/"tiny.pt").is_file() or
+                home and (Path(home)/"LifeTraceSpeech"/"tiny.pt").is_file()))
+
+
 WORKER = r"""
 import hashlib,sys,os
 from pathlib import Path
@@ -290,6 +323,13 @@ class Review(QDialog):
         import segment_page
         if not self.current_source() or not segment_page._file_available(self.media,self.source):
             self.state.setText("原件缺失、已变化或超过 30 分钟；普通文字可独立保存。")
+            return
+        if not self.host.confirm("本次校对授权","允许读取这份原件及已保存的片段文字？关闭或撤权即清空。") or not self.current_source():
+            return
+        try:
+            segment_page._original(self.media,self.source)
+        except (OSError,ValueError):
+            self.state.setText("原件校验失败，请重新接收。")
             return
         dialog=self.segment_dialog=segment_page.SegmentEditor(
             self,self.host,self.source,self.segments,self.current_source)

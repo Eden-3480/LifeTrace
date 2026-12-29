@@ -287,6 +287,23 @@ def scoped(db, key, since, until, *, audio_allowed=False, text_allowed=False):
     return tuple(result) or (clip,)
 
 
+def confirmed_ref(db,src,start_ms,end_ms):
+    """Exact checked segment, never a guessed title/time or unchecked body."""
+    if type(start_ms) is not int or type(end_ms) is not int:
+        return None
+    doc=get(db,src)
+    if doc is None or not any(c.checked and (c.start_ms,c.end_ms)==(start_ms,end_ms) for c in doc.segments):
+        return None
+    return SegmentRef(src.key,src.revision,doc.revision,start_ms,end_ms)
+
+
+def validate_ref(db,ref):
+    if not isinstance(ref,SegmentRef):
+        return False
+    src=source(db,ref.key)
+    return bool(src and confirmed_ref(db,src,ref.start_ms,ref.end_ms)==ref)
+
+
 def read(db, ref, since, until, *, audio_allowed=False, text_allowed=False):
     if not isinstance(ref, SegmentRef) or text_allowed is not True:
         return None
