@@ -15,11 +15,15 @@ PROJECTS = "portable_projects_v1"
 REPORTS = "portable_reports_v1"
 SEGMENTS = "portable_segments_v1"
 SEGMENT_PROJECTS = "portable_segment_projects_v1"
+RETIREMENTS = "portable_segment_revocations_v1"
+RETIRE_ACTIVE = "retirement_active"
+RETIRED_SKIP = "retired_skip"
 COMPONENTS = {"tasks": TASKS, "projects": PROJECTS, "reports": REPORTS, "segments": SEGMENTS,
               "segment_projects": SEGMENT_PROJECTS}
-TABLES = dict.fromkeys(COMPONENTS.values(), 1)
+TABLES = dict.fromkeys((*COMPONENTS.values(),RETIREMENTS), 1)
 LABELS = {TASKS: "任务及决定", PROJECTS: "项目关系", REPORTS: "报告引用", SEGMENTS: "校对片段",
-          SEGMENT_PROJECTS: "片段项目关系"}
+          SEGMENT_PROJECTS: "片段项目关系", RETIREMENTS: "片段关系撤销标记",
+          RETIRE_ACTIVE: "本机同 ID 活动关系将撤销", RETIRED_SKIP: "已退休关系（跳过）"}
 
 
 def selection(values):
@@ -34,7 +38,10 @@ def version(options):
 
 
 def chosen(options):
-    return {COMPONENTS[k] for k in options}
+    tables={COMPONENTS[k] for k in options}
+    if "segment_projects" in options:
+        tables.add(RETIREMENTS)
+    return tables
 
 
 def exists(db, table):
@@ -176,7 +183,7 @@ def _has_origin(rows,origin,projects):
 def dependency_order(key):
     # Projects/approved cues must be installed before relation and then task
     # origins. Reports/ordinary source references have no such dependency.
-    return {SEGMENT_PROJECTS:1,TASKS:2}.get(key[0],0)
+    return {RETIREMENTS:-1,SEGMENT_PROJECTS:1,TASKS:2}.get(key[0],0)
 
 
 def export(db,ordinary,options,*,freeze):
@@ -192,7 +199,11 @@ def export(db,ordinary,options,*,freeze):
         for row in export_rows(db):
             dependencies[(SEGMENTS,row[0])]=tuple(row)
     if "segment_projects" in options:
-        from project_relations import export_rows
+        from project_relations import export_rows, retire_rows
+        # Opaque random IDs only, and only with this explicit component.
+        # These are revocations, not source records; they have no date/parent.
+        for row in retire_rows(db,include_inferred=freeze):
+            dependencies[(RETIREMENTS,row[0])]=tuple(row)
         for row in export_rows(db):
             dependencies[(SEGMENT_PROJECTS,row[0])]=tuple(row)
     yield from dependencies.items()
@@ -233,6 +244,10 @@ def export(db,ordinary,options,*,freeze):
 
 
 def _validate(table,row,previous):
+    if table==RETIREMENTS:
+        from project_relations import validate_retired
+        validate_retired(row)
+        return
     if len(row)!={TASKS:3,PROJECTS:10,REPORTS:3,SEGMENTS:4,SEGMENT_PROJECTS:7}[table] or not _clean_text(row[0]):
         raise ValueError("无效的完整记忆身份")
     parent=_parent(table,row)
@@ -296,7 +311,10 @@ def _same_report(a,b):
 
 def install(db,table,row):
     """Install only into a transaction controlled by the complete restore."""
-    if table==TASKS:
+    if table==RETIREMENTS:
+        from project_relations import retire_row
+        retire_row(db,row)
+    elif table==TASKS:
         uid,item,history=row
         draft=tasks._unpack(item[-1])
         origin=_origin(draft)
@@ -364,6 +382,16 @@ def stage(db,current,previous,retained,options,merge):
         for key,row in sorted(incoming.items(),key=lambda item: dependency_order(item[0])):
             table,uid=key
             _validate(table,row,previous)
+            if table==RETIREMENTS:
+                # Revocation wins over an identical active ID, but cannot
+                # delete its raw source, private task, or a new relation ID.
+                counts[RETIREMENTS]+=1
+                if (SEGMENT_PROJECTS,uid) in current:
+                    counts[RETIRE_ACTIVE]+=1
+                if current.get(key)!=row:
+                    install(shadow,table,row)
+                output[key]=row
+                continue
             parent=_parent(table,row)
             if parent not in retained:
                 expired+=1
@@ -444,7 +472,19 @@ def stage(db,current,previous,retained,options,merge):
                 markers[marker]=row
                 ready=row
             elif table==SEGMENT_PROJECTS:
-                from project_relations import classify_row
+                from project_relations import classify_row, retired
+                if retired(db,uid) or retired(shadow,uid):
+                    # Normally the common startup migration already persisted
+                    # this ID. Also materialize a legacy inference encountered
+                    # here, so a later task deletion cannot erase that evidence.
+                    marker=(RETIREMENTS,uid)
+                    if marker not in current and marker not in output:
+                        install(shadow,RETIREMENTS,(uid,))
+                        output[marker]=(uid,)
+                        counts[RETIREMENTS]+=1
+                    counts[RETIRED_SKIP]+=1
+                    unavailable+=1
+                    continue
                 # Never reconnect from target-only matches: the archive must
                 # have actually provided all required original/index versions.
                 if (("media_links",row[1]) not in retained
@@ -454,6 +494,10 @@ def stage(db,current,previous,retained,options,merge):
                     continue
                 original=classify_row(db,row)
                 state=classify_row(shadow,row)
+                if "retired" in (original,state):
+                    counts[RETIRED_SKIP]+=1
+                    unavailable+=1
+                    continue
                 if "conflict" in (original,state):
                     conflicts+=1
                     continue
