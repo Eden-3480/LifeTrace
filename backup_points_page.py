@@ -6,6 +6,19 @@ import memory_migration as memory
 import windows
 
 
+def segment_project_notice(audio, options):
+    """Describe actual selected dependencies, without changing user choices."""
+    if "segment_projects" not in options:
+        return ""
+    missing=(["无线录音原件"] if not audio else [])+[
+        title for key,title in (("projects","已确认项目关系"),("segments","已校对录音片段"))
+        if key not in options]
+    if missing:
+        return ("片段项目关系无法恢复：缺少 " + "、".join(missing) +
+                "。仍可保存当前选择的部分归档；回验通过也不表示片段项目关系可恢复。")
+    return ("片段项目关系的三项依赖均已选择；仍需原件、校对版本及项目身份核验通过才可恢复。")
+
+
 class PointControls:
     def point_controls(self,layout):
         self.point_identity=None
@@ -32,15 +45,27 @@ class PointControls:
         self.point_status.setTextFormat(Qt.PlainText)
         self.point_status.setWordWrap(True)
         layout.addWidget(self.point_status)
+        self.points.currentIndexChanged.connect(self.point_selection_changed)
         self.path.textChanged.connect(self.pin_points)
         self.secret.textChanged.connect(self.point_forget_verifications)
+
+    def point_selection_changed(self,*_):
+        p=self.points.currentData()
+        if p is not None:
+            msg=segment_project_notice(p.scope[0],p.scope[3])
+            state=self.point_results.get((p.name,p.stamp),"unknown")
+            status={"unknown":"待口令核验","verified":"文件回验通过","failed":"未能核验"}[state]
+            self.point_status.setText(status+"；当前库合并差异需重新演练。"+("\n"+msg if msg else ""))
 
     def point_forget_verifications(self,*_):
         self.point_results.clear()
         for i in range(self.points.count()):
             label=self.points.itemText(i).rsplit(" · ",1)[0]+" · 待核验"
             self.points.setItemText(i,label)
-            self.points.setItemData(i,label,Qt.ToolTipRole)
+            p=self.points.itemData(i)
+            notice=segment_project_notice(p.scope[0],p.scope[3])
+            self.points.setItemData(i,label+("\n"+notice if notice else ""),Qt.ToolTipRole)
+        self.point_selection_changed()
 
     def point_clear(self):
         self.point_results.clear()
@@ -86,10 +111,13 @@ class PointControls:
                 mark={"unknown":"待核验","verified":"回验通过","failed":"未能核验"}[status]
                 text=f"{p.timestamp.astimezone():%Y-%m-%d %H:%M:%S} · {p.bytes/1048576:.2f} MiB · {self._scope_label(*p.scope)} · {mark}"
                 self.points.addItem(text,p)
-                self.points.setItemData(self.points.count()-1,text,Qt.ToolTipRole)
+                notice=segment_project_notice(p.scope[0],p.scope[3])
+                self.points.setItemData(self.points.count()-1,text+("\n"+notice if notice else ""),Qt.ToolTipRole)
                 if old and old.name==p.name:
                     self.points.setCurrentIndex(self.points.count()-1)
-            self.point_status.setText(f"共 {len(items)} 个独立备份点；未核验点的可恢复性未知。")
+            self.point_selection_changed()
+            if not items:
+                self.point_status.setText("暂无独立备份点。")
         except (OSError,ValueError,PermissionError):
             self.points.clear()
             self.point_status.setText("无法读取已选磁盘，请重新选择目录。")
@@ -102,9 +130,10 @@ class PointControls:
             self._point_access()
             scope=self.media.isChecked(),self.links.isChecked(),self.refs.isChecked(),self.memory_options()
             gen=self.generation
+            notice=segment_project_notice(scope[0],scope[3])
             if not self._point_ask("创建历史备份点",
                    "将创建独立完整副本，写入并回验后命名。旧点可能含已改删内容。\n目录："+self.path.text()+
-                   "\n范围："+self._scope_label(*scope)+"\n请确认已输入正确的独立口令。"):
+                   "\n范围："+self._scope_label(*scope)+("\n"+notice if notice else "")+"\n请确认已输入正确的独立口令。"):
                 return
             if gen!=self.generation:
                 return
@@ -115,7 +144,8 @@ class PointControls:
                   guard=self._point_guard)
             self.point_results[(p.name,p.stamp)]="verified"
             self.point_refresh(selected=p)
-            self.point_status.setText("已创建并回验独立备份点；本机库及其它副本未修改。")
+            self.point_status.setText("已创建并回验独立备份点；本机库及其它副本未修改。"
+                                      +("\n"+notice if notice else ""))
         except Exception:
             self.point_status.setText("未能创建完整备份点；已有副本不受影响。请检查空间、磁盘和口令。")
 
@@ -133,7 +163,10 @@ class PointControls:
             return
         try:
             result=self._point_rehearse(p)
-            self.point_status.setText(f"隔离演练通过，核验 {result.rows} 行；本机库未改动。\n"+result.preview.summary())
+            notice=segment_project_notice(p.scope[0],p.scope[3])
+            preview="当前库合并预览：可按预览范围另行确认。" if result.ready else "当前库合并预览：存在冲突或空间不足，禁止合并。"
+            self.point_status.setText(f"隔离演练通过，核验 {result.rows} 行；本机库未改动。"
+                                      +"\n"+preview+("\n"+notice if notice else "")+"\n"+result.preview.summary())
         except Exception:
             self.point_results[(p.name,p.stamp)]="failed"
             self.point_refresh(selected=p)
@@ -147,10 +180,11 @@ class PointControls:
             self.disarm()
             plan=self._point_rehearse(p).preview
             if not plan.ready:
-                self.point_status.setText("已停止合并。"+plan.summary())
+                self.point_status.setText("文件隔离演练通过，但当前库合并预览未通过，已停止合并。\n"+plan.summary())
                 return
             gen=self.generation
-            if not self._point_ask("从历史备份点合并恢复",plan.summary()+
+            notice=segment_project_notice(p.scope[0],p.scope[3])
+            if not self._point_ask("从历史备份点合并恢复",plan.summary()+("\n"+notice if notice else "")+
                         "\n继续将暂停采集、关闭接收、撤销本机配对和会话，恢复后重新授权。是否确认？"):
                 self.point_status.setText("已取消，本机库未改动。")
                 return

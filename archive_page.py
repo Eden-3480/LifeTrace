@@ -9,7 +9,7 @@ import migration
 import evidence_migration as evidence
 import memory_migration as memory_index
 import windows
-from backup_points_page import PointControls
+from backup_points_page import PointControls, segment_project_notice
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -391,6 +391,12 @@ class ArchivePage(QWidget,PointControls):
             options.addWidget(check,i//2,i%2)
             self.memory_checks[key]=check
         layout.addLayout(options)
+        self.segment_project_hint=QLabel()
+        self.segment_project_hint.setTextFormat(Qt.PlainText)
+        self.segment_project_hint.setWordWrap(True)
+        self.segment_project_hint.hide()
+        layout.addWidget(self.segment_project_hint)
+        self.memory_checks["segment_projects"].setToolTip("需要无线录音原件、已确认项目关系、已校对录音片段同时入包。")
         privacy=QLabel("历史版本可能含已修改的文字。完整记忆归档不含配对、设置、密钥、授权或会话。"
                        "录音原件需另选；无原件时不恢复片段正文。换机后须重新配对和授权。")
         privacy.setWordWrap(True)
@@ -440,6 +446,9 @@ class ArchivePage(QWidget,PointControls):
         self.disarm()
         self.heading.setText("便携归档   /   "+filename(self.media.isChecked(),self.links.isChecked(),self.refs.isChecked(),
                                                   memory_options=self.memory_options()))
+        notice=segment_project_notice(self.media.isChecked(),self.memory_options())
+        self.segment_project_hint.setText(notice)
+        self.segment_project_hint.setVisible(bool(notice))
         self.status.setText("已切换归档文件，自动归档已关闭")
 
     def choose(self):
@@ -484,11 +493,15 @@ class ArchivePage(QWidget,PointControls):
             self.status.setText("写入或恢复演练失败，自动归档已关闭。请检查移动盘、空间、口令、归档完整性和来源设备。")
             return
         if job.check_only:
-            self.status.setText(f"{datetime.now():%H:%M:%S}   只读恢复演练通过，校验 {job.result[0]} 行。本机库未改动。")
+            notice=segment_project_notice(self.media.isChecked(),self.memory_options())
+            self.status.setText(f"{datetime.now():%H:%M:%S}   只读恢复演练通过，校验 {job.result[0]} 行。本机库未改动。"
+                                +("\n"+notice if notice else ""))
             return
         count,self.identity = job.result
         self.last_changes = job.changes
-        self.status.setText(f"{datetime.now():%H:%M:%S}   已归档，变更 {count} 条。恢复演练通过。")
+        notice=segment_project_notice(self.media.isChecked(),self.memory_options())
+        self.status.setText(f"{datetime.now():%H:%M:%S}   已归档，变更 {count} 条。恢复演练通过。"
+                            +("\n"+notice if notice else ""))
 
     def restore(self):
         if self.busy():
@@ -512,6 +525,16 @@ class ArchivePage(QWidget,PointControls):
             return
         try:
             if not restore:
+                notice=segment_project_notice(self.media.isChecked(),self.memory_options())
+                if ("无法恢复" in notice and not check_only and self.identity is None):
+                    generation=self.generation
+                    if QMessageBox.question(self,"确认部分归档",notice+"\n仍按当前范围写入？",
+                            QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                        self.disarm()
+                        self.status.setText("已取消部分归档，未写入。")
+                        return
+                    if generation!=self.generation:
+                        return
                 self.status.setText("正在只读恢复演练，本机库不会改变。" if check_only else
                                     "正在写入并进行恢复演练，请勿拔出设备。")
                 self.worker = Writer(self,check_only)
@@ -535,7 +558,8 @@ class ArchivePage(QWidget,PointControls):
             impact="\n继续将暂停采集，只合并按本机期限保留的归档内容。" if options else "\n继续将暂停采集，按本机期限清理并合并。"
             if options:
                 impact+="将停止接收、撤销本机设备配对和本地 MCP 会话，完成后须重新配对和授权。"
-            if QMessageBox.question(self,"合并恢复预览",plan.summary()+impact+"是否继续？",
+            notice=segment_project_notice(media,options)
+            if QMessageBox.question(self,"合并恢复预览",plan.summary()+("\n"+notice if notice else "")+impact+"是否继续？",
                         QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
                 self.status.setText("已取消合并，本机记录未改动。")
                 return
