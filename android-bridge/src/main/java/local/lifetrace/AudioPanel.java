@@ -21,9 +21,9 @@ public final class AudioPanel {
     private volatile boolean active, cancelled, paused;
     private boolean busy;
     private int pendingCount, confirmed,total;
-    private File watchFile;
+    private volatile File watchFile;
     private final boolean watch;
-    private Button discover, forget, batch;
+    private Button discover, forget, batch, selfCheck;
     private AlertDialog confirmation;
     private Runnable pairingChanged=()->{};
 
@@ -38,6 +38,7 @@ public final class AudioPanel {
             forget=button(box,"解除手表配对",this::forget);
         }
         diagnose=button(box,"检查电脑连接",this::diagnostics);
+        if (watch) selfCheck=button(box,"发送自检摘要",this::offerSelfCheck);
         send=button(box,watch?"发送所选录音至电脑":"选择录音发往电脑（可多选）",this::select);
         backlog=new TextView(host);
         backlog.setText("待传录音：检查中");
@@ -114,6 +115,7 @@ public final class AudioPanel {
             if (batch!=null) batch.setEnabled(!running && watchFile!=null);
             discover.setEnabled(!running);
             forget.setEnabled(!running);
+            selfCheck.setEnabled(!running);
         }
     }
     private void statusMessage(String message) {
@@ -187,6 +189,67 @@ public final class AudioPanel {
         if (!watch) host.getSharedPreferences("sync",0).edit().clear().apply();
         host.runOnUiThread(()->{if (alive()) pairingChanged.run();});
         return true;
+    }
+
+    static DeviceCheck.Summary checkQueue(SyncStore db,boolean hasLocal,boolean available) {
+        try {
+            AudioQueue queue=db.audioQueue();
+            int queued=queue==null ? 0 : queue.entries.size();
+            if (queued==0 && !hasLocal && !available)
+                return new DeviceCheck.Summary("not_authorized",null,null);
+            return new DeviceCheck.Summary(queued>0 || hasLocal ? "ready" : "empty",
+                                           queued,db.audioAwaiting(queue));
+        } catch (Exception e) {
+            return new DeviceCheck.Summary("read_failed",null,null);
+        }
+    }
+
+    private void offerSelfCheck() {
+        run(db->{
+            String endpoint=db.endpoint();
+            if (endpoint==null) return "尚未配对，无法发送摘要";
+            String token=db.token(endpoint);
+            String address=new Transport(endpoint).address;
+            host.runOnUiThread(()->{
+                if (!alive() || !active || paused || cancelled) return;
+                if (confirmation!=null) confirmation.dismiss();
+                AlertDialog dialog=new AlertDialog.Builder(host).setTitle("发送自检摘要？")
+                    .setMessage("发送至 "+address+"。只发送录音状态及待传／待确认条数。"
+                        +"不读取录音内容，不发送录音、名称、健康数据或地址。")
+                    .setNegativeButton("取消",null)
+                    .setPositiveButton("同意并发送",(d,w)->run(check->sendSelfCheck(check,endpoint,token))).show();
+                confirmation=dialog;
+                dialog.setOnDismissListener(d->{if (confirmation==dialog) confirmation=null;});
+            });
+            return "请核对后确认，取消不会发送";
+        });
+    }
+
+    private String sendSelfCheck(SyncStore db,String endpoint,String token) throws Exception {
+        check();
+        if (!db.samePair(endpoint,token)) throw new InterruptedException();
+        Transport server=new Transport(endpoint);
+        String device=host.getPreferences(0).getString("watch_id",null);
+        try {
+            JSONObject capability=new JSONObject(server.status(token));
+            if (device==null || !device.equals(capability.optString("device")))
+                return "设备身份不匹配，自检未发送";
+            if (!Integer.valueOf(1).equals(capability.opt("self_check")))
+                return "旧版电脑不支持自检摘要。可检查电脑连接和录音接收开关。";
+            DeviceCheck.Summary summary=checkQueue(db,watchFile!=null,
+                host.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==0);
+            check();
+            if (!db.samePair(endpoint,token)) throw new InterruptedException();
+            JSONObject result=new JSONObject(server.post("sync/self-check",token,
+                DeviceCheck.payload(Map.of("RECORDING",summary))));
+            check();
+            if (!Boolean.TRUE.equals(result.opt("ok"))) throw new IOException();
+            return "已发送一次自检摘要，不计作录音同步成功";
+        } catch (Transport.Failure e) {
+            if (e.status==401) return "配对已失效。请核对电脑并重新配对。";
+            if (e.status==404) return "电脑不支持自检摘要，请核对接收开关和待传队列。";
+            throw e;
+        }
     }
 
     private void diagnostics() {
@@ -433,10 +496,17 @@ public final class AudioPanel {
                         Item item=items.get(i);
                         AudioQueue.Entry entry=entries.get(i);
                         Transport.retry(guard,()->{
-                            item.file.send(server,token,JSONObject.quote(entry.title),entry.stamp,p->{
-                                check();
-                                if (p>=0) statusMessage("已确认 "+i+" · 待传 "+(items.size()-i)+" · "+(p==100?"正在校验":p+"%"));
-                            },guard);
+                            db.audioAttempt(endpoint,token,queue.id,entry.digest);
+                            try {
+                                item.file.send(server,token,JSONObject.quote(entry.title),entry.stamp,p->{
+                                    check();
+                                    if (p>=0) statusMessage("已确认 "+i+" · 待传 "+(items.size()-i)+" · "+(p==100?"正在校验":p+"%"));
+                                },guard);
+                            } catch (Transport.Failure e) {
+                                if (e.status>=400 && e.status<500 && e.status!=408)
+                                    db.audioRejected(queue.id,entry.digest);
+                                throw e;
+                            }
                             return true;
                         },n->statusMessage("第 "+(i+1)+" 段连接中断，重新核对断点 "+n+"/2"));
                         db.acknowledgeAudio(endpoint,token,queue.id,entry.digest);

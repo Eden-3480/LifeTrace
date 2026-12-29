@@ -4,6 +4,7 @@ import sqlite3
 import time
 
 import qrcode
+import sync_diagnostics as diagnostics
 from PySide6.QtCore import QIODevice, QSaveFile, Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame, QCheckBox, QDialog,
@@ -54,6 +55,9 @@ class SyncPage(QWidget):
         self.core = SyncCore(window.store)
         self.listener = None
         self.fill = fill
+        self.table = table
+        self.status_dialog = None
+        self.report_dialog = None
         self.ids = []
         self.copied = None
         self.version = -1
@@ -116,7 +120,7 @@ class SyncPage(QWidget):
         self.count = label("")
         self.remove = button("撤销选中设备", self.revoke, "danger")
         self.details = button("设备详情与历史", self.show_device_history)
-        layout.addLayout(row(self.count, None, self.details, button("联调报告",self.show_diagnostics), self.remove))
+        layout.addLayout(row(self.count, None, self.details, button("联调报告与复测",self.show_diagnostics), self.remove))
         self.devices = table(["设备名称", "类型", "最近确认", "累计新增", "重复跳过", "过期跳过", "本次异常"])
         self.devices.setSelectionMode(QAbstractItemView.SingleSelection)
         self.devices.itemSelectionChanged.connect(self.selection)
@@ -158,7 +162,52 @@ class SyncPage(QWidget):
         lines.extend(["", "统计范围",
                       "仅统计到达 Windows 的请求。手机待发事件、手表和手机的待传录音及设备权限须在设备端查看。",
                       "设备连接及短时钟估计以设备端主动检查为准。"])
-        lines.extend(["", "下一步"])
+        lines += ["", "设备自检（近 10 分钟的匿名汇总；缺报未知）"]
+        for source, label in diagnostics.SOURCES.items():
+            status = {name: 0 for name in diagnostics.CHECK_STATES}
+            queued = awaiting = stale = windows_errors = 0
+            windows_counts = dict(inserted=0, duplicates=0, expired=0)
+            queue_known = awaiting_known = windows_known = False
+            for key, dev in self.core.devices.items():
+                if dev.get("watch") and source != "recording":
+                    continue
+                row = self.core.source_status(key)[source]
+                check = row["device"] if live else None
+                received = row["windows"] if live else None
+                if received:
+                    if received["state"] in ("confirmed","expired"):
+                        windows_known = True
+                        for metric in windows_counts:
+                            windows_counts[metric] += received.get(metric,0)
+                    elif received["state"] == "error":
+                        windows_errors += 1
+                if check is None:
+                    status["unknown"] += 1
+                    stale += int(live and row["stale"])
+                    continue
+                status[check.state] += 1
+                if check.queued is not None:
+                    queued += check.queued
+                    queue_known = True
+                if check.awaiting is not None:
+                    awaiting += check.awaiting
+                    awaiting_known = True
+            states = " · ".join(f"{diagnostics.CHECK_STATES[k]} {n} 台"
+                               for k, n in status.items() if n) or "未知"
+            counted = (f" · 已上报排队 {queued}" if queue_known else "")
+            counted += (f" · 已上报等待确认 {awaiting}" if awaiting_known else "")
+            if stale:
+                counted += f" · 摘要过期 {stale} 台"
+            windows_line = (f"新增 {windows_counts['inserted']} · 重复 {windows_counts['duplicates']}"
+                            f" · 过期 {windows_counts['expired']}" if windows_known else "确认未知")
+            if windows_errors:
+                windows_line += f" · 最新接收失败 {windows_errors} 台"
+            lines.append(f"{label}：设备 {states}{counted}；Windows 各设备末次结果 {windows_line}")
+        lines += ["设备自报与 Windows 确认分别统计，不能相减推算丢包。",
+                  "", "复测清单"]
+        lines.append("在已配对设备明确核对范围后点「发送自检摘要」，在 Windows 设备详情逐类核对。")
+        lines.append("读到零条与读取失败不同；健康权限撤销后可独立检查应用使用。")
+        lines.append("自检不是同步或在线证明；旧设备、离线、摘要过期或已停收时，缺报一律未知。")
         if not live:
             lines.append("在可信的专用网络开启接收。锁屏、睡眠和退出会停止接收。")
         elif not discovery:
@@ -186,31 +235,44 @@ class SyncPage(QWidget):
 
     def show_diagnostics(self):
         dialog = QDialog(self)
-        dialog.setWindowTitle("匿名联调报告")
+        dialog.setWindowTitle("匿名联调报告与复测清单")
+        self.report_dialog = dialog
         dialog.resize(660, 490)
         layout = QVBoxLayout(dialog)
-        report = self.diagnostic_report()
-        preview = QPlainTextEdit(report, dialog)
+        preview = QPlainTextEdit(self.diagnostic_report(), dialog)
         preview.setReadOnly(True)
         preview.setAccessibleName("匿名联调报告")
         layout.addWidget(preview)
         buttons = QDialogButtonBox(dialog)
         buttons.addButton("复制报告", QDialogButtonBox.ActionRole).clicked.connect(
-            lambda: QApplication.clipboard().setText(report))
+            lambda: QApplication.clipboard().setText(self.diagnostic_report()))
         buttons.addButton("保存 TXT…", QDialogButtonBox.ActionRole).clicked.connect(
-            lambda: self.save_diagnostics(dialog, report))
+            lambda: self.save_diagnostics(dialog, self.diagnostic_report,
+                                          allowed=lambda: dialog.isVisible()))
         buttons.addButton("关闭", QDialogButtonBox.RejectRole)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        dialog.exec()
+        timer = QTimer(dialog)
+        def update():
+            current = self.diagnostic_report()
+            if current != preview.toPlainText():
+                preview.setPlainText(current)
+        timer.timeout.connect(update)
+        timer.start(1000)
+        try:
+            dialog.exec()
+        finally:
+            timer.stop()
+            self.report_dialog = None
+            dialog.deleteLater()
 
     @staticmethod
-    def save_diagnostics(parent, report):
+    def save_diagnostics(parent, report, allowed=lambda: True):
         path, _ = QFileDialog.getSaveFileName(parent, "保存匿名联调报告", "LifeTrace-诊断.txt", "文本文件 (*.txt)")
-        if not path:
+        if not path or not allowed():
             return
         output = QSaveFile(path)
-        content = (report + "\n").encode("utf-8")
+        content = ((report() if callable(report) else report) + "\n").encode("utf-8")
         if not output.open(QIODevice.WriteOnly) or output.write(content) != len(content) or not output.commit():
             QMessageBox.warning(parent, "保存失败", "请检查目标目录、写入权限和可用空间。")
 
@@ -371,15 +433,82 @@ class SyncPage(QWidget):
             lines.append("暂无接收摘要。离线、令牌失效及设备排队情况仅在设备端可核对。")
         return "\n".join(lines)
 
+    @staticmethod
+    def device_state(row):
+        check = row["device"]
+        if check is None:
+            return "摘要过期 · 未知" if row["stale"] else "未知 · 未上报或过期"
+        queued = "未知" if check.queued is None else str(check.queued)
+        awaiting = "未知" if check.awaiting is None else str(check.awaiting)
+        return diagnostics.CHECK_STATES[check.state] + f"\n排队 {queued} · 等待确认 {awaiting}"
+
+    @staticmethod
+    def windows_state(row):
+        item = row["windows"]
+        if item is None:
+            return "未知 · 本次无记录"
+        state = item["state"]
+        if state == "confirmed":
+            return f"已确认新增 {item['inserted']}\n重复 {item['duplicates']} · 过期 {item['expired']}"
+        if state == "error":
+            return "接收失败 · " + REASONS.get(item["status"], "请求未完成")
+        return {"expired": "已过期 · 未导入", "awaiting": "分片待完成 · 等待确认",
+                "cancelled": "已取消传输"}[state]
+
+    def source_rows(self, key):
+        return [(diagnostics.RECEIPT_SOURCES[name], self.device_state(row), self.windows_state(row))
+                for name, row in self.core.source_status(key).items()]
+
     def show_device_history(self):
         key = self.selected_device()
-        if key not in self.core.devices:
+        if key not in self.core.devices or self.status_dialog is not None:
             return
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle("选中设备详情 · 最近确认与本次运行异常")
-        dialog.setTextFormat(Qt.PlainText)
-        dialog.setText(self.device_details(key))
-        dialog.exec()
+        owner = self.core.devices[key]["owner"]
+        dialog = QDialog(self)
+        self.status_dialog = dialog
+        dialog.setWindowTitle("选中设备详情 · 逐来源联调")
+        dialog.resize(700, 520)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("设备摘要以本机收到的时刻计，10 分钟后过期，不证明设备当前在线；"
+                      "Windows 侧仅统计实际收到的请求。两栏不能相减推算丢包。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        view = self.table(["来源", "设备主动自检", "Windows 本次接收"])
+        view.setAccessibleName("逐来源设备主动自检和 Windows 接收结果")
+        view.verticalHeader().setDefaultSectionSize(46)
+        layout.addWidget(view, 2)
+        history = QPlainTextEdit(dialog)
+        history.setReadOnly(True)
+        history.setAccessibleName("旧版与本机接收历史")
+        layout.addWidget(history, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        timer = QTimer(dialog)
+
+        previous = None
+        def update():
+            nonlocal previous
+            if self.core.devices.get(key, {}).get("owner") != owner:
+                dialog.reject()
+                return
+            rows = self.source_rows(key)
+            if rows != previous:
+                self.fill(view, rows)
+                previous = rows
+            detail = self.device_details(key)
+            if detail != history.toPlainText():
+                history.setPlainText(detail)
+
+        timer.timeout.connect(update)
+        timer.start(1000)
+        update()
+        try:
+            dialog.exec()
+        finally:
+            timer.stop()
+            self.status_dialog = None
+            dialog.deleteLater()
 
     def selection(self):
         key = self.selected_device()
@@ -429,8 +558,22 @@ class SyncPage(QWidget):
             self.notice.setText("撤销未能保存，已暂停接收。请检查本地库可写后再次确认设备状态。")
         self.refresh()
 
+    def reset_after_restore(self):
+        """A confirmed restore requires fresh pairing; never flush stale in-memory settings."""
+        self.stop()
+        self.core.devices = self.window.store.get("sync_devices", {})
+        self.core.feedback.clear()
+        self.core.failures.clear()
+        self.core.clocks.clear()
+        self.core.history.clear()
+        self.core._failures.clear()
+        self.refresh()
+
     def stop(self):
         self.timer.stop()
+        for dialog in (self.status_dialog, self.report_dialog):
+            if dialog is not None:
+                dialog.reject()
         self.audio.setChecked(False)
         self.watch.setEnabled(False)
         self.audio.setEnabled(False)
@@ -439,6 +582,8 @@ class SyncPage(QWidget):
         if self.listener:
             self.listener.close()
             self.listener = None
+        else:
+            self.core.clear_diagnostics()
         self.pin.clear()
         self.address.setEnabled(True)
         self.scan.setEnabled(True)

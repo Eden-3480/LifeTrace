@@ -16,6 +16,9 @@ final class SyncStore extends SQLiteOpenHelper {
     private static final String ALIAS = "LifeTrace.sync.v1";
     private static final Object AUDIO_LOCK = new Object();
     private static final String AUDIO_CONTEXT = "audio_queue.v1";
+    // Same-process diagnostic hints only. Never persist or transmit IDs.
+    private static final Map<String,String> eventAwaiting = new HashMap<>();
+    private static String audioAwaitingId, audioAwaitingDigest;
     private final Context context;
     private final SecretKey key;
     SyncStore(Context context) throws Exception {
@@ -79,6 +82,8 @@ final class SyncStore extends SQLiteOpenHelper {
     void pair(String endpoint,String token) throws Exception {
         synchronized (AUDIO_LOCK) {
             getWritableDatabase().execSQL("INSERT INTO pair VALUES(?,?)",new Object[]{endpoint,seal(endpoint,token)});
+            eventAwaiting.clear();
+            audioAwaitingId=audioAwaitingDigest=null;
         }
     }
 
@@ -103,6 +108,8 @@ final class SyncStore extends SQLiteOpenHelper {
                 for (String table : new String[]{"pending","seen","audio_queue","pair"}) db.delete(table,null,null);
                 db.setTransactionSuccessful();
             } finally { db.endTransaction(); }
+            eventAwaiting.clear();
+            audioAwaitingId=audioAwaitingDigest=null;
             pruneAudioGrants(null);
         }
     }
@@ -165,6 +172,7 @@ final class SyncStore extends SQLiteOpenHelper {
                         resolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 }
                 saveAudioQueue(next);
+                audioAwaitingId=audioAwaitingDigest=null;
             } catch (Exception e) {
                 // If obtaining a new grant or writing fails, keep the previous batch and its grants.
                 pruneAudioGrants(old);
@@ -183,6 +191,7 @@ final class SyncStore extends SQLiteOpenHelper {
                 throw new InterruptedException("Queue changed");
             AudioQueue next=current.acknowledge(digest);
             saveAudioQueue(next);
+            audioAwaitingId=audioAwaitingDigest=null;
             pruneAudioGrants(next);
         }
     }
@@ -190,6 +199,7 @@ final class SyncStore extends SQLiteOpenHelper {
     void clearAudioQueue() {
         synchronized (AUDIO_LOCK) {
             getWritableDatabase().delete("audio_queue",null,null);
+            audioAwaitingId=audioAwaitingDigest=null;
             pruneAudioGrants(null);
         }
     }
@@ -225,7 +235,47 @@ final class SyncStore extends SQLiteOpenHelper {
         return counts;
     }
 
-    interface Sender { void send(String json) throws Exception; }
+    /** Mark the exact pending head only just before starting the network request. */
+    void audioAttempt(String endpoint,String token,String id,String digest) throws Exception {
+        synchronized (AUDIO_LOCK) {
+            requirePair(endpoint,token);
+            AudioQueue current=audioQueue();
+            if (current==null || current.entries.isEmpty() || !id.equals(current.id) ||
+                    !digest.equals(current.entries.get(0).digest))
+                throw new InterruptedException("Queue changed");
+            audioAwaitingId=id;
+            audioAwaitingDigest=digest;
+        }
+    }
+
+    void audioRejected(String id,String digest) {
+        synchronized (AUDIO_LOCK) {
+            if (id.equals(audioAwaitingId) && digest.equals(audioAwaitingDigest))
+                audioAwaitingId=audioAwaitingDigest=null;
+        }
+    }
+
+    Integer audioAwaiting(AudioQueue queue) {
+        synchronized (AUDIO_LOCK) {
+            if (queue==null || queue.entries.isEmpty()) return 0;
+            return queue.id.equals(audioAwaitingId) &&
+                queue.entries.get(0).digest.equals(audioAwaitingDigest) ? Integer.valueOf(1) : null;
+        }
+    }
+
+    Integer awaitingByCategory(String category) {
+        synchronized (AUDIO_LOCK) {
+            String id=eventAwaiting.get(category);
+            if (id==null) return null;
+            try (var rows=getReadableDatabase().rawQuery(
+                    "SELECT count(*) FROM seen JOIN pending ON pending.id=seen.batch "+
+                    "WHERE pending.id=? AND pending.category=?",new String[]{id,category})) {
+                return rows.moveToFirst() ? rows.getInt(0) : null;
+            }
+        }
+    }
+
+    interface Sender { void send(String json,Transport.Guard attempted) throws Exception; }
 
     void drain(String category,String endpoint,String token,Sender sender) throws Exception {
         SQLiteDatabase db = getWritableDatabase();
@@ -240,7 +290,19 @@ final class SyncStore extends SQLiteOpenHelper {
                     body = rows.getBlob(1);
                 }
             }
-            sender.send(open(category,body));
+            try {
+                sender.send(open(category,body),()->{
+                    synchronized (AUDIO_LOCK) {
+                        requirePair(endpoint,token);
+                        eventAwaiting.put(category,id);
+                    }
+                });
+            } catch (Transport.Failure e) {
+                // Definitive rejection is not an outstanding acknowledgement.
+                if (e.status>=400 && e.status<500 && e.status!=408)
+                    synchronized (AUDIO_LOCK) {eventAwaiting.remove(category,id);}
+                throw e;
+            }
             synchronized (AUDIO_LOCK) {
                 requirePair(endpoint,token);
                 db.beginTransaction();
@@ -249,6 +311,7 @@ final class SyncStore extends SQLiteOpenHelper {
                     db.delete("pending","id=?",new String[]{id});
                     db.setTransactionSuccessful();
                 } finally { db.endTransaction(); }
+                eventAwaiting.remove(category,id);
             }
         }
     }

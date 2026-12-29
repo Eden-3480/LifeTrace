@@ -55,6 +55,22 @@ final class SyncSource {
         else for (var entry : TYPES.entrySet())
             if (entry.getValue().equals(category)) read(out,entry.getKey(),begin,end);
     }
+    private static final class Found extends Exception {}
+    String checkRead(String category) throws InterruptedException {
+        // Stop at one record: only report known empty vs readable, never export a value.
+        if (!granted(category)) return "not_authorized";
+        try {
+            collect(category,event->{throw new Found();});
+            return "empty";
+        } catch (Found e) {
+            return "ready";
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            return granted(category) ? "read_failed" : "not_authorized";
+        }
+    }
+
     private void write(Sink out, boolean hc, String id, Instant a, Instant b, JSONObject data)
             throws Exception {
         if (!active.getAsBoolean()) throw new InterruptedException();

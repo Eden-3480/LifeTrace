@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 import hub
 import retention
+import sync_diagnostics as diagnostics
 from media_sync import Media
 
 MAX_BYTES = 1024 * 1024
@@ -107,6 +108,9 @@ class SyncCore:
         self.feedback = {}  # Last unresolved upload problem by authenticated device and channel.
         self.failures = {}  # Bounded authenticated errors, local runtime only.
         self.clocks = {}    # Explicit device estimates only; never infer from events.
+        self.self_checks = {}  # Per-pair, never serialized.
+        self.expired_checks = {}  # Only the fixed source codes after expiration.
+        self.source_receipts = {}  # Current receiving session, separate from device claims.
 
     def issue(self, watch=False):
         self.watch = watch
@@ -183,6 +187,53 @@ class SyncCore:
             return "两次估计一致 · 未发现超过 5 分钟偏差"
         return "接近 5 分钟阈值 · 需再次检查"
 
+    def _self_check(self, device, data):
+        try:
+            sources = diagnostics.validate(data, device.get("watch", False))
+        except PermissionError:
+            return error(403, "recordings_only")
+        except ValueError:
+            return error(400, "invalid_self_check")
+        self.self_checks[device["device"]] = (time.monotonic(), sources)
+        self.expired_checks.pop(device["device"], None)
+        self.version += 1
+        return 200, {"ok": True}
+
+    def clear_diagnostics(self):
+        self.self_checks.clear()
+        self.expired_checks.clear()
+        self.source_receipts.clear()
+        self.version += 1
+
+    def source_status(self, key):
+        """Paired identity and monotonic host receipt time, not device wall time."""
+        d = self.devices.get(key)
+        if d is None:
+            return {}
+        self.expire_checks(key)
+        _, checks = self.self_checks.get(key, (None, {}))
+        expired = self.expired_checks.get(key, ())
+        names = ("recording",) if d.get("watch") else diagnostics.RECEIPT_SOURCES
+        received = self.source_receipts.get(key, {})
+        return {name: {"device": checks.get(name),
+                       "stale": name in expired,
+                       "windows": dict(received[name]) if name in received else None}
+                for name in names}
+
+    def expire_checks(self, key=None):
+        now = time.monotonic()
+        for target in (tuple(self.self_checks) if key is None else (key,)):
+            sample = self.self_checks.get(target)
+            if sample and not 0 <= now-sample[0] < diagnostics.CHECK_AGE:
+                _, sources = self.self_checks.pop(target)
+                # Discard numbers and reported states even if the page isn't open.
+                self.expired_checks[target] = frozenset(sources)
+                self.version += 1
+
+    def _receipt_summary(self, device, source, **result):
+        self.source_receipts.setdefault(device["device"], {})[source] = result
+        self.version += 1
+
     def device_history(self, key):
         device = self.devices[key]
         return sorted(list(reversed(device.get("deliveries", []))) + list(reversed(self.failures.get(key, ()))),
@@ -193,6 +244,9 @@ class SyncCore:
         self.feedback.pop(device,None)
         self.failures.pop(device,None)
         self.clocks.pop(device,None)
+        self.self_checks.pop(device,None)
+        self.expired_checks.pop(device,None)
+        self.source_receipts.pop(device,None)
         with self.store.db as db:
             db.execute("DELETE FROM sync_receipts WHERE owner=?", (entry["owner"],))
         self.save()
@@ -234,6 +288,23 @@ class SyncCore:
             result = error(400, "invalid_request")
         except (OSError, sqlite3.Error):
             result = error(503, "storage_error")
+        if method == "POST" and path.startswith("/api/v1/media/"):
+            device = self._authorized(auth)
+            if device:
+                status, answer = result
+                if status >= 400:
+                    if answer.get("error") == "outside_retention":
+                        self._receipt_summary(device, "recording", state="expired", expired=1)
+                    else:
+                        self._receipt_summary(device, "recording", state="error", status=status)
+                elif answer.get("done"):
+                    added = answer["inserted"]
+                    self._receipt_summary(device, "recording", state="confirmed",
+                                          inserted=added, duplicates=1-added, expired=0)
+                elif path.endswith("/cancel"):
+                    self._receipt_summary(device, "recording", state="cancelled")
+                else:
+                    self._receipt_summary(device, "recording", state="awaiting")
         self._trace(method,path,auth,data,*result)
         return result
 
@@ -350,12 +421,14 @@ class SyncCore:
             if status == 200 and answer.get("done"):
                 self._confirm(d, "media")
             return status, answer
+        if method == "POST" and route == "sync/self-check":
+            return self._self_check(d, data)
         if d.get("watch") and route not in ("devices/unpair", "sync/status", "sync/clock"):
             return error(403, "recordings_only")
         if method == "GET" and route == "sync/status":
             result = {k: d[k] for k in ("device", "name", "last", "inserted", "duplicates", "expired")}
             result.update(media_enabled=self.media.enabled, retention_days=self.store.get("days", 30),
-                          server_time=int(time.time()), clock_probe=1)
+                          server_time=int(time.time()), clock_probe=1, self_check=1)
             # Optional fields are understood by Alpha2 clients only.
             result.update(last_data=d.get("last_data", ""), last_media=d.get("last_media", ""))
             return 200, result
@@ -385,13 +458,24 @@ class SyncCore:
             return error(400, "wrong_device_or_kind")
         today = date.today()
         first = retention.cutoffs(retention.limits(self.store),today)
-        rows, expired = hub.stage(self._mobile_replays(events), first, today.isoformat())
+        normalized = self._mobile_replays(events)
+        rows, expired = hub.stage(normalized, first, today.isoformat())
+        by_source = diagnostics.received_batch(self.store.db, normalized, rows, first)
         try:
-            inserted = hub.commit(self.store.db, rows, owner=d["owner"])
-        except ValueError:
-            return error(409, "event_conflict")
-        counts = dict(inserted=inserted, duplicates=len(events)-expired-inserted, expired=expired)
-        self._confirm(d, "data", counts)
+            try:
+                inserted = hub.commit(self.store.db, rows, owner=d["owner"])
+            except ValueError:
+                for source in by_source:
+                    self._receipt_summary(d, source, state="error", status=409)
+                return error(409, "event_conflict")
+            counts = dict(inserted=inserted, duplicates=len(events)-expired-inserted, expired=expired)
+            self._confirm(d, "data", counts)
+        except (OSError, sqlite3.Error):
+            for source in by_source:
+                self._receipt_summary(d, source, state="error", status=503)
+            raise
+        for source, summary in by_source.items():
+            self._receipt_summary(d, source, state="confirmed", **summary)
         return 200, dict(ok=True, **counts)
 
 
@@ -410,7 +494,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(lengths) != 1 or not re.fullmatch("[0-9]{1,10}", lengths[0]):
                 return error(400, "invalid_length")
             n = int(lengths[0])
-            if n > MAX_BYTES:
+            if n > (4096 if self.path == diagnostics.CHECK_ROUTE else MAX_BYTES):
                 return error(413, "batch_too_large")
             try:
                 data = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -500,6 +584,7 @@ class Listener:
         return error(503, "unavailable")
 
     def pump(self):
+        self.core.expire_checks()
         for _ in range(3):
             try:
                 result, args = self.pending.get_nowait()
@@ -515,6 +600,7 @@ class Listener:
         self.closed.set()
         self.core.media.allow(False)
         self.core.cancel()
+        self.core.clear_diagnostics()
         if self.udp:
             self.udp.close()
         self.server.shutdown()
