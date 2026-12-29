@@ -52,10 +52,10 @@ def sections(window):
         Route("evidence-report", "证据日报与周报", m, m.evidence_report, "来源 行动建议 有据报告"),
         Route("event-drafts", "事件草稿", m, m.event_memory, "事件整理 自动记忆 周草稿"),
         Route("tasks", "待办与决策", m, m.tasks, "行动项 确认 状态 决定 任务"),
-        Route("people", "人物与项目", m, m.entities, "关联 标签 project 地点 趋势"),
+        Route("people", "人物与项目", m, m.entities, "关联 标签 project 地点 趋势 项目回顾"),
         Route("period", "长期回顾", m, m.period, "复盘 历史 月报 周报"),
         Route("cross", "跨设备回顾", m, m.cross_review, "证据 原文 同时段"),
-        Route("transcribe", "录音转写", m, m.audio, "语音 whisper"),
+        Route("transcribe", "录音转写", m, m.audio, "语音 whisper 录音片段 校对 定位播放"),
         Route("notes", "屏幕记忆", w.library.page, aliases="笔记 ocr notes"),
     )
     return (
@@ -70,13 +70,13 @@ def sections(window):
             Route("hub", "数据中心", w.hub, aliases="健康 消费 账单 趋势 数据质量"),
             Route("reports", "检索与复盘", w.library.report_page, aliases="统计 周报"),
         )),
-        Section("设备同步", "设备", (Route("sync", "设备同步", w.sync_page, aliases="手表 手机 配对 接收"),)),
+        Section("设备同步", "设备", (Route("sync", "设备同步", w.sync_page, aliases="手表 手机 配对 接收 设备诊断 复测清单"),)),
         Section("设置与隐私", "设置", (
             Route("privacy", "采集与隐私", w.settings_page, aliases="规则 允许名单 保留期"),
             Route("capture", "窗口识别", w.capture_page, aliases="OCR 截图"),
             Route("storage", "存储管理", w.storage_page, aliases="磁盘 容量 清理"),
-            Route("archive", "加密归档", w.archive_page, aliases="备份 恢复 迁移 backup"),
-            Route("mcp", "本地只读 MCP", w.mcp_access, aliases="模型上下文协议 授权 本地接口"),
+            Route("archive", "加密归档", w.archive_page, aliases="备份 恢复 迁移 backup 完整记忆迁移"),
+            Route("mcp", "本地只读 MCP", w.mcp_access, aliases="模型上下文协议 授权 本地接口 项目查询"),
         )),
     )
 

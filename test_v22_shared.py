@@ -256,6 +256,11 @@ class SharedV22(unittest.TestCase):
         for material in (rep.text(), event_memory.render_period(draft.events,FIRST,LAST,zone=ZONE), repr(result.rows)):
             self.assertNotIn(PRIVATE, material)
         self.assertEqual(evidence_report_sources.save(s, rep, rep_scope, rep.text()), report_id)
+        for endpoint in ("https://api.openai.com/v1/chat/completions",
+                         "https://api.deepseek.com/chat/completions",
+                         "http://127.0.0.1:11434/api/chat"):
+            model_preview=evidence_report.proposal(rep,endpoint,"synthetic-model")
+            self.assertNotIn(PRIVATE.encode(),model_preview)  # never actually send
 
         # D: explicit history/relations/reference/segment backup with original
         # media, preview before confirmation, next vault retains exact IDs.
@@ -285,6 +290,8 @@ class SharedV22(unittest.TestCase):
         self.assertEqual([x.text for x in audio_segments.scoped(target.db,(uid,),DAY_FROM,DAY_TO,audio_allowed=True,text_allowed=True)],[CROSS,AFTER])
         self.assertFalse(target.get("sync_devices", {}))
         self.assertTrue(evidence_report_sources.refs(target.db,report_id,rep_scope))
+        regenerated=evidence_report.build(target.db,rep_scope)
+        self.assertEqual(evidence_report_sources.save(target,regenerated,rep_scope,regenerated.text()),report_id)
         narrow=evidence_report.Scope(LAST,LAST,frozenset({"notes"}),frozenset(),ZONE)
         self.assertFalse(evidence_report_sources.refs(target.db,report_id,narrow))
         self.assertEqual(hashlib.sha256(SyncCore(target).media.read(digest)).hexdigest(),digest)
@@ -294,6 +301,16 @@ class SharedV22(unittest.TestCase):
         with target.db:
             target.db.execute("DELETE FROM hub_events WHERE uid=?",(uid,))
         self.assertFalse(audio_segments.scoped(target.db,(uid,),DAY_FROM,DAY_TO,audio_allowed=True,text_allowed=True))
+        self.assertIsNone(audio_segments.read(target.db,cross_ref,DAY_FROM,DAY_TO,audio_allowed=True,text_allowed=True))
+        after_delete=project_review.build(target.db,scope,pid,history=True,text=True)
+        self.assertEqual(after_delete.totals["audio_seconds"],0)
+        self.assertNotIn(CROSS,repr(after_delete.rows))
+        # A look-alike legacy metadata record must not acquire old media/citations.
+        duplicate=hub.validate(dict(v=1,kind="audio",source="synthetic",device="synthetic",id="lookalike",
+            start=START.isoformat(),end=END.isoformat(),
+            data=dict(title="合成跨年.wav",transcript="相同标题并不等于原件",path="",duration_ms=1_200_000)))
+        hub.commit(target.db,[duplicate])
+        self.assertIsNone(audio_segments.source(target.db,(duplicate[0],)))
         self.assertIsNone(audio_segments.read(target.db,cross_ref,DAY_FROM,DAY_TO,audio_allowed=True,text_allowed=True))
 
 
