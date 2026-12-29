@@ -446,5 +446,108 @@ asyncio.run(run())
             restored_session.run("get_project_comparison",dict(self.request(),cursor=restored_cursor))
         self.assertEqual(hashlib.sha256(core.media.read(src.digest)).hexdigest(),src.digest)
 
+
+    def test_two_projects_distinct_recording_cues_keep_task_scope_after_history_restore(self):
+        """Independent #25 QA boundary: exact linked cue, not the ambient recording."""
+        store,core,src,oldref,cues,B,A,scope,_,_,_,_=self.fixture()
+        db=store.db
+        sentinel="QA_V23_SHARED_A_TASK_ONLY"
+        # Changing a transcript invalidates the previous relation. Explicitly
+        # confirm both new precise checked cues with different project IDs.
+        reviewed=(seg.Segment(570_000,630_000,"待办："+sentinel,True),cues[1])
+        seg.save(store,src,reviewed,expected=oldref.transcript_revision)
+        a=seg.confirmed_ref(db,src,570_000,630_000)
+        b=seg.confirmed_ref(db,src,660_000,690_000)
+        self.assertTrue(relations.associate(store,A,a))
+        self.assertTrue(relations.associate(store,B,b))
+        def compare(database,pid):
+            return project_review.compare(database,scope,pid,history=True,text=True)
+        before_b=compare(db,B)
+        earlier=compare(db,A)
+        candidate=next(r for r in earlier.rows if r.category=="suggestion" and sentinel in r.excerpt)
+        class WeekDate(date):
+            @classmethod
+            def today(cls):
+                return WEEK2
+        # The synthetic scope is an old week; use a synthetic confirmation
+        # clock only inside this operation, no dependence on actual current date.
+        with patch.object(tasks,"date",WeekDate):
+            task,created=at(MID+timedelta(minutes=7),project_review.confirm_suggestion,
+                store,scope,A,candidate,history=True,text=True,comparison=True,expected=earlier.version)
+        self.assertTrue(created)
+        self.assertIsNotNone(task)
+        self.assertNotIn(sentinel,repr(compare(db,B).rows))
+        self.assertEqual(compare(db,B).weeks,before_b.weeks)
+        self.assertTrue(any(r.category in {"task","change"} and sentinel in str(r.public())
+                            for r in compare(db,A).rows))
+        self.assertTrue(getattr(task.draft,"segment_origin",None))
+
+        def authorized_walk(database,pid,marker,permit):
+            session=self.project_session(database,pid)
+            req=dict(self.request(),limit=8)
+            records=[]
+            for _ in range(150):
+                page=session.run("get_project_comparison",req)
+                records.extend(page["records"])
+                if page["next_cursor"] is None:
+                    break
+                req["cursor"]=page["next_cursor"]
+            else:
+                self.fail("comparison pagination did not terminate")
+            originals=[session.run("get_source",{"ref":r["ref"]}) for r in records]
+            full=json.dumps([records,originals],ensure_ascii=False)
+            self.assertEqual(marker in full,permit)
+            if not permit:self.assertIn(CHECKED,full)
+            return session,records
+
+        # Separate fresh sessions, also verify every returned source token.
+        authorized_walk(db,A,sentinel,True)
+        authorized_walk(db,B,sentinel,False)
+        disk=TemporaryDirectory()
+        self.addCleanup(disk.cleanup)
+        directory=Path(disk.name)
+        identity=backup_points.identify(directory)
+        pw="synthetic-v23-qa-origin"
+        point=backup_points.create(store,directory,pw,expected=identity,include_audio=True,memory_options=OPTIONS)
+        target=self.library()
+        before=target.db.serialize()
+        trial=backup_points.rehearse(target,directory,point,pw,expected=identity)
+        self.assertEqual(before,target.db.serialize())
+        self.assertTrue(trial.preview.ready)
+        self.assertGreater(backup_points.restore(target,directory,point,pw,expected=identity,confirmed=trial.preview),0)
+        self.assertEqual(backup_points.restore(target,directory,point,pw,expected=identity,
+            confirmed=backup_points.rehearse(target,directory,point,pw,expected=identity).preview),0)
+        # Reopen target persisted data, regrant project authorization.
+        from vault import Vault
+        path=target.path.parent
+        target.db.close()
+        saved=Vault(path)
+        self.addCleanup(saved.db.close)
+        restored_task=tasks.load(saved.db,task.uid).task
+        self.assertIsNotNone(restored_task)
+        self.assertTrue(getattr(restored_task.draft,"segment_origin",None))
+        self.assertTrue(any(r.category in {"task","change"} and sentinel in str(r.public())
+                            for r in compare(saved.db,A).rows))
+        self.assertEqual(compare(saved.db,B).weeks,before_b.weeks)
+        self.assertNotIn(sentinel,repr(compare(saved.db,B).rows))
+        freshA,rowsA=authorized_walk(saved.db,A,sentinel,True)
+        authorized_walk(saved.db,B,sentinel,False)
+        oldtask=next(r for r in rowsA if r["category"] in {"task","change"} and sentinel in json.dumps(r,ensure_ascii=False))
+        oldcursor=freshA.run("get_project_comparison",self.request())["next_cursor"]
+        self.assertIsNotNone(oldcursor)
+        self.assertTrue(relations.disassociate(saved,A,a))
+        with self.assertRaises(mcp_memory.Denied):
+            freshA.run("get_source",{"ref":oldtask["ref"]})
+        with self.assertRaises(mcp_memory.Denied):
+            freshA.run("get_project_comparison",dict(self.request(),cursor=oldcursor))
+        authorized_walk(saved.db,B,sentinel,False)
+        self.assertFalse(any(sentinel in str(r.public()) for r in compare(saved.db,A).rows if r.category in {"task","change"}))
+        # Reconfirm at the same coordinates creates a new relation identity,
+        # not permission to resurrect the old bound task.
+        self.assertTrue(relations.associate(saved,A,a))
+        self.assertFalse(any(sentinel in str(r.public()) for r in compare(saved.db,A).rows if r.category in {"task","change"}))
+        authorized_walk(saved.db,B,sentinel,False)
+        self.assertEqual(tasks.load(saved.db,task.uid).task.state,"open")
+
 if __name__=="__main__":
     unittest.main(verbosity=2)

@@ -6,6 +6,8 @@
 
 - [任务 #24](https://github.com/Eden-3480/LifeTrace/issues/24) 从最新 main 0b3060e5c3f764ab78dc98bc3d8f2917c1b18be3 开始，四条独立工作线与 dot/lifetrace-v2.3 集成分支。逐条收件、波形校对与项目关联、双周对比、独立历史备份点和隔离演练。保留全部 v2.2 回归，四线实现与共享真实合成跨周联调已完成；本候选须以最终 SHA 的双 CI、完整测试报告、独立验收与维护者审查为准，不自行合并、打标签或发布。
 
+- PR #25 首轮 Codex 独立验收发现一项 P1（同一录音不同片段的待办跨项目泄漏）。已修复准确的片段来源、去重及历史恢复边界，原复现已通过；以最终 SHA、独立复验报告为准，不自行合并、打标签或发布。
+
 ## 2.2.0 · 已发布 / 已合入
 
 - [PR #23](https://github.com/Eden-3480/LifeTrace/pull/23) 已合入 main 0b3060e，与 [v2.2.0 正式发布](https://github.com/Eden-3480/LifeTrace/releases/tag/v2.2.0) 同 SHA，文件树与独立验收 4aa6227 完全一致。[主线 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52511410118)、[标签 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52513300665) 双端成功。
