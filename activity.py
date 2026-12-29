@@ -42,7 +42,9 @@ class Store:
 
     def _upgrade_entity_review(self):
         from entity_trends import upgrade_index
+        from project_relations import upgrade_index as upgrade_segment_relations
         upgrade_index(self.db)
+        upgrade_segment_relations(self.db)
 
     def get(self, key, fallback):
         row = self.db.execute("SELECT v FROM settings WHERE k=?", (key,)).fetchone()
