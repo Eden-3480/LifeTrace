@@ -13,7 +13,9 @@ from unittest.mock import Mock,patch
 import wave
 
 os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
+from PySide6.QtCore import QCoreApplication,QEvent
 from PySide6.QtWidgets import QApplication,QPlainTextEdit
+from shiboken6 import isValid
 
 import audio_evidence as evidence
 import hub
@@ -156,9 +158,12 @@ class Links(unittest.TestCase):
             host.confirm.return_value=True
             bar.play()
             reader.assert_called_once_with(self.sha)
-            self.assertTrue(bar.process.waitForStarted(5000))
+            proc=bar.process
+            self.assertTrue(proc.waitForStarted(5000))
             unlocked.return_value=False
             bar.check()
             self.assertIsNone(bar.process)
+            QCoreApplication.sendPostedEvents(proc,QEvent.DeferredDelete)
+            self.assertFalse(isValid(proc))
             self.assertIsNone(bar.hit)
             self.assertFalse(bar.status.text())

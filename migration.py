@@ -56,6 +56,9 @@ class Preview:
     evidence_refs: int = 0
     evidence_unavailable: int = 0
     include_refs: bool = False
+    memory_unavailable: int = 0
+    memory_counts: tuple = ()
+    protected_notes: int = 0
 
     @property
     def ready(self):
@@ -66,11 +69,15 @@ class Preview:
             f"\n预计至少预留 {self.needed/1048576:.1f} MiB，当前可用 {self.free/1048576:.1f} MiB。")
         references = (f"\n证据笔记索引 {self.evidence_indexes} 份，共 {self.evidence_refs} 条引用；其中 {self.evidence_unavailable} 条不可核验。"
                       if self.include_refs else "")
+        memory = ("\n完整记忆分项："+"、".join(f"{title} {n} 项" for title,n in self.memory_counts)+
+                  f"；不可核验的来源或缺件 {self.memory_unavailable} 项。") if self.memory_counts else ""
+        protected = (f"\n本机任务、决定或报告已有索引，涉及 {self.protected_notes} 份不同版本的笔记；即使未勾选其历史/引用，也不允许覆盖。"
+                     if self.protected_notes else "")
         return (f"新增 {self.added} 行，已有相同 {self.identical} 行，保留较长 {self.kept} 行，更新或覆盖 {self.overwrites} 行。"
                 f"\n按本机期限跳过 {self.expired} 行，无法合并的冲突 {self.conflicts} 行。"
                 f"\n有效期内含确认关联 {self.links} 条，未随包携带原件的录音记录 {self.without_audio} 条。"
-                +references+space+
-                "\n同编号笔记、标签及同原称的关联按归档更新，活动取较长时段。"
+                +references+memory+protected+space+
+                "\n普通同编号笔记、标签及同原称的关联按归档更新，活动取较长时段。"
                 "原文版本不符的关联跳过，替换原文会清除对应本机关联和向量。")
 
 
@@ -88,7 +95,9 @@ def retained(store, previous):
     return rows
 
 
-def plan(store, current, previous, rows, proof, disk, clips, *, include_refs=False):
+def plan(store, current, previous, rows, proof, disk, clips, *, include_refs=False,memory_detail=(0,0,0,())):
+    import memory_migration
+    protected=memory_migration.protected_notes(store.db,rows)
     added = identical = kept = overwrites = conflicts = links = without_audio = 0
     for key,row in rows.items():
         table=key[0]
@@ -98,6 +107,8 @@ def plan(store, current, previous, rows, proof, disk, clips, *, include_refs=Fal
         if table=="hub_events" and row[2]=="audio" and ("media_links",key[1]) not in rows:
             without_audio+=1
         if table in evidence.TABLES and evidence.conflict(table,key,row,current,rows):
+            conflicts+=1
+        elif key in protected:
             conflicts+=1
         elif old is None:
             added+=1
@@ -123,5 +134,9 @@ def plan(store, current, previous, rows, proof, disk, clips, *, include_refs=Fal
         blocks=disk.execute("SELECT coalesce(sum(length(data)),0) FROM blocks").fetchone()[0]
         needed=pages*size+2*blocks+media+8*1048576
         free=shutil.disk_usage(store.path.parent).free
-    return Preview(added,identical,kept,overwrites,conflicts,len(previous)-len(rows),links,without_audio,
-                   needed,free,(proof,store.db.total_changes,date.today()),*evidence.summary(rows),include_refs)
+    memory_conflicts,memory_expired,memory_unavailable,memory_counts=memory_detail
+    ordinary_days=sum(k[0] not in memory_migration.TABLES for k in rows)
+    return Preview(added,identical,kept,overwrites,conflicts+memory_conflicts,
+                   len(previous)-ordinary_days+memory_expired,links,without_audio,
+                   needed,free,(proof,store.db.total_changes,date.today()),*evidence.summary(rows),
+                   include_refs,memory_unavailable,memory_counts,len(protected))

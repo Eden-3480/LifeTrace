@@ -90,11 +90,11 @@ def _full(ref,scope):
     return _inside(ref,scope) and a<=ref.start and ref.end<=b
 
 
-def _visible(ref,scope):
+def _visible(ref,scope,*,partial_audio=False):
     if _full(ref,scope):return ref
     # Foreground overlap may contribute clipped time if already confirmed, but
     # never offer out-of-range titles/text or new relation decisions.
-    if ref.kind in ('local','archive','phone') and _inside(ref,scope):
+    if (ref.kind in ('local','archive','phone') or partial_audio and ref.kind=='audio') and _inside(ref,scope):
         return replace(ref,title='跨授权日期边界 · 仅已确认项目时长')
     return None
 
@@ -116,7 +116,7 @@ def read(db,scope,ref):
     return _verified_record(db,scope,ref)
 
 
-def _source_keys(db,scope,source,key=None):
+def _source_keys(db,scope,source,key=None,*,partial_audio=False):
     """Select primary keys by exact date/UTC overlap before reading any body."""
     a,b=scope.bounds();lo,hi=int(a.timestamp()),int(b.timestamp())
     if source=='notes':
@@ -137,7 +137,7 @@ def _source_keys(db,scope,source,key=None):
         for uid,day,start,end in db.execute(sql,(source,hi,lo,*(key or ()))):
             x,y=hub.instant(start).astimezone(UTC),hub.instant(end).astimezone(UTC)
             overlap=(a<=x<b if x==y else x<b and y>a)
-            if overlap and (source=='phone' or a<=x and y<=b):yield (uid,),day
+            if overlap and (source=='phone' or partial_audio and source=='audio' or a<=x and y<=b):yield (uid,),day
 
 
 def refs(db,scope):
@@ -251,6 +251,43 @@ def edges(db,scope,records=None):
             if node:result.append(Edge(eid,ref,kind,alias,marker,node,name))
     return result
 
+
+def exact_ref(db, scope, kind, key, *, partial_audio=False):
+    """A current scoped full-key reference, not a title-based match."""
+    if kind not in scope.sources:
+        return None
+    located = next(_source_keys(db,scope,kind,key,partial_audio=partial_audio),None)
+    if located is None or located[0]!=key:
+        return None
+    rec=next(kb.records(db,kind,(located[1],located[1]),key),None)
+    if rec is None:
+        return None
+    ref=_event(db,rec)
+    if kind=='notes' and scope.zone is not None:
+        t=datetime.fromisoformat(rec.day+"T"+rec.stamp).replace(tzinfo=scope.zone).astimezone(UTC)
+        ref=replace(ref,start=t,end=t)
+    return _visible(ref,scope,partial_audio=partial_audio)
+
+
+def project_edges(db, scope, node=None):
+    """Read confirmed project edges only, checking each old version in place."""
+    if not exists(db): return ()
+    sql=f"""SELECT id,source,device,uid,revision,alias,marker,entity_id,name FROM {TABLE}
+            WHERE kind='项目' AND entity_id<>'' AND source IN ({','.join('?' for _ in scope.sources)})"""
+    args=tuple(sorted(scope.sources))
+    if node is not None:
+        sql+=' AND entity_id=?'; args+=(node,)
+    cache={}
+    result=[]
+    for i,(eid,kind,device,uid,revision,alias,marker,entity_id,name) in enumerate(db.execute(sql+' ORDER BY id',args)):
+        if i>=LIMIT:raise ValueError('项目关系超过 5 万条，请缩小范围。')
+        key=(device,uid) if kind=='archive' else (uid,)
+        if (kind,key) not in cache:
+            cache[kind,key]=exact_ref(db,scope,kind,key,partial_audio=True)
+        ref=cache[kind,key]
+        if ref and ref.revision==revision:
+            result.append(Edge(eid,ref,'项目',alias,marker,entity_id,name))
+    return tuple(result)
 
 def _change(store, operation):
     db=store.db

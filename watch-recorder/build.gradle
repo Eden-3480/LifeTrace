@@ -12,7 +12,7 @@ android {
     }
     sourceSets.main.java {
         srcDir '../android-bridge/src/main/java'
-        include 'local/lifetrace/watch/**', 'local/lifetrace/Transport.java', 'local/lifetrace/MediaUpload.java', 'local/lifetrace/SyncStore.java', 'local/lifetrace/AudioPanel.java', 'local/lifetrace/AudioQueue.java'
+        include 'local/lifetrace/watch/**', 'local/lifetrace/Transport.java', 'local/lifetrace/MediaUpload.java', 'local/lifetrace/SyncStore.java', 'local/lifetrace/AudioPanel.java', 'local/lifetrace/AudioQueue.java', 'local/lifetrace/DeviceCheck.java'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

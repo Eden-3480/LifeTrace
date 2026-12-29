@@ -112,19 +112,29 @@ def clean(draft):
 
 
 def _pack(draft):
-    return hub.dump({"version":1,"title":draft.title,"detail":draft.detail,
-        "project":draft.project,"people":list(draft.people),
-        "refs":[[r.kind,list(r.key),r.revision,r.end.isoformat()] for r in draft.refs]})
+    data={"version":1,"title":draft.title,"detail":draft.detail,
+          "project":draft.project,"people":list(draft.people),
+          "refs":[[r.kind,list(r.key),r.revision,r.end.isoformat()] for r in draft.refs]}
+    # Ordinary local tasks remain byte-compatible; only unavailable portable
+    # citations carry a permanent marker, never a different source key.
+    blocked=[i for i,r in enumerate(draft.refs) if r.blocked]
+    if blocked:
+        data.update(version=2,blocked=blocked)
+    return hub.dump(data)
 
 
 def _unpack(raw):
     if len(raw)>100_000:
         raise ValueError("任务内容无法读取。")
     data=json.loads(raw)
-    if data["version"]!=1:
+    if data["version"] not in (1,2):
         raise ValueError("任务索引版本无法读取。")
-    refs=tuple(review_sources.Reference(k,tuple(key),bytes.fromhex(rev).hex(),datetime.fromisoformat(end))
-               for k,key,rev,end in data["refs"])
+    blocked=data.get("blocked",[]) if data["version"]==2 else []
+    if (not isinstance(blocked,list) or
+            any(type(i) is not int or not 0<=i<len(data["refs"]) for i in blocked)):
+        raise ValueError("任务引用不可读取。")
+    refs=tuple(review_sources.Reference(k,tuple(key),bytes.fromhex(rev).hex(),datetime.fromisoformat(end),i in blocked)
+               for i,(k,key,rev,end) in enumerate(data["refs"]))
     return clean(Draft(data["title"],data["detail"],data["project"],tuple(data["people"]),refs))
 
 
@@ -309,7 +319,8 @@ def _matching_report_task(db, draft):
         WHERE t.kind='task' AND h.action='新建' AND h.state='open'
         AND substr(n.title,1,?)=?
         AND CASE WHEN json_valid(h.payload) THEN
-            json_extract(h.payload,'$.version')=1
+            json_extract(h.payload,'$.version') IN (1,2)
+            AND coalesce(json_array_length(h.payload,'$.blocked'),0)=0
             AND json_extract(h.payload,'$.detail')=?
             AND json_array_length(h.payload,'$.refs')=1
             AND json_extract(h.payload,'$.refs[0][0]')=?

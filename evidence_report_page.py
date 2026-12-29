@@ -1,5 +1,5 @@
 """An explicit local report workflow; remote enhancement is optional and bounded."""
-from datetime import date
+from datetime import date,timedelta
 import queue
 import sqlite3
 import threading
@@ -110,6 +110,10 @@ class EvidenceReportPage(QWidget):
         self.create_button=QPushButton("核对并新建所选待办")
         self.create_button.clicked.connect(self.create)
         row(self.number,self.read_button,self.save_button)
+        self.segment_button=QPushButton("核对所选录音片段")
+        self.segment_button.clicked.connect(self.open_segments)
+        self.number.valueChanged.connect(self.refresh_segment)
+        row(self.segment_button)
         row(self.action,self.create_button)
         self.original=QPlainTextEdit()
         self.original.setReadOnly(True)
@@ -154,8 +158,21 @@ class EvidenceReportPage(QWidget):
         self.save_button.setEnabled(ready and not self.pending)
         self.create_button.setEnabled(ready and self.action.count()>0 and not self.pending)
         self.read_button.setEnabled(ready or bool(self.saved_refs))
+        self.refresh_segment()
+
+    def selected_reference(self):
+        index=self.number.value()-1
+        refs=self.saved_refs if self.saved_refs else tuple(x.ref for x in self.report.records) if self.report else ()
+        return refs[index] if 0<=index<len(refs) else None
+
+    def refresh_segment(self,*_):
+        ref=self.selected_reference()
+        self.segment_button.setEnabled(bool(ref and ref.kind=="audio" and not ref.blocked
+            and self.sources["audio"].isChecked() and self.consent["audio"].isChecked()))
 
     def clear(self,*_):
+        from segment_page import close_scoped
+        close_scoped(self.host)
         self.generation+=1
         self.pending=self.report=self.enhanced=None
         self.watch_revision=None
@@ -183,6 +200,11 @@ class EvidenceReportPage(QWidget):
         super().showEvent(event)
         self.watch_revision=None
         self.check_visible()
+
+    def hideEvent(self,event):
+        from segment_page import close_scoped
+        close_scoped(self.host)
+        super().hideEvent(event)
 
     def check_visible(self):
         # Foreground capture and other pages may update the same database while
@@ -344,6 +366,31 @@ class EvidenceReportPage(QWidget):
         if self.valid():
             content=self.report.read(self.host.store.db,self.number.value(),self.scope())
             self.original.setPlainText(content if content is not None else "来源已失效。")
+
+    def open_segments(self):
+        if not self.segment_button.isEnabled() or not windows.unlocked():
+            return
+        ref=self.selected_reference()
+        report, saved_refs, saved_uid, generation=self.report,self.saved_refs,self.saved_uid,self.generation
+        scope=self.scope()
+        db=self.host.store.db
+        bounds=(er.boundary(scope.first,scope.zone), er.boundary(scope.last+timedelta(days=1),scope.zone))
+        def allowed():
+            try:
+                if (not windows.unlocked() or getattr(self.host,"blocked",False) or self.scope()!=scope
+                        or "audio" not in scope.kinds or "audio" not in scope.sensitive or ref.blocked
+                        or self.generation!=generation or self.host.store.db is not db
+                        or self.selected_reference()!=ref or self.report is not report):
+                    return False
+                if saved_refs and (self.saved_uid!=saved_uid or self.saved_refs!=saved_refs or
+                        es.refs(db,saved_uid,scope)!=saved_refs):
+                    return False
+                return er.read_reference(db,ref,scope) is not None
+            except (ValueError,OSError,sqlite3.Error,RuntimeError):
+                return False
+        if allowed():
+            from segment_page import open_scoped
+            open_scoped(self,self.host,ref.key,*bounds,allowed)
 
     def save(self):
         if self.pending or not self.valid():return

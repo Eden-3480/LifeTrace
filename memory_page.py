@@ -1,6 +1,7 @@
 """Session-only local recording queue and an editable daily memory."""
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import queue
 import sqlite3
@@ -24,6 +25,9 @@ from cross_review_page import CrossReview
 from event_memory_page import EventMemoryPage
 from tasks_page import TasksPage
 import recording_review
+import audio_segments
+from audio_evidence import dispose_process
+import segment_page
 import windows
 
 
@@ -158,6 +162,8 @@ class Clip:
     draft: str = ""
     state: str = "待转写"
     reason: str = ""
+    segments: tuple = ()
+    source_revision: str = ""
 
 
 class MemoryPage(QWidget):
@@ -169,6 +175,7 @@ class MemoryPage(QWidget):
         self.scanned = -1
         self.current = self.active = self.process = self.tools = self.dialog = None
         self.generation = 0
+        self.segment_dialog = None
         self.scan = QTimer(self)
         self.scan.timeout.connect(self.tick)
         self.setStyleSheet("""
@@ -238,7 +245,8 @@ class MemoryPage(QWidget):
         self.cancel = button("取消选中", self.cancel_clip)
         self.retry = button("重试选中", self.retry_clip)
         self.save = button("保存转写笔记", self.save_clip, True)
-        layout.addLayout(row(self.cancel, self.retry, None, self.save))
+        self.segment_button = button("分段校对与原声定位…", self.open_segments)
+        layout.addLayout(row(self.cancel, self.retry, None, self.segment_button, self.save))
         self.draw()
 
     def open_review(self,kind,uid):
@@ -437,19 +445,26 @@ class MemoryPage(QWidget):
             return
         clips = {}
         saved = {title for title, in db.execute("SELECT title FROM notes WHERE title LIKE '录音 %'")}
-        for uid, sha in db.execute("""SELECT uid,digest FROM media_links
+        previous = {clip.uid:clip for clip in self.clips.values()}
+        for uid, sha, payload in db.execute("""SELECT uid,digest,payload FROM media_links
                 JOIN hub_events USING(uid) WHERE kind='audio' ORDER BY start DESC, uid"""):
-            if sha in clips:
+            # Distinct capture identities may coincidentally have identical
+            # PCM bytes. Keep full keys for segment operations; legacy UI's
+            # first digest key remains compatible with existing selections.
+            token = sha if sha not in clips else "uid:"+uid
+            version = hashlib.sha256(payload.encode()).hexdigest()
+            old = previous.get(uid)
+            if old and old.digest == sha and old.source_revision == version:
+                clips[token] = old
                 continue
-            if sha in self.clips and self.clips[sha].uid == uid:
-                clips[sha] = self.clips[sha]
-                continue
-            payload = db.execute("SELECT payload FROM hub_events WHERE uid=?", (uid,)).fetchone()[0]
             event = json.loads(payload)
             data = event["data"]
-            clip = clips[sha] = Clip(uid, sha, event["start"], data["title"], data["duration_ms"],
-                                     data["transcript"][:100000])
-            if self.note_title(clip) in saved:
+            clip = clips[token] = Clip(uid, sha, event["start"], data["title"], data["duration_ms"],
+                                       data["transcript"][:100000],source_revision=version)
+            src=audio_segments.source(db,(uid,))
+            if src and audio_segments.get(db,src):
+                clip.state = "已保存片段"
+            elif self.note_title(clip) in saved:
                 clip.state = "已保存"
             elif clip.draft:
                 clip.state = "待校对"
@@ -457,7 +472,7 @@ class MemoryPage(QWidget):
                 clip.state = "超长"
             elif self.tools:
                 clip.state = "排队中"
-        if self.active and clips.get(self.active.digest) is not self.active:
+        if self.active and not any(clip is self.active for clip in clips.values()):
             self.abort()
         self.scanned = db.total_changes
         if list(clips.values()) != list(self.clips.values()):
@@ -465,15 +480,15 @@ class MemoryPage(QWidget):
             self.draw()
 
     def draw(self):
-        selected = self.current.digest if self.current else None
+        selected = self.current.uid if self.current else None
         self.files.blockSignals(True)
         self.files.clear()
-        for clip in self.clips.values():
+        for token,clip in self.clips.items():
             item = QListWidgetItem(f"{clip.start[:16].replace('T',' ')}   {clip.state}\n{clip.title}")
-            item.setData(Qt.UserRole, clip.digest)
+            item.setData(Qt.UserRole, token)
             item.setToolTip(clip.title+"  ·  "+memory.fmt(clip.duration//1000))
             self.files.addItem(item)
-            if selected == clip.digest:
+            if selected == clip.uid:
                 self.files.setCurrentItem(item)
         if self.files.currentRow() < 0 and self.clips:
             self.files.setCurrentRow(0)
@@ -500,12 +515,37 @@ class MemoryPage(QWidget):
             self.editor.setPlainText(text)
             self.editor.blockSignals(False)
         self.save.setEnabled(editable)
+        self.segment_button.setEnabled(bool(clip and clip.duration<=audio_segments.MAX_MS
+                                            and state!="识别中"))
         self.retry.setEnabled(state in ("失败","已取消"))
         self.cancel.setEnabled(state in ("排队中","识别中"))
         if clip:
             self.message.setText(clip.reason or ("已保存，可在笔记页编辑。" if state == "已保存" else "请校对人名、数字和时间。保存不会修改原件。"))
         else:
             self.message.setText("暂无已接收录音。在「设备同步」中允许并接收原件后刷新。")
+
+    def open_segments(self):
+        clip=self.current
+        if not clip or self.active is clip or not windows.unlocked():
+            return
+        src=audio_segments.source(self.host.store.db,(clip.uid,))
+        if src is None or src.revision!=clip.source_revision:
+            self.message.setText("缺少有效的原件、关联版本或录音超过 30 分钟。")
+            return
+        if not segment_page._file_available(self.media,src):
+            self.message.setText("本机加密原件不可用；请重新接收后重试。")
+            return
+        generation=self.generation
+        dialog=self.segment_dialog=segment_page.SegmentEditor(
+            self,self.host,src,clip.segments,lambda:self.generation==generation and self.current is clip)
+        try:
+            dialog.exec()
+        finally:
+            self.segment_dialog=None
+            dialog.deleteLater()
+        if generation==self.generation and audio_segments.get(self.host.store.db,src):
+            clip.state,clip.reason="已保存片段","已保存分段版本；普通转写笔记独立保留。"
+            self.draw()
 
     def edit(self):
         if self.current and not self.editor.isReadOnly():
@@ -598,16 +638,18 @@ class MemoryPage(QWidget):
             return
         clip = self.active
         self.process = self.active = None
-        draft = bytes(process.readAllStandardOutput()).decode("utf8", errors="replace").strip()
-        process.deleteLater()
+        raw = bytes(process.readAllStandardOutput())
+        dispose_process(process)
+        draft, segments = recording_review.parse_result(raw,clip.duration)
         if not windows.unlocked():
             self.lock()
             return
-        if not self.media.link(clip.uid):
+        src=audio_segments.source(self.host.store.db,(clip.uid,))
+        if src is None or src.revision!=clip.source_revision:
             self.reload()
             return
         if code == 0 and draft:
-            clip.state, clip.draft = "待校对", draft
+            clip.state, clip.draft, clip.segments, clip.reason = "待校对", draft, segments, ""
         else:
             clip.state = "失败"
             clip.reason = ("模型校验失败，请停止并重新选择官方多语言 tiny.pt。" if code == 3
@@ -618,9 +660,7 @@ class MemoryPage(QWidget):
         process = self.process
         self.process = self.active = None
         if process:
-            process.kill()
-            process.waitForFinished(2000)
-            process.deleteLater()
+            dispose_process(process)
 
     def cancel_clip(self):
         if self.current is self.active:
@@ -642,6 +682,9 @@ class MemoryPage(QWidget):
                 or self.evidence_report.busy())
 
     def stop(self):
+        if self.segment_dialog is not None:
+            self.segment_dialog.reject()
+        segment_page.close_scoped(self.host)
         self.evidence_report.lock()
         self.event_memory.lock()
         self.tasks.lock()

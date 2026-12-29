@@ -2,13 +2,17 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
-## 2.1.0 · 开发和独立验收
+## 2.2.0 · 开发与候选验收
 
-- Codex 对原提交 `51b0728` 独立验收发现三项，PR #21 原分支修复正常采样误删项目关系、重复报告待办、拒绝保留候选别名；增补对应回归与旧库迁移，修复提交须以新的完整回归、双 CI、交付包及 Codex 复验为准。原验收资料保留，不把先前结果冒充修复后的结果。
+- [PR #23](https://github.com/Eden-3480/LifeTrace/pull/23) 首轮独立验收发现三项缺陷、四条失败复现，原分支补充修复与自动化回归；保持等待 Codex 独立复验和维护者审查，CI 结果以最终 PR head 为准。
 
-- [#20](https://github.com/Eden-3480/LifeTrace/issues/20) 在已合并 #19 的 main `4f2f27f` 上开始，主线 [Windows / Android CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52452579300) 通过。独立分支 `dot/lifetrace-v2.1`，四线工作树由 Sol 并行开发、集成人统一接口；以 PR 最终状态和 Codex 独立验收为准，未发布。
-- 验收范围、合成跨年样本、测试步骤及现场缺口见 [2.1 验收清单](RELEASE_CHECKLIST.md) 与四个入口指南。
-- 集成 Windows 离屏最终 345/345（含合成 Whisper），比 2.0 新增 37 项；500 问 400/400 有据、100/100 无据、伪造引用 0，年度 40,880 条全部恢复、重复 0、30 天 3,360 条。两端 APK 原有调试签名不变；Windows 桌面/安装器/MCP 桥自检、真实官方 stdio 客户端合成连接、两包逐项校验完成。实际现场和生产签名仍待独立验证。
+- 从 [main fa80d1b](https://github.com/Eden-3480/LifeTrace/commit/fa80d1be8a33e640a67a9c7c1b74e0d21ae5f625)（[主线 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52493239691) 成功）认领 [#22](https://github.com/Eden-3480/LifeTrace/issues/22)，四线独立工作树，独立集成分支 dot/lifetrace-v2.2。待实际验收与维护者审查；未合并、未发布。
+
+## 2.1.0 · 已发布 / 已合入
+
+- [PR #21](https://github.com/Eden-3480/LifeTrace/pull/21) 合入主线 fa80d1b，文件树与 [v2.1.0 发布](https://github.com/Eden-3480/LifeTrace/releases/tag/v2.1.0) 的 7488921 一致；主线 Windows/Android CI 双绿。
+- Codex 独立验收原三项缺陷修复后 357/357（含可选合成 Whisper）与原复现 4/4，交付与独立重建校验通过。正式标签发布 CI 成功，GitHub Release 为 Windows 安装器、便携包和源码与校验文件，Android 调试联调包另行本地交付。
+- 真实设备、实际覆盖安装、生产签名及现场边界仍需验证。详见 [2.2 候选验收清单](RELEASE_CHECKLIST.md) 与功能指南。
 
 ## 2.0.0 · 发布准备
 

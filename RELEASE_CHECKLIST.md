@@ -1,4 +1,4 @@
-# LifeTrace 2.1.0 验收清单
+# LifeTrace 2.2.0 验收清单
 
 用于隔离测试。Windows 程序未做发布者签名，手机和手表使用本地调试签名。只在测试账户和测试设备上体验。先用示例记录，保持采集暂停、接收关闭，不启用模型。解压到空目录，保留原压缩包和同名 .sha256。
 
@@ -7,11 +7,11 @@
 在下载目录打开 PowerShell。仅 Windows 包将下方文件名的 Windows-Android 改成 Windows-x64。
 
 ~~~powershell
-$zip = "LifeTrace-v2.1.0-Windows-Android.zip"
+$zip = "LifeTrace-v2.2.0-Windows-Android.zip"
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw "压缩包校验失败" }
-Expand-Archive -LiteralPath $zip -DestinationPath .\LifeTrace-2.1.0
-Set-Location .\LifeTrace-2.1.0
+Expand-Archive -LiteralPath $zip -DestinationPath .\LifeTrace-2.2.0
+Set-Location .\LifeTrace-2.2.0
 foreach ($app in ".\LifeTrace.exe", ".\LifeTrace-Setup.exe", ".\LifeTrace-MCP.exe") {
     $p = Start-Process -FilePath $app -ArgumentList "--self-test" -WindowStyle Hidden -PassThru -Wait
     if ($p.ExitCode -ne 0) { throw "$app 自检失败 $($p.ExitCode)" }
@@ -22,12 +22,24 @@ foreach ($app in ".\LifeTrace.exe", ".\LifeTrace-Setup.exe", ".\LifeTrace-MCP.ex
 
 ## 版本和文件
 
-- Windows 便携包为 LifeTrace-v2.1.0-Windows-x64.zip，三端联调包为 LifeTrace-v2.1.0-Windows-Android.zip。两者均含 LifeTrace.exe、LifeTrace-Setup.exe 及独立 LifeTrace-MCP.exe。单独安装器不安装 MCP 桥，可从已核验 ZIP 提取。安装器也可单独分发，核对同名 .sha256 后使用。
-- 应用与安装器的产品版本均为 2.1.0，Windows 文件版本 2.1.0.3。手机与手表均为 2.1.0（12）。三端联调包内两个 APK 使用本机调试签名。CI 在独立环境重新编译，仅检验 Android 清单和临时签名，不上传临时 APK。
-- 源码包 LifeTrace-v2.1.0-source.zip 由提交树生成。按 README 安装依赖，在源码目录运行 python -m unittest -v、python year_benchmark.py 和 python recall_benchmark.py。后两项只使用合成数据。
+- Windows 便携包为 LifeTrace-v2.2.0-Windows-x64.zip，三端联调包为 LifeTrace-v2.2.0-Windows-Android.zip。两者均含 LifeTrace.exe、LifeTrace-Setup.exe 及独立 LifeTrace-MCP.exe。单独安装器不安装 MCP 桥，可从已核验 ZIP 提取。安装器也可单独分发，核对同名 .sha256 后使用。
+- 应用与安装器的产品版本均为 2.2.0，Windows 文件版本 2.2.0.4。手机与手表均为 2.2.0（13）。三端联调包内两个 APK 使用本机调试签名。CI 在独立环境重新编译，仅检验 Android 清单和临时签名，不上传临时 APK。
+- 源码包 LifeTrace-v2.2.0-source.zip 由提交树生成。按 README 安装依赖，在源码目录运行 python -m unittest -v、python year_benchmark.py 和 python recall_benchmark.py。后两项只使用合成数据。
 - 发布前核对实际覆盖安装和设备权限，复核各平台签名。只有版本匹配的正式标签通过构建后才生成 GitHub 发布草稿。创建草稿不代表已对外发布。
 
-## v2.1 四线合成验收
+## v2.2 跨年共享合成验收
+
+在已经正确安装依赖的独立副本，以 `python -m unittest -v test_v22_shared` 执行离线共享演示和回归。仅有合成原件、临时 DPAPI 库及本机真实模块，绝不使用个人库、真实设备或外部模型。
+
+1. UTC+8 12 月 31 日 23:50—次日 00:10，电脑 15 分钟、手机 10 分钟、重叠 5、前台并集 20、两日各 10；真实接收接口模拟录音续传/丢确认，重复新增 0、只有一份加密原件。健康撤权后获准的手机活动仍可同步。
+2. 完整日期授权时回查核对片段；缩小到次日时不展示跨界句前一天文字。撤权/锁屏后旧引用和游标失效，未授权账单不出现在报告、候选、诊断或 MCP。
+3. 两个同名项目分别确认；按项目查询时核对期间任务/决定版本、前台并集与录音单列，源改删后拒绝旧引用。默认 MCP 三工具，另行明确项目、日期、来源和历史授权才可查询项目。
+4. 明确选择完整记忆迁移与录音原件，先预览、确认，再在新临时库核对已完成状态、被取代决定、独立项目身份、报告重新授权和校对片段。重复恢复及重复保存报告、创建同一有据建议不新增。
+5. 设备、片段、项目 60 道独立合成题、迁移专项与完整旧回归分别记录。旧 2.0、首轮/修复版 2.1 库、普通/媒体/证据/新记忆归档、错误口令和模拟断写、损坏保护须独立复测。
+6. 真机、实际覆盖安装、真实外置硬盘拔插、跨 Windows 账户、生产签名，以及真实设备/权限反馈必须单列，不把模拟和 APK 校验称为现场验证。
+
+## v2.1 保留的合成验收
+
 
 ### 独立验收修复复测
 
@@ -57,7 +69,7 @@ foreach ($app in ".\LifeTrace.exe", ".\LifeTrace-Setup.exe", ".\LifeTrace-MCP.ex
 
 ## 覆盖升级和故障复测
 
-- 使用可重建的 Windows 测试账户，关闭旧程序并备份整份测试目录及旧安装包。用旧版安装器建立测试安装，创建合成记录并退出。再运行 2.1.0 安装器选「是」更新。核对开始菜单、版本号、记录、保留期和重启后数据。卸载只移除程序与快捷方式，测试库须保留。
+- 使用可重建的 Windows 测试账户，关闭旧程序并备份整份测试目录及旧安装包。用旧版安装器建立测试安装，创建合成记录并退出。再运行 2.2.0 安装器选「是」更新。核对开始菜单、版本号、记录、保留期和重启后数据。卸载只移除程序与快捷方式，测试库须保留。
 - 若更新失败，退出程序并检查文件占用和磁盘空间。保留原程序、校验标记及库，排除故障后重试。遇到不匹配时不要手改标记。若需退回，使用原测试账户中的升级前完整副本和匹配版本。安装器回滚不负责恢复已升级的个人库。
 - 自动化覆盖写入异常、文件占用和失败后重试。真实断电、多进程争用、实际桌面快捷方式及用户环境仍需复测。
 

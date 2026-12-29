@@ -1,0 +1,411 @@
+"""Deterministic project memory from explicitly confirmed, scoped evidence.
+
+The local view and the bounded MCP adapter use this single read-only query.
+Row keys, fingerprints and native clip references are internal, never wire IDs.
+"""
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
+import re
+import sqlite3
+
+import cross_review as review
+import entity_trends as trend
+import event_sources
+import memory_tasks
+import review_sources
+from memory_digest import ACTION
+from review_stats import foreground_totals
+
+UTC = timezone.utc
+MAX_DAYS = 90
+MAX_PROJECTS = 1000
+MAX_ORIGINALS = 4000
+MAX_ROWS = 6000
+MAX_HISTORY_ROWS = 20000
+MAX_TEXT = 4_000_000
+STAT_NAMES = ("computer_seconds", "phone_seconds", "overlap_seconds", "combined_seconds", "audio_seconds")
+
+
+# Structured identifiers never enter the wire view. Also remove clearly
+# recognized paths and credentials from the bounded literal excerpts.
+_PATH=re.compile(r"(?i)(?<!\w)(?:file://|[a-z]:[\\/]|\\\\|/(?:home|Users|tmp|mnt|var)/)[^\r\n，。；！？]*")
+_SECRET=re.compile(r"(?i)(?:\b(?:api[-_ ]?key|bearer|access[-_ ]?token|password|secret|token)\b|口令|密码|令牌|密钥)"
+                   r"(?:\s*[:=：]\s*|\s+)[^\r\n，。；！？]+")
+_IDENTIFIER=re.compile(r"(?i)\b(?:[a-f0-9]{32,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|"
+                       r"(?:ghp_|github_pat_|sk-)[A-Za-z0-9_-]{8,})\b")
+
+
+def public_text(text):
+    return _IDENTIFIER.sub("[已隐藏]",_SECRET.sub("[已隐藏]",_PATH.sub("[已隐藏路径]",text)))
+
+
+@dataclass(frozen=True)
+class Row:
+    key: tuple
+    category: str
+    source: str
+    start: datetime
+    end: datetime
+    title: str = ""
+    excerpt: str = ""
+    clipped: bool = False
+    details: tuple = ()
+    proof: str = ""
+    clip: object = None
+    support: tuple = ()
+
+    def public(self):
+        """Only bounded facts, never source keys, row IDs or revisions."""
+        return dict(category=self.category, source=self.source, start=self.start.isoformat(),
+                    end=self.end.isoformat(), title=public_text(self.title), excerpt=public_text(self.excerpt),
+                    clipped=self.clipped, citations=len(self.support), **dict(self.details))
+
+
+@dataclass(frozen=True)
+class Result:
+    scope: trend.Scope
+    project: str
+    label: str
+    rows: tuple
+    totals: dict
+    days: dict
+    source_count: int
+    history_status: str
+
+    @property
+    def version(self):
+        return _version(self.project,self.label,self.history_status,self.totals,self.days,
+                        tuple((row.key,row.proof) for row in self.rows))
+
+
+def _version(*parts):
+    return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
+
+
+def _span(ref,lo,hi):
+    return max(lo,ref.start),min(hi,ref.end)
+
+
+def _segment_service():
+    # Optional only in the intermediate parallel worktree. In the integrated
+    # build this is the real B service. No fallback guesses text or timestamps.
+    try:
+        import audio_segments
+    except ModuleNotFoundError as exc:
+        if exc.name != "audio_segments":
+            raise
+        return None
+    return audio_segments
+
+
+def _bounds(scope):
+    if not isinstance(scope,trend.Scope) or not 0 <= (scope.last-scope.first).days < MAX_DAYS:
+        raise ValueError(f"请选择最多 {MAX_DAYS} 天的项目回顾范围。")
+    return scope.bounds()
+
+
+def projects(db,scope):
+    """Grant choices come only from verified relations in the chosen scope."""
+    _bounds(scope)
+    names={}
+    for edge in trend.project_edges(db,scope):
+        # Do not use partial audio alone to derive a grant label.
+        if edge.ref.kind=="audio" and not trend._full(edge.ref,scope):
+            continue
+        names.setdefault(edge.entity_id,set()).add(edge.name)
+        if len(names)>MAX_PROJECTS:
+            raise ValueError("可选项目过多，请缩小日期与来源范围。")
+    return tuple(sorted(((key," / ".join(sorted(values))[:100]) for key,values in names.items()),
+                        key=lambda p:(p[1],p[0])))
+
+
+def _metrics(refs,lo,hi):
+    intervals=[(r.kind,*_span(r,lo,hi)) for r in refs if r.start<hi and r.end>lo]
+    front=tuple(x/1_000_000 for x in foreground_totals(intervals))
+    audio=trend.union((a,b) for kind,a,b in intervals if kind=="audio")
+    return dict(zip(STAT_NAMES,(*front,audio)))
+
+
+def _support(db,scope,refs,selected,cache,*,saved_event=False):
+    """Verify all references and require at least one confirmed project match."""
+    provided={(r.kind,r.key) for r in refs}
+    if not refs or not provided & selected.keys() or not all(r.kind in scope.sources for r in refs):
+        return None
+    scope_a,scope_b=scope.bounds()
+    for ref in refs:
+        if ref.blocked:
+            return None
+        k=(ref.kind,ref.key)
+        if k not in cache:
+            cache[k]=trend.exact_ref(db,scope,*k)
+        current=cache[k]
+        if current is None:
+            return None
+        early_local=(ref.kind=="local" and scope_a<=current.start<=ref.end<=scope_b<=current.end)
+        if not trend._full(current,scope) and not early_local:
+            return None
+        if saved_event:
+            if not (scope_a<=ref.first<=ref.last<=scope_b):
+                return None
+            if not event_sources.resolve(db,ref,bounds=(scope_a,scope_b)).original:
+                return None
+        elif review_sources.resolve(db,ref).item is None:
+            return None
+    return tuple(sorted(provided & selected.keys()))
+
+
+def _events(db,scope,selected,cache):
+    if "notes" not in scope.sources or not event_sources._has(db):
+        return
+    for pos,(uid,day,stamp) in enumerate(db.execute(
+        """SELECT n.id,n.day,n.stamp FROM event_note_sources e JOIN notes n ON n.id=e.note_id
+           WHERE n.day BETWEEN ? AND ? ORDER BY n.day,n.stamp,n.id""",
+        (scope.first.isoformat(),scope.last.isoformat()))):
+        if pos>=MAX_ORIGINALS:
+            raise ValueError("已存事件过多，请缩小范围。")
+        if not event_sources.permitted(db,uid,scope.sources):
+            continue
+        saved=event_sources.load(db,uid)
+        if not saved or saved.status:
+            continue
+        for group in sorted({r.group for r in saved.refs}):
+            # Each group is independent; its display text is deliberately
+            # generic because the full saved body may include other groups.
+            refs=tuple(r for r in saved.refs if r.group==group)
+            support=_support(db,scope,refs,selected,cache,saved_event=True)
+            if support:
+                yield Row(("event",uid,group),"event","notes",min(r.first for r in refs),
+                          max(r.last for r in refs),"已确认的事件草稿",support=support,
+                          proof=_version(saved.note,saved.refs,support))
+
+
+def _reports(db,scope,selected,cache):
+    if "notes" not in scope.sources:
+        return
+    import evidence_report
+    import evidence_report_sources as saved_reports
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+                      (saved_reports.TABLE,)).fetchone():
+        return
+    for pos,(uid,day,stamp,begin,end,kinds,sensitive) in enumerate(db.execute(
+        """SELECT n.id,n.day,n.stamp,json_extract(r.payload,'$.dates[0]'),
+          json_extract(r.payload,'$.dates[1]'),json_extract(r.payload,'$.kinds'),
+          json_extract(r.payload,'$.sensitive') FROM evidence_report_sources r JOIN notes n ON n.id=r.note_id
+          WHERE n.day BETWEEN ? AND ? AND json_valid(r.payload) AND length(r.payload)<3000000
+          ORDER BY n.day,n.stamp,n.id""",(scope.first.isoformat(),scope.last.isoformat()))):
+        if pos>=MAX_ORIGINALS:
+            raise ValueError("报告候选过多，请缩小范围。")
+        try:
+            first=date.fromisoformat(begin)
+            last=date.fromisoformat(end)
+            listed=frozenset(json.loads(kinds))
+            allowed=frozenset(json.loads(sensitive))
+            if not (scope.first<=first<=last<=scope.last and listed<=scope.sources and allowed<=scope.sources):
+                continue
+            authorized=evidence_report.Scope(first,last,listed,allowed,scope.zone)
+            refs=saved_reports.refs(db,uid,authorized)
+            support=_support(db,scope,refs,selected,cache)
+            instant=datetime.fromisoformat(day+"T"+stamp).replace(tzinfo=scope.zone).astimezone(UTC)
+            if support:
+                # A report is a derivative, not another original and not a
+                # way to reproduce captured private report text or AI output.
+                yield Row(("report",uid),"report","notes",instant,instant,"已存证据报告",
+                          proof=_version(refs,support),support=support)
+        except (ValueError,TypeError,KeyError,OverflowError):
+            continue
+
+
+def _history(db,scope,selected,cache):
+    if not memory_tasks._has(db):
+        return
+    lo,hi=scope.bounds()
+    rows_read=0
+    for pos,(uid,) in enumerate(db.execute(
+        """SELECT t.note_id FROM memory_task_items t JOIN notes n ON n.id=t.note_id
+           WHERE n.day<=? ORDER BY n.day,n.stamp,n.id""",(scope.last.isoformat(),))):
+        if pos>=MAX_ORIGINALS:
+            raise ValueError("任务候选过多，请缩小范围。")
+        view=memory_tasks.load(db,uid)
+        if not view or not view.task:
+            continue
+        task=view.task
+        try:
+            items=tuple(reversed(memory_tasks.history(db,uid)))
+            times=tuple(datetime.fromisoformat(x.stamp).astimezone(UTC) for x in items)
+            if tuple(sorted(times))!=times:
+                raise ValueError("invalid stamp order")
+        except (ValueError,TypeError,OverflowError):
+            # A valid current reference can identify the project, but neither
+            # the title nor current state is evidence of a historical state.
+            active=_support(db,scope,task.draft.refs,selected,cache)
+            if active:
+                yield Row(("history",uid),"history_unknown","notes",lo,lo,
+                          "变更历史缺失或不可核对",details=(("start_state","unknown"),("end_state","unknown")),
+                          proof=_version(task.uid,task.revision,"invalid"),support=active)
+            continue
+        rows_read+=len(items)
+        if rows_read>MAX_HISTORY_ROWS:
+            raise ValueError("任务历史超过查询上限，请缩小范围。")
+        supports=tuple(_support(db,scope,x.draft.refs,selected,cache) if t<hi or x is items[-1] else None
+                       for t,x in zip(times,items))
+        known=[i for i,t in enumerate(times) if t<hi and supports[i]]
+        if not known:
+            continue
+        def state(at):
+            indexes=[i for i,t in enumerate(times) if t<at]
+            if not indexes:
+                return "not_created"
+            i=indexes[-1]
+            return items[i].state if supports[i] else "unknown"
+        last=known[-1]
+        interval=[i for i,t in enumerate(times) if lo<=t<hi and supports[i]]
+        new=any(items[i].action=="新建" for i in interval)
+        completed=any(items[i].action=="已完成" and items[i].state=="done" for i in interval)
+        replaced=any(items[i].action=="已被取代" and items[i].state=="superseded" for i in interval)
+        start_state,end_state=state(lo),state(hi)
+        current_state=task.state if supports[-1] else "unknown"
+        summary=(("start_state",start_state),("end_state",end_state),("current_state",current_state),
+                 ("new",new),("completed",completed),("superseded",replaced),
+                 ("historical_version",items[last].sequence),("current_version",task.revision if supports[-1] else None))
+        yield Row(("history",uid),task.kind,"notes",max(lo,times[last]),max(lo,times[last]),
+                  items[last].draft.title,details=summary,proof=_version(items,times,supports),
+                  support=supports[last])
+        for i in interval:
+            x=items[i]
+            detail=(("state",x.state),("action",x.action),("historical_version",x.sequence))
+            yield Row(("change",uid,x.sequence),"change","notes",times[i],times[i],x.draft.title,
+                      x.draft.detail[:300],details=detail,support=supports[i],
+                      proof=_version(x,times[i],supports[i]))
+
+
+def _originals(db,scope,selected,text):
+    lo,hi=scope.bounds()
+    segment_service=_segment_service() if "audio" in scope.sources else None
+    for key,r in sorted(selected.items(),key=lambda item:(item[1].start,item[0])):
+        a,b=_span(r,lo,hi)
+        partial=r.start<lo or r.end>hi
+        title=excerpt=""
+        if not partial and r.kind!="audio":
+            raw,values=review.source_row(db,*key)
+            if raw is not None:
+                title=raw.title[:120]
+                excerpt=review.source_body(raw,values)[:300]
+        elif r.kind=="audio":
+            title="录音时间"
+        yield Row(("source",*key),"evidence",r.kind,a,b,title,excerpt,partial,
+                  proof=_version(r.revision,r.start,r.end,excerpt),support=(key,))
+        if r.kind=="audio" and segment_service is not None:
+            for index,slice_ in enumerate(segment_service.scoped(db,r.key,lo,hi,
+                                           audio_allowed=True,text_allowed=text)):
+                if not lo<=slice_.start<=slice_.end<=hi:
+                    continue
+                # Even the raw caller-supplied source row cannot substitute
+                # for a confirmed timed segment. The module surgically clips.
+                verified_text=slice_.text if text and slice_.ref is not None else None
+                yield Row(("clip",*key,index),"segment","audio",slice_.start,slice_.end,
+                          "已核对录音片段" if verified_text else "仅供核对的裁剪时间",
+                          (verified_text or "")[:300],not bool(verified_text),
+                          proof=_version(r.revision,r.start,r.end,slice_),
+                          clip=slice_.ref,support=(key,))
+
+
+def _suggestions(rows,confirmed):
+    for row in rows:
+        if row.source not in {"notes","audio"} or row.category not in {"evidence","segment"} or not row.excerpt:
+            continue
+        for i,phrase in enumerate(re.split(r"[\r\n。！？；]+",row.excerpt)):
+            phrase=phrase.strip()
+            if not phrase or len(phrase)>160:
+                continue
+            decision=any(x in phrase for x in ("决定","决策","方案"))
+            if (decision or ACTION.search(phrase)) and (row.support,phrase) not in confirmed:
+                yield Row(("suggestion",row.key,i),"suggestion",row.source,row.start,row.end,
+                          "待确认决定" if decision else "待办候选",phrase,
+                          details=(("state","unverified"),),support=row.support,
+                          proof=_version(row.proof,phrase))
+
+
+def build(db,scope,project_id,*,history=False,text=False):
+    """A fresh, bounded result; raises for no checked project evidence."""
+    lo,hi=_bounds(scope)
+    if type(project_id) is not str or not project_id or len(project_id)>128:
+        raise ValueError("请选择已确认项目，不能使用名称或别名代替。")
+    selected={}
+    edges=trend.project_edges(db,scope,project_id)
+    names=set()
+    for e in edges:
+        selected[(e.ref.kind,e.ref.key)]=e.ref
+        # Text from a partial audio relation never names the project by itself.
+        if e.ref.kind!="audio" or trend._full(e.ref,scope):
+            names.add(e.name)
+    if not selected:
+        raise ValueError("当前授权日期和来源中没有可核对的项目证据。")
+    if len(selected)>MAX_ORIGINALS:
+        raise ValueError("项目原件超过查询上限，请缩小范围。")
+    label=" / ".join(sorted(names))[:100] or "已授权项目"
+    cache={}
+    rows=[]
+    budget=0
+    def add(items):
+        nonlocal budget
+        for row in items:
+            budget+=len(row.title)+len(row.excerpt)
+            if len(rows)>=MAX_ROWS or budget>MAX_TEXT:
+                raise ValueError("项目回顾超过查询上限，请缩小范围。")
+            rows.append(row)
+    add(_originals(db,scope,selected,text))
+    add(_events(db,scope,selected,cache))
+    add(_reports(db,scope,selected,cache))
+    if history and "notes" in scope.sources:
+        add(_history(db,scope,selected,cache))
+        history_status="unknown" if any(r.category=="history_unknown" or
+                    any(k in ("start_state","end_state") and v=="unknown" for k,v in r.details)
+                    for r in rows) else "verified" if any(r.category in ("task","decision") for r in rows) else "no_evidence"
+    else:
+        history_status="not_granted"
+    confirmed={(r.support,r.excerpt) for r in rows if r.category=="change" and r.excerpt}
+    add(_suggestions(tuple(rows),confirmed))
+    rows.sort(key=lambda r:(r.start,r.end,r.category,repr(r.key)))
+    days={}
+    for i in range((scope.last-scope.first).days+1):
+        d=scope.first+timedelta(days=i)
+        days[d.isoformat()]=_metrics(selected.values(),*scope.boundaries(d))
+    return Result(scope,project_id,label,tuple(rows),_metrics(selected.values(),lo,hi),days,
+                  len(selected),history_status)
+
+
+def recheck(db,scope,project_id,row,*,history=False,text=False,with_sources=False):
+    """A stale row never resolves to another record or returns removed content."""
+    result=build(db,scope,project_id,history=history,text=text)
+    current=next((r for r in result.rows if r.key==row.key and r.proof==row.proof),None)
+    if current is None:
+        raise ValueError("记录或授权已变化，请重新查询。")
+    if current.clip is not None:
+        clip=_segment_service().read(db,current.clip,*scope.bounds(),audio_allowed=True,text_allowed=text)
+        if clip is None or clip.start!=current.start or clip.end!=current.end or (clip.text or "")[:300]!=current.excerpt:
+            raise ValueError("录音片段版本或授权已变化，请重新查询。")
+    if with_sources:
+        wanted=set(current.support)
+        originals=tuple(r for r in result.rows if r.category=="evidence" and (r.source,r.key[2]) in wanted)
+        return current,originals
+    return current
+
+
+
+def task_version(db,scope,project_id,row,*,history=False,text=False):
+    """Return a particular historical version to the explicitly granted UI."""
+    if history is not True or "notes" not in scope.sources:
+        raise ValueError("需要单独授权任务历史。")
+    row=recheck(db,scope,project_id,row,history=history,text=text)
+    sequence=dict(row.details).get("historical_version")
+    if row.category not in {"task","decision","change"} or sequence is None:
+        raise ValueError("该行没有可核对的任务历史。")
+    uid=row.key[1]
+    change=next((x for x in memory_tasks.history(db,uid) if x.sequence==sequence),None)
+    selected={(e.ref.kind,e.ref.key):e.ref for e in trend.project_edges(db,scope,project_id)}
+    if (change is None or datetime.fromisoformat(change.stamp).astimezone(UTC)>=scope.bounds()[1]
+            or not _support(db,scope,change.draft.refs,selected,{})):
+        raise ValueError("旧版本或原件已失效，请重新生成。")
+    return change

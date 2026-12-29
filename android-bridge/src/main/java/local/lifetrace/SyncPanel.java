@@ -20,7 +20,9 @@ final class SyncPanel {
     private final CheckBox auto;
     private final EditText input;
     private final TextView state, backlog;
-    private final Button find,pair,now,forget,background;
+    private final Button find,pair,now,forget,background,selfCheck;
+    private android.app.AlertDialog selfCheckDialog;
+    private volatile long diagnosticSession;
     private final TextView backgroundState;
     private volatile boolean active,stopped;
     private String target;
@@ -55,7 +57,14 @@ final class SyncPanel {
         if ("后台同步已开启".equals(message)) message="上次后台同步已结束";
         backgroundState.setText(SyncService.running()?"后台同步中 · 新健康记录需前台读取":message);
     }
-    void pause() { stopped=true; prefs.unregisterOnSharedPreferenceChangeListener(changes); active=false; handler.removeCallbacks(tick); }
+    void pause() {
+        stopped=true;
+        active=false;
+        diagnosticSession++;
+        if (selfCheckDialog!=null) selfCheckDialog.dismiss();
+        prefs.unregisterOnSharedPreferenceChangeListener(changes);
+        handler.removeCallbacks(tick);
+    }
 
     private Button button(LinearLayout box,String label,Runnable action) {
         Button b = new Button(main);
@@ -112,6 +121,7 @@ final class SyncPanel {
         box.addView(auto);
         now = button(box,"立即同步勾选项",() -> start(this::sync));
         button(box,"查看近期同步检查",this::showHistory);
+        selfCheck=button(box,"发送自检摘要",this::offerSelfCheck);
         button(box,"停止事件同步和自动重试",()->{
             stopped=true;
             auto.setChecked(false);
@@ -133,6 +143,82 @@ final class SyncPanel {
             new android.app.AlertDialog.Builder(main).setMessage("清除待发事件、录音待传列表和配对信息？原件和已导入电脑的记录会保留。")
                 .setPositiveButton("解除",(d,w) -> { SyncService.stop(); start(this::disconnect); }).setNegativeButton("取消",null).show());
         start(db -> prefs.getString("last",""));
+    }
+
+    private void offerSelfCheck() {
+        if (!active || !paired || busy || selfCheckDialog!=null) return;
+        long session=diagnosticSession;
+        start(db->{
+            String endpoint=db.endpoint();
+            if (endpoint==null) return "尚未配对，请先连接电脑";
+            String token=db.token(endpoint);
+            String address=new Transport(endpoint).address;
+            handler.post(()->{
+                if (!active || session!=diagnosticSession || main.isFinishing() || main.isDestroyed()) return;
+                List<String> categories=new ArrayList<>(choices.keySet());
+                categories.add("RECORDING");
+                String[] labels=categories.stream().map(k->"RECORDING".equals(k)?"录音待传队列":label(k)).toArray(String[]::new);
+                boolean[] accepted=new boolean[categories.size()];
+                android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(main)
+                    .setTitle("仅发送所选类别状态和计数至 "+address+"？")
+                    .setMultiChoiceItems(labels,accepted,(d,i,on)->accepted[i]=on)
+                    .setNegativeButton("取消",null).setPositiveButton("同意并发送",(d,w)->{
+                        if (!active || session!=diagnosticSession || busy) return;
+                        List<String> selected=new ArrayList<>();
+                        for (int i=0;i<accepted.length;i++) if (accepted[i]) selected.add(categories.get(i));
+                        if (selected.isEmpty()) {state.setText("未同意任何类别，自检未发送");return;}
+                        start(check->sendSelfCheck(check,endpoint,token,session,selected));
+                    }).show();
+                selfCheckDialog=dialog;
+                dialog.setOnDismissListener(d->{if (selfCheckDialog==dialog) selfCheckDialog=null;});
+                dialog.getListView().setContentDescription("逐类同意，仅发送状态和队列计数；"
+                    +"不发送健康数值、应用名、录音或地址。");
+            });
+            return "逐类核对并确认。仅发送状态及计数，不发送健康数值或原件。";
+        });
+    }
+
+    private String sendSelfCheck(SyncStore db,String endpoint,String token,long session,List<String> selected)
+            throws Exception {
+        Transport.Guard activePair=()->{
+            if (!active || stopped || diagnosticSession!=session || !db.samePair(endpoint,token))
+                throw new InterruptedException();
+        };
+        activePair.check();
+        Transport server=new Transport(endpoint);
+        try {
+            JSONObject capability=new JSONObject(server.status(token));
+            if (!device.equals(capability.optString("device"))) return "设备身份不匹配，自检未发送";
+            if (!Integer.valueOf(1).equals(capability.opt("self_check")))
+                return "旧版电脑不支持自检摘要。请用「检查电脑连接」并在两端检查队列和权限。";
+            Map<String,DeviceCheck.Summary> result=new LinkedHashMap<>();
+            SyncSource source=new SyncSource(main,device,()->active && !stopped && session==diagnosticSession);
+            Map<String,Integer> queued=db.pendingByCategory();
+            for (String key:selected) {
+                activePair.check();
+                if ("RECORDING".equals(key)) {
+                    result.put(key,AudioPanel.checkQueue(db,false,true));
+                    continue;
+                }
+                String read=prefs.getBoolean(key,false) ? source.checkRead(key) : "not_authorized";
+                int pending=queued.getOrDefault(key,0);
+                Integer awaiting=pending==0 ? Integer.valueOf(0) : db.awaitingByCategory(key);
+                result.put(key,new DeviceCheck.Summary(read,pending,awaiting));
+            }
+            // Entitlement may have changed while a different category was being checked.
+            for (String key:selected) if (!"RECORDING".equals(key) &&
+                    (!prefs.getBoolean(key,false) || !source.granted(key)))
+                result.put(key,new DeviceCheck.Summary("not_authorized",null,null));
+            activePair.check();
+            JSONObject receipt=new JSONObject(server.post("sync/self-check",token,DeviceCheck.payload(result)));
+            activePair.check();
+            if (!Boolean.TRUE.equals(receipt.opt("ok"))) throw new IOException();
+            return "已发送一次自检摘要。仅反映选定类别，不计作同步成功。";
+        } catch (Transport.Failure e) {
+            if (e.status==401) return "配对已失效，自检未发送。请核对电脑并重新配对。";
+            if (e.status==404) return "电脑不支持自检摘要，请查看两端权限与队列。";
+            throw e;
+        }
     }
 
     private static List<String> history(SharedPreferences prefs) {
@@ -212,6 +298,7 @@ final class SyncPanel {
         auto.setEnabled(!busy && paired);
         now.setEnabled(!busy && paired);
         background.setEnabled(!busy && paired);
+        selfCheck.setEnabled(!busy && paired);
         forget.setEnabled(!busy && paired);
         for (var c : choices.values()) c.setEnabled(!busy);
     }
@@ -378,11 +465,11 @@ final class SyncPanel {
         List<String> changed = new ArrayList<>();
         for (String key : categories) {
             try {
-                db.drain(key,endpoint,token,body -> {
+                db.drain(key,endpoint,token,(body,attempted) -> {
                     String response=Transport.retry(()->{
                         active.check();
                         SyncPolicy.requireSend(prefs.getBoolean(key,false),source.granted(key));
-                    },()->t.post("sync/events",token,body),retry);
+                    },()->{attempted.check();return t.post("sync/events",token,body);},retry);
                     JSONObject reply = new JSONObject(response);
                     if (!reply.getBoolean("ok")) throw new IOException();
                     int n = reply.getInt("inserted"), d = reply.getInt("duplicates"), x = reply.getInt("expired");
