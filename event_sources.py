@@ -107,17 +107,38 @@ def _unpack(payload):
     return tuple(refs)
 
 
-def search(db, first, last, keyword="", page=0):
+def search(db, first, last, keyword="", page=0, *, allowed_sources=None):
     first, last = date.fromisoformat(first), date.fromisoformat(last)
     if not 0 <= (last - first).days < 366 or type(page) is not int or page < 0 or len(keyword) > 100:
         raise ValueError("请选择最多 366 天的有效日期范围，搜索词不超过 100 字。")
     sql = "SELECT id,day,stamp,title FROM notes WHERE day BETWEEN ? AND ? AND substr(title,1,?)=?"
     args = (first.isoformat(), last.isoformat(), len(event.SAVED), event.SAVED)
     if keyword.strip():
+        if allowed_sources is not None and _has(db):
+            allowed = sorted(set(allowed_sources) & event.SOURCES.keys())
+            # Exclude inaccessible snapshot matches before searching their text.
+            placeholders = ",".join("?" for _ in allowed) or "NULL"
+            sql += (" AND NOT EXISTS (SELECT 1 FROM event_note_sources r WHERE r.note_id=notes.id AND ("
+                    "NOT json_valid(r.payload) OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(r.payload) "
+                    "THEN r.payload ELSE '{}' END,'$.refs') x WHERE "
+                    + (f"json_extract(x.value,'$[2]') NOT IN ({placeholders})" if allowed else "1")
+                    + ")))" )
+            args += tuple(allowed)
         sql += " AND (instr(lower(title),lower(?))>0 OR instr(lower(body),lower(?))>0)"
         args += (keyword.strip(), keyword.strip())
     return [Note(*row) for row in db.execute(sql + " ORDER BY day DESC,stamp DESC,id LIMIT ? OFFSET ?",
                                             (*args, PAGE_SIZE + 1, page * PAGE_SIZE))]
+
+
+def permitted(db, uid, allowed_sources):
+    """Check the saved reference index before exposing a snapshot title or body."""
+    row = db.execute("SELECT payload FROM event_note_sources WHERE note_id=?", (uid,)).fetchone() if _has(db) else None
+    if row is None:
+        return True  # Legacy user-owned snapshot; no index to dereference.
+    try:
+        return all(ref.kind in allowed_sources for ref in _unpack(row[0]))
+    except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+        return False
 
 
 def load(db, uid):

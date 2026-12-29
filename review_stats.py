@@ -1,7 +1,7 @@
 """Summarize only the selected evidence in a cross-device review."""
 
 from collections import defaultdict
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from memory import fmt, span
 
@@ -12,6 +12,31 @@ DEVICES = ("电脑", "手机")
 APP_LIMIT = 3
 MICROSECOND = timedelta(microseconds=1)
 
+
+
+def foreground_totals(intervals):
+    """UTC clipped half-open (kind, start, end) intervals; return integer microseconds.
+
+    Duplicate and overlapping intervals are unioned; audio and notes are not foreground.
+    """
+    items = {device: [] for device in DEVICES}
+    for kind, start, end in intervals:
+        if kind not in FRONT or start.utcoffset() is None or end.utcoffset() is None:
+            continue
+        a = start.astimezone(timezone.utc)
+        b = end.astimezone(timezone.utc)
+        if a < b:
+            items[FRONT[kind]].append({"start": (a - datetime(1970, 1, 1, tzinfo=timezone.utc)) // MICROSECOND,
+                                      "end": (b - datetime(1970, 1, 1, tzinfo=timezone.utc)) // MICROSECOND})
+    computer, phone = (span(items[device]) for device in DEVICES)
+    union = span(items["电脑"] + items["手机"])
+    return computer, phone, computer + phone - union, union
+
+
+def foreground_text(intervals):
+    computer, phone, overlap, union = foreground_totals(intervals)
+    return (f"前台区间并集 电脑 {_clock(computer)} · 手机 {_clock(phone)}；"
+            f"同时前台 {_clock(overlap)} · 任一前台 {_clock(union)}")
 
 def _clock(micros):
     seconds, fraction = divmod(micros, 1_000_000)

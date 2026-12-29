@@ -10,9 +10,10 @@ import event_sources as sources
 
 
 class EventLibrary(QDialog):
-    def __init__(self, db, allowed, parent=None):
+    def __init__(self, db, allowed, parent=None, *, source_allowed=lambda kind: True):
         super().__init__(parent)
         self.db, self.allowed = db, allowed
+        self.source_allowed = source_allowed
         self.setWindowTitle("已存事件 · 核验本机来源")
         self.resize(840, 560)
         self.result = self.version = self.entries = None
@@ -128,9 +129,13 @@ class EventLibrary(QDialog):
         self.timer.stop()
         super().hideEvent(event)
 
+    def allowed_sources(self):
+        return {kind for kind in event_memory.SOURCES if self.source_allowed(kind)}
+
     def listing(self, page):
         return sources.search(self.db(), self.first.date().toPython().isoformat(),
-                              self.last.date().toPython().isoformat(), self.query.text(), page)
+                              self.last.date().toPython().isoformat(), self.query.text(), page,
+                              allowed_sources=self.allowed_sources())
 
     def search(self, page=0, *, preserve=None):
         self.clear()
@@ -150,7 +155,8 @@ class EventLibrary(QDialog):
         target = -1
         with QSignalBlocker(self.notes):
             for i, note in enumerate(self.entries[:sources.PAGE_SIZE]):
-                row = QListWidgetItem(f"{note.day} · {note.title}")
+                title = note.title if sources.permitted(self.db(), note.uid, self.allowed_sources()) else "来源未授权的快照"
+                row = QListWidgetItem(f"{note.day} · {title}")
                 row.setData(Qt.UserRole, note.uid)
                 self.notes.addItem(row)
                 if note.uid == preserve:
@@ -168,6 +174,9 @@ class EventLibrary(QDialog):
         if item is None or not self.allowed():
             return
         try:
+            if not sources.permitted(self.db(), item.data(Qt.UserRole), self.allowed_sources()):
+                self.notice.setText("所需来源未授权；隐藏本事件快照和引用。")
+                return
             self.result = sources.load(self.db(), item.data(Qt.UserRole))
             self.version = (id(self.db()), self.db().total_changes)
         except (ValueError, sqlite3.Error):
@@ -177,7 +186,10 @@ class EventLibrary(QDialog):
             self.notice.setText("这份事件已删除。")
             return
         self.notice.setText(self.result.status or "选择一条引用，核验保存时的来源。")
-        self.note.setPlainText(self.result.body)
+        if all(self.source_allowed(r.kind) for r in self.result.refs):
+            self.note.setPlainText(self.result.body)
+        else:
+            self.notice.setText("所需来源未授权；隐藏本事件快照。")
         self.show_refs(0)
 
     def show_refs(self, page):
@@ -198,7 +210,11 @@ class EventLibrary(QDialog):
         if row < 0 or not self.result or not self.allowed() or offset+row >= len(self.result.refs):
             self.original.clear()
             return
-        resolved = sources.resolve(self.db(), self.result.refs[offset+row])
+        ref = self.result.refs[offset+row]
+        if not self.source_allowed(ref.kind):
+            self.original.setPlainText("该来源当前未授权。")
+            return
+        resolved = sources.resolve(self.db(), ref)
         self.original.setPlainText(resolved.status + ("\n\n" + resolved.original if resolved.original else ""))
         if activate:
             self.readers.setCurrentIndex(1)
