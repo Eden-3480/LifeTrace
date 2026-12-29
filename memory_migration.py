@@ -14,9 +14,12 @@ TASKS = "portable_tasks_v1"
 PROJECTS = "portable_projects_v1"
 REPORTS = "portable_reports_v1"
 SEGMENTS = "portable_segments_v1"
-COMPONENTS = {"tasks": TASKS, "projects": PROJECTS, "reports": REPORTS, "segments": SEGMENTS}
+SEGMENT_PROJECTS = "portable_segment_projects_v1"
+COMPONENTS = {"tasks": TASKS, "projects": PROJECTS, "reports": REPORTS, "segments": SEGMENTS,
+              "segment_projects": SEGMENT_PROJECTS}
 TABLES = dict.fromkeys(COMPONENTS.values(), 1)
-LABELS = {TASKS: "任务及决定", PROJECTS: "项目关系", REPORTS: "报告引用", SEGMENTS: "校对片段"}
+LABELS = {TASKS: "任务及决定", PROJECTS: "项目关系", REPORTS: "报告引用", SEGMENTS: "校对片段",
+          SEGMENT_PROJECTS: "片段项目关系"}
 
 
 def selection(values):
@@ -24,6 +27,10 @@ def selection(values):
     if not options <= COMPONENTS.keys():
         raise ValueError("无效的完整记忆归档选项")
     return options
+
+
+def version(options):
+    return 2 if "segment_projects" in options else 1
 
 
 def chosen(options):
@@ -55,6 +62,8 @@ def _parent(table, row):
         return "notes",row[0]
     if table == SEGMENTS:
         return "hub_events",row[0]
+    if table == SEGMENT_PROJECTS:
+        return "hub_events",row[1]
     _,source,device,uid,*_ = row
     if source == "archive":
         return "archive",device,uid
@@ -152,10 +161,14 @@ def export(db,ordinary,options,*,freeze):
         from audio_segments import export_rows
         for row in export_rows(db):
             yield (SEGMENTS,row[0]),row
+    if "segment_projects" in options:
+        from project_relations import export_rows
+        for row in export_rows(db):
+            yield (SEGMENT_PROJECTS,row[0]),row
 
 
 def _validate(table,row,previous):
-    if len(row)!={TASKS:3,PROJECTS:10,REPORTS:3,SEGMENTS:4}[table] or not _clean_text(row[0]):
+    if len(row)!={TASKS:3,PROJECTS:10,REPORTS:3,SEGMENTS:4,SEGMENT_PROJECTS:7}[table] or not _clean_text(row[0]):
         raise ValueError("无效的完整记忆身份")
     parent=_parent(table,row)
     if parent not in previous:
@@ -188,6 +201,9 @@ def _validate(table,row,previous):
         if not origin[3].startswith(reports.PREFIX) or reports._hash(origin)!=row[1]:
             raise ValueError("报告快照版本不匹配")
         reports.decode_portable(row[2])
+    elif table==SEGMENT_PROJECTS:
+        from project_relations import validate_row
+        validate_row(row)
     else:
         from audio_segments import validate_row
         validate_row(row)
@@ -227,6 +243,10 @@ def install(db,table,row):
         from audio_segments import restore_row
         if not restore_row(db,row) and not _same_segment(db,row):
             raise ValueError("校对片段原件已变化")
+    elif table==SEGMENT_PROJECTS:
+        from project_relations import restore_row, classify_row
+        if not restore_row(db,row) and classify_row(db,row)!="same":
+            raise ValueError("片段项目关系已变化")
 
 
 def _same_segment(db,row):
@@ -260,7 +280,7 @@ def stage(db,current,previous,retained,options,merge):
         existing_reports={r[0]:r for r in _report_rows(db)} if "reports" in options else {}
         existing_projects={r[0]:r for r in _project_rows(db,confirm_only=False)} if "projects" in options else {}
         markers={(*r[1:4],r[5],r[7]):r for r in existing_projects.values()}
-        for key,row in incoming.items():
+        for key,row in sorted(incoming.items(),key=lambda item: item[0][0]==SEGMENT_PROJECTS):
             table,uid=key
             _validate(table,row,previous)
             parent=_parent(table,row)
@@ -314,6 +334,24 @@ def stage(db,current,previous,retained,options,merge):
                     continue
                 markers[marker]=row
                 ready=row
+            elif table==SEGMENT_PROJECTS:
+                from project_relations import classify_row
+                # Never reconnect from target-only matches: the archive must
+                # have actually provided all required original/index versions.
+                if (("media_links",row[1]) not in retained
+                        or (SEGMENTS,row[1]) not in output
+                        or not any(k[0]==PROJECTS and r[8]==row[6] for k,r in output.items())):
+                    unavailable+=1
+                    continue
+                original=classify_row(db,row)
+                state=classify_row(shadow,row)
+                if "conflict" in (original,state):
+                    conflicts+=1
+                    continue
+                if state=="missing":
+                    unavailable+=1
+                    continue
+                ready=row
             else:
                 from audio_segments import classify_row
                 # An exact archive link is mandatory, even if the target has the media.
@@ -336,12 +374,13 @@ def stage(db,current,previous,retained,options,merge):
     return output,conflicts,expired,unavailable,tuple((LABELS[k],n) for k,n in counts.items())
 
 
-def archived_options(value):
+def archived_options(value,*,version=1):
     if not isinstance(value,dict) or set(value)!={"version","owner","components"}:
         raise ValueError("无效的完整记忆归档头")
-    if type(value["version"]) is not int or value["version"]!=1 or not _clean_text(value["owner"]):
+    if type(value["version"]) is not int or value["version"]!=version or not _clean_text(value["owner"]):
         raise ValueError("不支持的完整记忆归档版本")
     components=selection(value["components"])
-    if not components or sorted(components)!=value["components"]:
+    if (not components or sorted(components)!=value["components"] or
+            version != (2 if "segment_projects" in components else 1)):
         raise ValueError("归档分项不受支持")
     return components
