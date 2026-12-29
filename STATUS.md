@@ -8,6 +8,8 @@
 
 - PR #25 首轮 Codex 独立验收发现一项 P1（同一录音不同片段的待办跨项目泄漏）。已修复准确的片段来源、去重及历史恢复边界，原复现已通过；以最终 SHA、独立复验报告为准，不自行合并、打标签或发布。
 
+- 第二轮独立验收：原三条隔离回归通过，另发现旧历史点重放已撤销关系。已增加持久退休 ID 和认证归档处理、目标侧旧库孤立来源保护及重放回归；候选仍等待同 SHA CI 与 Codex 独立复验。
+
 ## 2.2.0 · 已发布 / 已合入
 
 - [PR #23](https://github.com/Eden-3480/LifeTrace/pull/23) 已合入 main 0b3060e，与 [v2.2.0 正式发布](https://github.com/Eden-3480/LifeTrace/releases/tag/v2.2.0) 同 SHA，文件树与独立验收 4aa6227 完全一致。[主线 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52511410118)、[标签 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52513300665) 双端成功。

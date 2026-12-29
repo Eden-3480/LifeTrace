@@ -549,5 +549,93 @@ asyncio.run(run())
         authorized_walk(saved.db,B,sentinel,False)
         self.assertEqual(tasks.load(saved.db,task.uid).task.state,"open")
 
+
+    def test_retired_cross_week_relation_does_not_revive_on_historical_replay(self):
+        """Replay before revocation on local and migrated vault, without task component."""
+        store,core,src,oldref,cues,B,A,scope,_,_,_,_=self.fixture()
+        db=store.db
+        action="V23_QA_REPLAY_ORIGINAL"
+        private="V23_QA_EDIT_AFTER_REVOCATION"
+        reviewed=(seg.Segment(570_000,630_000,"待办："+action,True),cues[1])
+        seg.save(store,src,reviewed,expected=oldref.transcript_revision)
+        a=seg.confirmed_ref(db,src,570_000,630_000)
+        b=seg.confirmed_ref(db,src,660_000,690_000)
+        self.assertTrue(relations.associate(store,A,a))
+        self.assertTrue(relations.associate(store,B,b))
+        row=tuple(db.execute("SELECT * FROM project_segment_relations WHERE project=?",(A,)).fetchone())
+        opts=OPTIONS-{"tasks"}
+        disk=TemporaryDirectory()
+        self.addCleanup(disk.cleanup)
+        directory=Path(disk.name)
+        identity=backup_points.identify(directory)
+        password="v23-replay-only-synthetic"
+        def create():
+            return backup_points.create(store,directory,password,expected=identity,include_audio=True,memory_options=opts)
+        def restore(target,point):
+            old=target.db.serialize()
+            trial=backup_points.rehearse(target,directory,point,password,expected=identity)
+            self.assertEqual(target.db.serialize(),old)
+            if trial.preview.ready:
+                return backup_points.restore(target,directory,point,password,expected=identity,confirmed=trial.preview)
+            return None
+        before=create()
+        initial=project_review.compare(db,scope,A,history=True,text=True)
+        candidate=next(r for r in initial.rows if r.category=="suggestion" and action in r.excerpt)
+        class WeekDate(date):
+            @classmethod
+            def today(cls):
+                return WEEK2
+        with patch.object(tasks,"date",WeekDate):
+            task,created=at(MID+timedelta(minutes=7),project_review.confirm_suggestion,
+                store,scope,A,candidate,history=True,text=True,comparison=True,expected=initial.version)
+        self.assertTrue(created)
+        self.assertTrue(relations.disassociate(store,A,a))
+        edited=at(MID+timedelta(minutes=8),tasks.revise,store,task.uid,task.revision,
+                  tasks.Draft(private,private,refs=task.draft.refs))
+        self.assertEqual(edited.draft.title,private)
+        after=create()
+        self.assertNotEqual(before,after)
+        original_hash=hashlib.sha256(core.media.read(src.digest)).hexdigest()
+        def check(target,require_private_task=False):
+            current=project_review.compare(target.db,scope,A,history=True,text=True)
+            self.assertFalse(any(private in str(r.public()) for r in current.rows))
+            for project in (A,B):
+                session=self.project_session(target.db,project)
+                req=dict(self.request(),limit=8)
+                rows=[]
+                for _ in range(150):
+                    page=session.run("get_project_comparison",req)
+                    rows.extend(page["records"])
+                    if not page["next_cursor"]:break
+                    req["cursor"]=page["next_cursor"]
+                else:self.fail("unbounded pagination")
+                sources=[session.run("get_source",{"ref":r["ref"]}) for r in rows]
+                self.assertNotIn(private,json.dumps([rows,sources],ensure_ascii=False))
+            self.assertIsNone(relations.current_origin(target.db,row))
+            self.assertIn(B,relations.associations(target.db,b))
+            if require_private_task:
+                self.assertEqual(tasks.load(target.db,task.uid).task.draft.title,private)
+            self.assertEqual(hashlib.sha256(SyncCore(target).media.read(src.digest)).hexdigest(),original_hash)
+        check(store,True)
+        restore(store,before)
+        check(store,True)
+        # A second clean vault legitimately imports the pre-revocation point.
+        # Importing the later point propagates the retired ID even with tasks
+        # omitted; replay of either point must never resurrect it afterwards.
+        twin=self.library()
+        self.assertGreater(restore(twin,before),0)
+        self.assertIsNotNone(relations.current_origin(twin.db,row))
+        self.assertIsNotNone(restore(twin,after))
+        check(twin)
+        restore(twin,before)
+        check(twin)
+        self.assertEqual(restore(twin,after),0)
+        # Explicit re-confirmation may create a new ID in the original vault
+        # but cannot expose a private edit bound to the retired ID.
+        self.assertTrue(relations.associate(store,A,a))
+        newrow=tuple(db.execute("SELECT * FROM project_segment_relations WHERE project=?",(A,)).fetchone())
+        self.assertNotEqual(newrow[0],row[0])
+        check(store,True)
+
 if __name__=="__main__":
     unittest.main(verbosity=2)
