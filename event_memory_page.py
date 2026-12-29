@@ -101,6 +101,10 @@ class EventMemoryPage(QWidget):
         self.evidence = QListWidget()
         self.evidence.setAccessibleName("所选事件的来源")
         column.addWidget(self.evidence, 2)
+        self.segment_button = QPushButton("核对录音片段")
+        self.segment_button.setAccessibleName("当前来源的录音片段")
+        self.segment_button.clicked.connect(self.open_segments)
+        column.addWidget(self.segment_button)
         split.addWidget(left)
 
         self.tabs = QTabWidget()
@@ -156,7 +160,7 @@ class EventMemoryPage(QWidget):
         self.refresh_timer.timeout.connect(self.auto_generate)
         self.save.clicked.connect(self.keep)
         self.library = EventLibrary(lambda: self.host.store.db, lambda: not self.demo.isChecked() and self.session_allowed(), self,
-                                    source_allowed=lambda kind: self.sources[kind].isChecked())
+                                    source_allowed=lambda kind: self.sources[kind].isChecked(), host=self.host)
         self.library_button.clicked.connect(self.open_library)
         self.reset()
 
@@ -166,6 +170,8 @@ class EventMemoryPage(QWidget):
         self.reload()
 
     def hideEvent(self, event):
+        from segment_page import close_scoped
+        close_scoped(self.host)
         self.refresh_timer.stop()
         super().hideEvent(event)
 
@@ -219,6 +225,8 @@ class EventMemoryPage(QWidget):
         self.library.open()
 
     def reset(self, *_, preserve_library=False):
+        from segment_page import close_scoped
+        close_scoped(self.host)
         self.refresh_timer.stop()
         if not preserve_library:
             self.library.lock()
@@ -364,6 +372,10 @@ class EventMemoryPage(QWidget):
                                           prev.event.day == group.event.day))
         self.split_button.setEnabled(bool(enabled and self.evidence.currentRow() > 0))
         self.exclude_button.setEnabled(bool(enabled and self.evidence.currentRow() >= 0))
+        pos = self.evidence.currentRow()
+        self.segment_button.setEnabled(bool(enabled and not self.demo.isChecked() and
+            0 <= pos < len(group.event.pieces) and group.event.pieces[pos].ref.kind == "audio" and
+            self.sources["audio"].isChecked()))
         self.save.setEnabled(bool(self.draft and not self.example and (enabled if group else self._active())))
 
     def edit_group(self, *_):
@@ -397,6 +409,30 @@ class EventMemoryPage(QWidget):
         if self.require_session():
             self.original.setPlainText(body)
             self.tabs.setCurrentIndex(1)
+
+    def open_segments(self):
+        if not self.segment_button.isEnabled() or not self.require_session() or self.demo.isChecked():
+            return
+        group = self._chosen()
+        position = self.evidence.currentRow()
+        ref = group.event.pieces[position].ref
+        draft, generation = self.draft, self.generation
+        db = self.db()
+        bounds = (engine._boundary(draft.first, None), engine._boundary(draft.last + engine.DAY, None))
+        def allowed():
+            try:
+                if (not self.session_allowed() or self.demo.isChecked() or not self.sources["audio"].isChecked()
+                        or self.generation != generation or self.draft is not draft or self.db() is not db
+                        or self._chosen() is not group or group.ignored or self.evidence.currentRow() != position
+                        or group.event.pieces[position].ref != ref):
+                    return False
+                engine.revalidate(db, (ref,))
+                return True
+            except (sqlite3.Error, ValueError, OSError, KeyError, IndexError, RuntimeError):
+                return False
+        if allowed():
+            from segment_page import open_scoped
+            open_scoped(self, self.host, ref.key, *bounds, allowed)
 
     def changed(self, row):
         self.generation += 1

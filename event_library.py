@@ -10,10 +10,11 @@ import event_sources as sources
 
 
 class EventLibrary(QDialog):
-    def __init__(self, db, allowed, parent=None, *, source_allowed=lambda kind: True):
+    def __init__(self, db, allowed, parent=None, *, source_allowed=lambda kind: True, host=None):
         super().__init__(parent)
         self.db, self.allowed = db, allowed
         self.source_allowed = source_allowed
+        self.host = host
         self.setWindowTitle("已存事件 · 核验本机来源")
         self.resize(840, 560)
         self.result = self.version = self.entries = None
@@ -66,6 +67,9 @@ class EventLibrary(QDialog):
         ref_pages.addWidget(self.ref_prev)
         ref_pages.addWidget(self.ref_next)
         ref_pages.addWidget(self.ref_notice, 1)
+        self.segment_button = QPushButton("核对录音片段")
+        self.segment_button.clicked.connect(self.open_segments)
+        ref_pages.addWidget(self.segment_button)
         close = QPushButton("关闭")
         ref_pages.addWidget(close)
         layout.addLayout(ref_pages)
@@ -96,6 +100,10 @@ class EventLibrary(QDialog):
         return control
 
     def clear(self, *_):
+        if self.host is not None:
+            from segment_page import close_scoped
+            close_scoped(self.host)
+        self.segment_button.setEnabled(False)
         self.result = self.version = self.entries = None
         self.page = self.source_page = 0
         with QSignalBlocker(self.notes), QSignalBlocker(self.refs):
@@ -199,6 +207,7 @@ class EventLibrary(QDialog):
         self.show_refs(0)
 
     def show_refs(self, page):
+        self.segment_button.setEnabled(False)
         with QSignalBlocker(self.refs):
             self.refs.clear()
         self.original.clear()
@@ -212,6 +221,7 @@ class EventLibrary(QDialog):
             self.refs.addItem(f"第 {ref.group} 组 · 依据 {ref.number} · {event_memory.SOURCES[ref.kind]}")
 
     def read_ref(self, row, *, activate=True):
+        self.segment_button.setEnabled(False)
         offset = self.source_page * sources.SOURCE_PAGE
         if row < 0 or not self.result or not self.allowed() or offset+row >= len(self.result.refs):
             self.original.clear()
@@ -228,12 +238,47 @@ class EventLibrary(QDialog):
             self.original.setPlainText("引用超出当前查询日期；请重新选择日期范围。")
             return
         resolved = sources.resolve(self.db(), ref, bounds=(a, b))
+        if self.host is not None and ref.kind == "audio" and not ref.blocked:
+            try:
+                current, _ = event_memory.current_source(self.db(), ref.kind, ref.key)
+                self.segment_button.setEnabled(bool(current and current.revision == ref.revision and
+                    current.start == ref.start and current.end == ref.end and self.allowed()))
+            except (sqlite3.Error, ValueError, OverflowError, OSError):
+                pass
         if not self.allowed():
             self.lock()
             return
         self.original.setPlainText(resolved.status + ("\n\n" + resolved.original if resolved.original else ""))
         if activate:
             self.readers.setCurrentIndex(1)
+
+    def open_segments(self):
+        if not self.segment_button.isEnabled() or not self.allowed() or self.host is None:
+            return
+        saved = self.result
+        row = self.refs.currentRow()
+        page = self.source_page
+        ref = saved.refs[page * sources.SOURCE_PAGE + row]
+        db = self.db()
+        first, last = self.first.date().toPython(), self.last.date().toPython()
+        bounds = (event_memory._boundary(first, None), event_memory._boundary(last + event_memory.DAY, None))
+        def allowed():
+            try:
+                if (not self.allowed() or not self.source_allowed("audio") or ref.blocked
+                        or self.result is not saved or self.db() is not db or self.source_page != page
+                        or self.refs.currentRow() != row or self.first.date().toPython() != first
+                        or self.last.date().toPython() != last or sources.load(db, saved.note.uid) != saved
+                        or not bounds[0] <= ref.first.astimezone(event_memory.UTC) < bounds[1]
+                        or ref.last.astimezone(event_memory.UTC) > bounds[1]):
+                    return False
+                current, _ = event_memory.current_source(db, ref.kind, ref.key)
+                return bool(current and current.revision == ref.revision and
+                            current.start == ref.start and current.end == ref.end)
+            except (sqlite3.Error, ValueError, OSError, OverflowError, RuntimeError):
+                return False
+        if allowed():
+            from segment_page import open_scoped
+            open_scoped(self, self.host, ref.key, *bounds, allowed)
 
     def validate(self):
         if not self.allowed():
