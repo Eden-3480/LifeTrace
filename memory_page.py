@@ -228,8 +228,11 @@ class MemoryPage(QWidget):
         layout = QVBoxLayout(audio)
         self.toggle = button("开启本次自动转写", self.toggle_queue, True)
         self.progress = hint()
-        self.progress.setWordWrap(False)
-        layout.addLayout(row(self.toggle, button("刷新", self.reload), button("待校对列表…",self.open_review_board), self.progress, None))
+        self.review_button = button("待校对列表…",self.open_review_board)
+        # Keep the dynamic status on its own wrapping row: a large queue count
+        # or wide system font must not push the actual commands off screen.
+        layout.addLayout(row(self.toggle, button("刷新", self.reload), self.review_button, None))
+        layout.addWidget(self.progress)
         layout.addWidget(hint("仅处理已接收的加密原件，单段最长 30 分钟。草稿只在内存中保留，锁屏、睡眠或退出会清空。"))
         self.files = QListWidget()
         self.files.setMinimumWidth(220)

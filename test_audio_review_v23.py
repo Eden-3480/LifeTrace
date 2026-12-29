@@ -272,6 +272,57 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(checked,[True])
 
 
+class CompactReviewLayout(unittest.TestCase):
+    def test_real_transcribe_large_font_and_long_queue_status(self):
+        from activity import Store
+        import main
+        app=QApplication.instance() or QApplication([])
+        style=app.styleSheet()
+        # Explicitly enlarge the normal app fonts rather than substitute a
+        # smaller font to disguise width pressure.
+        app.setStyleSheet(main.STYLE.replace("font: 14px","font: 20px").replace("font-size:13px","font-size:19px"))
+        store=Store(":memory:")
+        self.addCleanup(store.db.close)
+        with patch("windows.register",return_value=False),patch("windows.unlocked",return_value=True), \
+             patch("windows.current",side_effect=AssertionError("unexpected real capture")):
+            w=main.Window(store)
+            try:
+                w.timer.stop()
+                w.maintenance.stop()
+                w.show()
+                w.resize(900,640)
+                w.navigation.go("transcribe")
+                app.processEvents()
+                page=w.navigation.active.subpage
+                memory=w.memory_page
+                self.assertIs(page,memory.audio)
+                self.assertTrue(memory.progress.wordWrap())
+                self.assertGreaterEqual(memory.progress.font().pixelSize(),19)
+                memory.progress.setText("识别中 123456789 秒 · 排队 123456789 · 待校对 123456789 · 共 123456789 段")
+                app.processEvents()
+                self.assertEqual((w.width(),w.height()),(900,640))
+                self.assertGreaterEqual(page.width(),page.minimumSizeHint().width())
+                self.assertGreaterEqual(page.height(),page.minimumSizeHint().height())
+                for widget in (memory.toggle,memory.review_button,memory.segment_button,memory.files,memory.editor):
+                    self.assertTrue(widget.isVisible())
+                    self.assertTrue(page.rect().contains(widget.mapTo(page,QPoint(0,0))))
+                    self.assertTrue(page.rect().contains(widget.mapTo(page,QPoint(widget.width()-1,widget.height()-1))))
+                inspected=[]
+                def close_board():
+                    board=memory.review_board
+                    if board and board.isVisible():
+                        inspected.append(True)
+                        board.reject()
+                QTimer.singleShot(0,close_board)
+                QTest.mouseClick(memory.review_button,Qt.LeftButton)
+                self.assertEqual(inspected,[True])
+            finally:
+                w.quit_app()
+                w.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                app.setStyleSheet(style)
+
+
 class WaveTests(unittest.TestCase):
     def decode(self,raw,ms):
         stdout=subprocess.run([sys.executable,"-I","-c",rr.WAVEFORM,str(ms)],input=raw,capture_output=True,
