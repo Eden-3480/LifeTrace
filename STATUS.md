@@ -2,9 +2,15 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
+## 2.1.0 · 开发和独立验收
+
+- [#20](https://github.com/Eden-3480/LifeTrace/issues/20) 在已合并 #19 的 main `4f2f27f` 上开始，主线 [Windows / Android CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52452579300) 通过。独立分支 `dot/lifetrace-v2.1`，四线工作树由 Sol 并行开发、集成人统一接口；以 PR 最终状态和 Codex 独立验收为准，未发布。
+- 验收范围、合成跨年样本、测试步骤及现场缺口见 [2.1 验收清单](RELEASE_CHECKLIST.md) 与四个入口指南。
+- 集成 Windows 离屏最终 345/345（含合成 Whisper），比 2.0 新增 37 项；500 问 400/400 有据、100/100 无据、伪造引用 0，年度 40,880 条全部恢复、重复 0、30 天 3,360 条。两端 APK 原有调试签名不变；Windows 桌面/安装器/MCP 桥自检、真实官方 stdio 客户端合成连接、两包逐项校验完成。实际现场和生产签名仍待独立验证。
+
 ## 2.0.0 · 发布准备
 
-- [#17](https://github.com/Eden-3480/LifeTrace/pull/17) 已合入 eb3b930，[主线检查](https://github.com/Eden-3480/LifeTrace/actions/runs/52222487323) 通过。正式版代码及审查跟踪 [#18](https://github.com/Eden-3480/LifeTrace/issues/18)。
+- [#17](https://github.com/Eden-3480/LifeTrace/pull/17) 已合入 eb3b930，[主线检查](https://github.com/Eden-3480/LifeTrace/actions/runs/52222487323) 通过。正式版 [#19](https://github.com/Eden-3480/LifeTrace/pull/19) 已合入 `4f2f27f`，对应 [主线 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52452579300) 通过；实际发布另行决定。
 - 升级快照与确认恢复、设备诊断、离线示例及历史来源回查、三端版本和发布草稿已集成到任务分支。年度演练使用合成记录，检索基准只核对本地证据，未调用外部模型。
 - [验收清单](RELEASE_CHECKLIST.md) 将真实覆盖安装、实际移动硬盘、OPPO 手表、Health Connect、系统读屏和正式签名单列。是否已发布以 GitHub Releases 为准。
 

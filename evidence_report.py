@@ -12,6 +12,7 @@ import knowledge as kb
 import memory
 from memory_digest import ACTION
 import review_sources
+from review_stats import foreground_totals
 
 UTC = timezone.utc
 SOURCES = kb.SOURCES
@@ -180,15 +181,8 @@ def build(db, scope):
     for n in range((scope.last-scope.first).days+1):
         day=scope.first+timedelta(days=n)
         lo,hi=boundary(day,scope.zone),boundary(day+timedelta(days=1),scope.zone)
-        pc,phone=[],[]
-        for e in result:
-            x,y=max(lo,e.interval[0]),min(hi,e.interval[1])
-            if x>=y: continue
-            target=pc if e.ref.kind in ("local","archive") else phone if e.ref.kind=="phone" else None
-            if target is not None:
-                target.append(dict(start=x.timestamp(),end=y.timestamp()))
-        p,m,u=map(lambda r:int(memory.span(r)),(pc,phone,pc+phone))
-        totals.append((day,p,m,p+m-u,u))
+        durations = foreground_totals((e.ref.kind,max(lo,e.interval[0]),min(hi,e.interval[1])) for e in result)
+        totals.append((day,*(n//1_000_000 for n in durations)))
     candidates=[]
     hits=[]
     for n,e in enumerate(result,1):

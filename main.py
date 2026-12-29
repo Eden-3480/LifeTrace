@@ -24,6 +24,7 @@ from sync_page import SyncPage
 from storage_page import StoragePage
 from home_page import HomePage
 from memory_page import MemoryPage
+from mcp_access_page import AccessPage
 from navigation import Navigation
 from content_search_page import ContentSearch
 from theme import Theme
@@ -201,6 +202,8 @@ class Window(QWidget):
         self.tabs.addTab(self.assistant_page,"AI 助理")
         self.tabs.addTab(self.archive_page,"加密归档")
         self.memory_page = MemoryPage(self)
+        self.mcp_access = AccessPage(self)
+        self.tabs.addTab(self.mcp_access, "本地 MCP")
         self.home = HomePage(self, open_example=self.open_offline_example)
         self.storage_page = StoragePage(self)
         self.tabs.addTab(self.storage_page,"存储管理")
@@ -254,6 +257,7 @@ class Window(QWidget):
         self.next_archive=time.monotonic()+30
 
     def open_offline_example(self):
+        self.mcp_access.stop()
         review = self.memory_page.cross_review
         review.show_example()
         self.navigation.go("cross")
@@ -287,7 +291,7 @@ class Window(QWidget):
             box.setText("")
             box.setWindowTitle("")
             box.reject()
-        actions = [self.navigation.close_picker,self.content_search.lock,self.memory_page.lock,
+        actions = [self.mcp_access.stop,self.navigation.close_picker,self.content_search.lock,self.memory_page.lock,
                    self.sync_page.stop,self.capture_page.lock,self.assistant_page.lock,self.archive_page.lock]
         if self.health_details is not None:
             actions.append(self.health_details.reject)
@@ -671,6 +675,7 @@ class Window(QWidget):
                 QMessageBox.warning(self,"无法保存登录启动设置","Windows 拒绝了此次更改，请检查当前账户权限。")
                 return
         if shorter:
+            self.mcp_access.stop()
             self.memory_page.lock()
             self.content_search.lock()
             self.assistant_page.invalidate()
@@ -691,6 +696,7 @@ class Window(QWidget):
         if self.confirm("删除记录",f"将暂停采集并永久删除{when or '全部日期'}的本机活动、标注、导入记录、笔记和数据中心记录（包括账单、健康和录音转写）。不删除外部原件。确定？"):
             if self.stop() is False:
                 return
+            self.mcp_access.stop()
             self.memory_page.lock()
             self.content_search.lock()
             self.store.delete(when)
@@ -992,6 +998,7 @@ class Window(QWidget):
             event.ignore()
             self.to_tray()
             return
+        self.mcp_access.stop()
         self.capture_page.stop()
         self.memory_page.stop()
         if self.memory_page.busy() or self.capture_page.busy() or self.assistant_page.busy() or self.archive_page.busy() or self.hub.busy():

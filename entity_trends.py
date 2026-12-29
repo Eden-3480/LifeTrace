@@ -8,6 +8,7 @@ import re
 
 import knowledge as kb
 import cross_review as review
+from review_stats import foreground_totals
 import memory_tasks
 import entities
 
@@ -272,10 +273,8 @@ def trends(db,scope,node,confirmed=None):
     for idx in range((scope.last-scope.first).days+1):
         day=scope.first+timedelta(days=idx); a,b=scope.boundaries(day)
         dayrefs=[r for r in selected if (a<=r.start<b if r.start==r.end else r.start<b and r.end>a)]
-        pc=[(max(r.start,a),min(r.end,b)) for r in dayrefs if r.kind in ('local','archive')]
-        phone=[(max(r.start,a),min(r.end,b)) for r in dayrefs if r.kind=='phone']
-        c,p,total=union(pc),union(phone),union(pc+phone)
-        result.append((day,len(dayrefs),c,p,c+p-total,total))
+        values=foreground_totals((r.kind,max(r.start,a),min(r.end,b)) for r in dayrefs)
+        result.append((day,len(dayrefs),*(n/1_000_000 for n in values)))
     return result
 
 

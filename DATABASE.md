@@ -1,4 +1,6 @@
-# LifeTrace 2.0.0 数据库
+# LifeTrace 2.1.0 数据库
+
+2.1 保留旧库结构、基本归档和设备协议。报告引用索引与新实体确认/拒绝为首次明确操作时增量创建的本机派生表，不迁移普通归档，不复用旧同名聚合为新版稳定身份；原件精确版本与授权均在回查时核验。MCP 授权、会话引用和游标在内存内维护，不能取得可写 Vault 或执行任意 SQL，不写库。详见 [证据报告](evidence_report_guide.md) 及 [关系趋势](entity_trends_guide.md)。
 
 2.0 首次升级会在旧库旁保存并回验 activity.pre-2.0.ltdata，再写入含 vault_upgraded_2_0 标记的活动库。activity.recovery-policy.ltdata 由当前 Windows 账户保护，关联备份摘要，按来源保留升级以来最严格的已保存期限。备份与策略不随普通清理删除，可能含旧数据，请妥善管理。新建空库无旧版本升级快照。
 

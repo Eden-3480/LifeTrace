@@ -5,6 +5,7 @@ import math
 import secrets
 import json
 import cross_review as review
+from review_stats import foreground_totals
 
 KINDS = frozenset(review.LABELS)
 SENSITIVE = frozenset(("health", "bill", "audio"))
@@ -96,15 +97,10 @@ def fingerprint(items):
     return hashlib.sha256(repr([(x.kind,x.key,x.revision,x.start,x.end) for x in items]).encode()).hexdigest()
 
 def metrics(items,lo,hi):
-    groups={k:[] for k in ("computer","phone","audio")}
-    for item in items:
-        a,b=max(lo,item.start),min(hi,item.end)
-        if a<b:
-            if item.kind in ("local","archive"):groups["computer"].append((a,b))
-            elif item.kind in ("phone","audio"):groups[item.kind].append((a,b))
-    pc,ph,au=(union(groups[k]) for k in groups)
-    all_=union(groups["computer"]+groups["phone"])
-    return {"computer_seconds":pc,"phone_seconds":ph,"overlap_seconds":pc+ph-all_,
+    intervals=[(item.kind,max(lo,item.start),min(hi,item.end)) for item in items]
+    pc,ph,overlap_,all_=(n/1_000_000 for n in foreground_totals(intervals))
+    au=union((a,b) for kind,a,b in intervals if kind=="audio" and a<b)
+    return {"computer_seconds":pc,"phone_seconds":ph,"overlap_seconds":overlap_,
             "combined_seconds":all_,"audio_seconds":au}
 
 class Session:
