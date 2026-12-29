@@ -1,12 +1,14 @@
 plugins { id 'com.android.application' version '8.7.3' }
+def metadata = new Properties()
+file('../release.properties').withInputStream { metadata.load(it) }
 android {
     namespace 'local.lifetrace.watch'
     compileSdk 34
     defaultConfig {
         minSdk 26
         targetSdk 34
-        versionCode 10
-        versionName '2.0.0-rc.1'
+        versionCode metadata.getProperty('androidCode').toInteger()
+        versionName metadata.getProperty('version')
     }
     sourceSets.main.java {
         srcDir '../android-bridge/src/main/java'

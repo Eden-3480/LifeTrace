@@ -17,7 +17,7 @@ public final class AudioPanel {
     private static final ExecutorService WORK=Executors.newSingleThreadExecutor();
     private final Activity host;
     private final Button send, stop, diagnose, retry, discard;
-    private final TextView status;
+    private final TextView status, backlog;
     private volatile boolean active, cancelled, paused;
     private boolean busy;
     private int pendingCount, confirmed,total;
@@ -31,11 +31,17 @@ public final class AudioPanel {
         this.host=host;
         this.watch=watch;
         if (watch) {
+            TextView help=new TextView(host);
+            help.setText("配对时，与电脑接入同一可信局域网。在 Windows「设备同步」开启接收，生成手表数字码；在手表发现电脑并核对完整指纹。");
+            box.addView(help);
             discover=button(box,"发现并配对电脑",this::discover);
             forget=button(box,"解除手表配对",this::forget);
         }
         diagnose=button(box,"检查电脑连接",this::diagnostics);
         send=button(box,watch?"发送所选录音至电脑":"选择录音发往电脑（可多选）",this::select);
+        backlog=new TextView(host);
+        backlog.setText("待传录音：检查中");
+        box.addView(backlog);
         retry=button(box,"继续待传录音",this::retryPending);
         discard=button(box,"清空录音待传列表",this::discardPending);
         stop=button(box,"停止本次发送",() -> {
@@ -79,8 +85,7 @@ public final class AudioPanel {
             int result=count;
             host.runOnUiThread(()->{
                 if (!alive()) return;
-                pendingCount=result;
-                controls(busy);
+                showBacklog(result);
             });
         });
     }
@@ -90,13 +95,18 @@ public final class AudioPanel {
         return queue==null ? 0 : queue.entries.size();
     }
     private boolean alive() { return !host.isFinishing() && !host.isDestroyed(); }
+    private void showBacklog(int remaining) {
+        pendingCount=remaining;
+        backlog.setText(remaining<0 ? "待传录音：无法读取列表，请检查存储或手动清空" :
+            "待传录音 "+remaining+" 段"+(remaining>0 ? " · 继续前需重新核对并确认" : ""));
+        controls(busy);
+    }
     private void controls(boolean running) {
         busy=running;
         diagnose.setEnabled(!running);
         send.setEnabled(!running && (!watch || watchFile!=null));
         retry.setVisibility(pendingCount>0 ? android.view.View.VISIBLE : android.view.View.GONE);
         retry.setEnabled(!running && pendingCount>0);
-        retry.setText("继续待传录音（"+pendingCount+" 段）");
         discard.setVisibility(pendingCount!=0 ? android.view.View.VISIBLE : android.view.View.GONE);
         discard.setEnabled(!running && pendingCount!=0);
         stop.setEnabled(running && total>0);
@@ -133,31 +143,32 @@ public final class AudioPanel {
                     result=cancelled?"已停止发送":"已暂停或配对已变更";
                 } catch (Transport.Failure e) {
                     result=switch(e.status) {
-                        case 401 -> "配对码或令牌失效，请检查配对";
+                        case 401 -> "数字码无效或已过期，请在电脑重新生成手表数字码";
                         case 403 -> "请在电脑勾选接收录音原件";
-                        case 404 -> "请更新 Windows 至 1.3";
+                        case 404 -> "请检查 Windows 和设备应用的版本";
                         case 409 -> "配对或录音信息冲突，请核对后重试";
-                        case 507 -> "电脑可用空间不足";
-                        case 422 -> "文件损坏、内容改变或格式不支持";
+                        case 503 -> "电脑暂不可接收，请检查接收状态后继续待传录音";
+                        case 507 -> "电脑可用空间不足，请释放空间后继续待传录音";
+                        case 422 -> "请重新选择并核对原件。文件可能不可读、已改变或格式不支持";
                         default -> "请核对日期、保留期、文件及版本，HTTP "+e.status;
                     };
                 } catch (SecurityException e) {
-                    result="无法保留文件的读取授权。请改选支持长期授权的文件位置，或检查对应权限";
+                    result="录音读取授权不可用。请重新选择录音，手机请选择支持持续授权的文件位置";
                 } catch (IllegalArgumentException e) {
                     result="仅支持非空 WAV / M4A，单个不超过 32 MiB";
+                } catch (java.net.SocketException | java.net.SocketTimeoutException e) {
+                    result="无法连接电脑。请检查同一局域网、接收状态和防火墙，再继续待传录音";
                 } catch (Exception e) {
                     result="无法读取或连接，请检查权限、网络及配对。未确认录音可重新核对";
                 }
                 try { count=count(db); } catch (Exception ignored) {}
             } catch (Exception e) { result="本地安全存储不可用，请检查设备"; }
             int remaining=count;
-            String message=(total>0?"电脑已确认 "+confirmed+"/"+total+" 段。":"")+result
-                +(remaining>0?"\n待传 "+remaining+" 段，继续前会重新核对；不会自动发送":
-                    remaining<0?"\n无法读取录音待传列表，请检查存储或手动清空":"");
+            String message=(total>0?"电脑已确认 "+confirmed+"/"+total+" 段。":"")+result;
             host.runOnUiThread(()->{
                 if (!alive()) return;
-                pendingCount=remaining;
-                controls(false);
+                busy=false;
+                showBacklog(remaining);
                 status.setText(message);
             });
         });
@@ -229,8 +240,8 @@ public final class AudioPanel {
                 return confirmed;
             } catch (Transport.Failure e) {
                 if (e.status==401) {
-                    revoke(db,endpoint,token);
-                    return "配对已失效，已清除对应待传列表，请重新配对";
+                    return revoke(db,endpoint,token) ? "配对已失效，已清除对应待传列表，请重新配对" :
+                        "配对已变更，请核对当前连接状态";
                 }
                 return "电脑未能返回状态，请核对版本与接收开关";
             } catch (javax.net.ssl.SSLException e) {
@@ -433,8 +444,8 @@ public final class AudioPanel {
                     });
                 } catch (Transport.Failure e) {
                     if (e.status!=401) throw e;
-                    revoke(db,endpoint,token);
-                    return "配对已被电脑撤销，已清除相关待传列表，原件保留";
+                    return revoke(db,endpoint,token) ? "配对已被电脑撤销，已清除相关待传列表，原件保留" :
+                        "配对已变更，请核对当前连接状态，原件保留";
                 }
                 return "原件仍保留在本机";
             },items.size());
@@ -451,11 +462,19 @@ public final class AudioPanel {
                 EditText input=new EditText(host);
                 input.setSaveEnabled(false);
                 input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-                new AlertDialog.Builder(host).setTitle("核对电脑指纹")
-                    .setMessage(t.address+"\n"+t.pin+"\n一致后输入电脑生成的手表数字码")
-                    .setView(input).setNegativeButton("取消",null).setPositiveButton("配对",(d,w)->{
+                input.setHint("10 位数字码");
+                input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(10)});
+                if (confirmation!=null) confirmation.dismiss();
+                AlertDialog dialog=new AlertDialog.Builder(host).setTitle("核对电脑指纹")
+                    .setMessage(t.address+"\n"+t.pin+"\n一致后输入电脑生成的手表数字码（有效期 2 分钟）")
+                    .setView(input).setNegativeButton("取消",null).setPositiveButton("配对",null).show();
+                confirmation=dialog;
+                dialog.setOnDismissListener(d->{ if (confirmation==dialog) confirmation=null; });
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                        if (busy || !active || !alive()) return;
                         String code=input.getText().toString();
-                        if (!code.matches("[0-9]{10}")) { status.setText("需要 10 位数字码"); return; }
+                        if (!code.matches("[0-9]{10}")) { input.setError("需要 10 位数字码"); return; }
+                        dialog.dismiss();
                         run(store->{
                             check();
                             String device=host.getPreferences(0).getString("watch_id",null);
@@ -469,9 +488,9 @@ public final class AudioPanel {
                             if (!token.matches("[A-Za-z0-9_-]{43}") || !device.equals(reply.getString("device")))
                                 throw new IOException();
                             store.pair(endpoint,token);
-                            return "配对成功 "+t.address;
+                            return "配对成功。先检查电脑连接；发送录音前请在电脑开启接收录音原件。";
                         });
-                    }).show();
+                    });
             });
             return "请核对电脑指纹";
         });

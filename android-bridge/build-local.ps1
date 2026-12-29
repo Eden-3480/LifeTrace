@@ -18,7 +18,9 @@ if(!(Test-Path "$tools\aapt2.exe")){
     Push-Location $tools
     try {Invoke-BuildTool jar @("xf","aapt2.jar","aapt2.exe")} finally {Pop-Location}
 }
-$version='android:versionCode="10" android:versionName="2.0.0-rc.1"'
+$metadata = Get-Content -LiteralPath "$PSScriptRoot\..\release.properties" -Raw | ConvertFrom-StringData
+if ($metadata.version -notmatch '^\d+\.\d+\.\d+$' -or $metadata.androidCode -notmatch '^[1-9]\d*$') { throw 'Invalid release version' }
+$version='android:versionCode="{0}" android:versionName="{1}"' -f $metadata.androidCode,$metadata.version
 $manifest=(Get-Content "$project\src\main\AndroidManifest.xml" -Raw -Encoding UTF8).Replace('<manifest ',('<manifest package="'+$pkg+'" '+$version+' '))
 [IO.File]::WriteAllText("$target\AndroidManifest.xml",$manifest)
 Invoke-BuildTool "$tools\aapt2.exe" @("link","-I","$tools\android.jar","--manifest","$target\AndroidManifest.xml","--min-sdk-version","$min","--target-sdk-version","34","-o","$target\unsigned.apk")

@@ -75,6 +75,7 @@ public class MobileCheck {
                 check(selected && granted);
             } catch (SecurityException expected) { check(!selected || !granted); }
         }
+        checkPermissionChange();
         var cursor=new SyncPolicy.PageCursor();
         check(cursor.advance(11) && cursor.advance(22));
         try { cursor.advance(11); throw new AssertionError(); }
@@ -98,6 +99,32 @@ public class MobileCheck {
         check(Transport.clockEstimate(1700000000000L,1700000002000L,100,1700000000L)==null);
         check(Transport.clockEstimate(1700000000000L,1700000000100L,100,0)==null);
         checkQueue();
+    }
+
+    static void checkPermissionChange() throws Exception {
+        boolean[] granted={true};
+        int[] requests={0};
+        try {
+            Transport.retry(()->SyncPolicy.requireSend(true,granted[0]),()->{
+                requests[0]++;
+                throw new java.net.SocketTimeoutException();
+            },n->granted[0]=false,ms->{});
+            throw new AssertionError();
+        } catch (SyncPolicy.SendPermissionChanged expected) { check(requests[0]==1); }
+
+        // The source is still checked at the next send even if collection succeeded earlier.
+        for (String authorized : List.of("HEART_RATE", "USAGE")) {
+            check(Transport.retry(()->SyncPolicy.requireSend(true,true),()->authorized,
+                n->{throw new AssertionError();},ms->{}).equals(authorized));
+        }
+        try {
+            Transport.retry(()->SyncPolicy.requireSend(false,true),()->{throw new AssertionError();},
+                n->{throw new AssertionError();},ms->{});
+            throw new AssertionError();
+        } catch (SyncPolicy.SendPermissionChanged expected) {}
+        granted[0]=true;
+        check(Transport.retry(()->SyncPolicy.requireSend(true,granted[0]),()->"ack",
+            n->{throw new AssertionError();},ms->{}).equals("ack"));
     }
 
     static void checkQueue() throws Exception {

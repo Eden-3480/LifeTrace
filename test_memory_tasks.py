@@ -213,6 +213,32 @@ class TaskQt(unittest.TestCase):
         self.assertIn("当前记录",self.page.detail.toPlainText())
         self.assertIn("历史不可读",self.page.notice.text())
 
+    def test_version_shows_its_own_sources_and_invalidates_changed_original(self):
+        memory.note(self.db,"最初原文","旧版引用内容")
+        memory.note(self.db,"补充原文","新版引用内容")
+        hits=kb.search(self.db,"今天",{"notes"}).hits
+        refs={hit.title:tasks.reference(self.db,hit) for hit in hits}
+        old=refs["最初原文"]
+        current=refs["补充原文"]
+        task=tasks.create(self.store,"decision",tasks.Draft("合成决定",refs=(old,)))
+        task=tasks.revise(self.store,task.uid,task.revision,tasks.Draft("合成决定",refs=(current,)))
+        self.page.search(select=task.uid)
+        self.page.history_sources.setCurrentIndex(1)
+        self.assertIn("新版引用内容",self.page.history_original.toPlainText())
+        self.page.versions.setCurrentIndex(1)
+        self.assertFalse(self.page.history_original.toPlainText())
+        self.page.history_sources.setCurrentIndex(1)
+        self.assertIn("旧版引用内容",self.page.history_original.toPlainText())
+        with self.db:
+            self.db.execute("UPDATE notes SET body=? WHERE id=?",("不同的新内容",*old.key))
+        self.page.reload()
+        self.assertIn("已修改",self.page.history_original.toPlainText())
+        self.assertNotIn("不同的新内容",self.page.history_original.toPlainText())
+        self.assertIn("现行",self.page.history_detail.toPlainText())
+        self.page.lock()
+        self.assertFalse(self.page.history_original.toPlainText())
+        self.assertFalse(self.page.history_sources.isEnabled())
+
     def test_text_budget_stops_without_partial_data(self):
         memory.note(self.db,"合成","一"*20)
         with patch.object(kb,"SCAN_TEXT_LIMIT",10):

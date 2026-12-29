@@ -1,11 +1,11 @@
-# LifeTrace 手机同步与导出 · 2.0.0-rc.1
+# LifeTrace 手机同步与导出 · 2.0.0
 
 需要 Android 14 或更新系统，且系统已提供 Health Connect。该工程使用 Android 原生 API，发行包提供调试 APK。源码不附 Gradle Wrapper 或 Android SDK。构建可用 JDK 17、Gradle 8.9、Android SDK Platform 34 和 Build Tools 34。在本目录运行 `gradle assembleDebug`，调试安装包输出到 `build/outputs/apk/debug/`。本机使用官方平台接口、AAPT2、D8 和 apksig 直接构建和校验 APK。CI 另用 Gradle 构建，调试签名不用于覆盖旧包。
 
 1. 在 OPPO 健康里允许向 Health Connect 写入所需类别。在 Health Connect 的数据浏览界面检查是否已有对应日期和来源的记录。手机上的连接开关不能证明每种数据都已写入。导出器读取所有已获准的来源。
 2. 安装并打开 LifeTrace 同步，选择愿意共享的健康权限。需要手机记录时，在使用情况访问权限里单独允许本应用。两类可独立使用。系统设置中可随时撤销。
 
-手机和手表的 versionCode 为 10。沿用既有权限、事件标识和 v1 接口。调试包检查不能代替实际 ROM 和授权验证。
+手机和手表的 versionCode 为 11。沿用既有权限、事件标识和 v1 接口。调试包检查不能代替实际 ROM 和授权验证。
 
 ## 1.8 确认与重试
 
@@ -89,7 +89,7 @@ java -cp build local.lifetrace.SyncProbe --check
 
 1.4 离线检查在仓库根目录运行 python -m unittest -v test_mobile test_watch，覆盖批次中断、时间建议、前后台读取策略与清单权限。已用 JDK 25 的 --release 17、Android 34 接口、AAPT2 和 D8 校验手机和手表的未签名包。未连接真机，未授予实际权限。真机补测时请记录系统版本、通知及使用情况授权，先拒绝通知检查后台未启动，再允许通知、断网积压合成步数、后台恢复网络并检查仅有旧步数入库。验证新增健康需回到前台，使用记录可后台增量上传。分别测试通知停止、改勾选、权限撤销、超时及进程重启。两端各选两段合成录音，取消预览应无请求，第二段中断后重发应只新增一条，原件仍在。
 
-在新工作树构建时，可传入 -SigningDirectory 指向本机已有签名目录，并用 -PreviousApk 指向对应旧包。缺少原密钥或旧包验签不一致将停止，避免误用新密钥。两个应用分别校验。参见 [RC1 验收清单](../RC_CHECKLIST.md)。
+在新工作树构建时，可传入 -SigningDirectory 指向本机已有签名目录，并用 -PreviousApk 指向对应旧包。缺少原密钥或旧包验签不一致将停止，避免误用新密钥。两个应用分别校验。参见 [交付与验收清单](../RELEASE_CHECKLIST.md)。
 
 另一种构建方式为 build-local.ps1。将 Google 官方 Android 34 public/android.jar、Google Maven aapt2-8.7.3-12006047-windows.jar、r8-8.7.18.jar、apksig-8.7.3.jar 放在 build 下，分别命名为 android.jar、aapt2.jar、r8.jar 和 apksig.jar。在仓库根目录准备 dist 目录。命令加 -Watch 可编译独立手表原型。从 1.3.1 起，build-local.ps1 在 .local-signing 内为两个包分别复用本机签名，口令使用当前 Windows 账户的 DPAPI 保护。请保管整个目录，勿上传。换电脑或丢失密钥后不能覆盖更新。旧版临时签名不兼容，请先导出录音和待发数据。
 

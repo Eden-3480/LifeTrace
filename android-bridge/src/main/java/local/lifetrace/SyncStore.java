@@ -216,11 +216,13 @@ final class SyncStore extends SQLiteOpenHelper {
         }
     }
 
-    int pending() {
-        try (var rows = getReadableDatabase().rawQuery("SELECT count(*) FROM seen WHERE batch IS NOT NULL",null)) {
-            rows.moveToFirst();
-            return rows.getInt(0);
+    Map<String,Integer> pendingByCategory() {
+        Map<String,Integer> counts = new HashMap<>();
+        try (var rows = getReadableDatabase().rawQuery("SELECT pending.category,count(*) FROM pending "
+                + "JOIN seen ON seen.batch=pending.id GROUP BY pending.category",null)) {
+            while (rows.moveToNext()) counts.put(rows.getString(0), rows.getInt(1));
         }
+        return counts;
     }
 
     interface Sender { void send(String json) throws Exception; }

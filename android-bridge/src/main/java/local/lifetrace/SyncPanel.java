@@ -19,11 +19,12 @@ final class SyncPanel {
     private final Map<String,CheckBox> choices = new LinkedHashMap<>();
     private final CheckBox auto;
     private final EditText input;
-    private final TextView state;
+    private final TextView state, backlog;
     private final Button find,pair,now,forget,background;
     private final TextView backgroundState;
     private volatile boolean active,stopped;
     private String target;
+    private Map<String,Integer> pending;
     private boolean busy,paired,initializing=true;
     private final Runnable tick = () -> { if (active && !busy && paired && enabled()) start(this::sync); };
     private boolean enabled() { return prefs.getBoolean("auto",false); }
@@ -69,7 +70,7 @@ final class SyncPanel {
         this.device = device;
         prefs = main.getSharedPreferences("sync",0);
         TextView help = new TextView(main);
-        help.setText("\n局域网同步  ·  用系统扫码后复制并粘贴电脑配对串。也可发现电脑，逐字核对指纹后补上一次性码。请勿使用陌生人提供的配对串。\n");
+        help.setText("\n局域网同步\n电脑和手机接入同一可信局域网。在 Windows「设备同步」开启接收并生成配对码。用系统扫码复制配对串，再粘贴到这里。也可发现电脑，逐字核对指纹后补上一次性码。请勿转发配对串。\n");
         box.addView(help);
         input = new EditText(main);
         input.setHint("LT12|IP|端口|指纹|一次性码");
@@ -96,6 +97,7 @@ final class SyncPanel {
             c.setOnCheckedChangeListener((v,on) -> {
                 if (prefs.getBoolean(key,false)!=on) SyncService.stop();
                 prefs.edit().putBoolean(key,on).apply();
+                refreshBacklog();
             });
             choices.put(key,c);
             box.addView(c);
@@ -121,6 +123,9 @@ final class SyncPanel {
         button(box,"停止后台同步",()->SyncService.stop());
         backgroundState=new TextView(main);
         box.addView(backgroundState);
+        backlog = new TextView(main);
+        backlog.setText("待发事件：检查中");
+        box.addView(backlog);
         state = new TextView(main);
         state.setTextIsSelectable(true);
         box.addView(state);
@@ -153,6 +158,23 @@ final class SyncPanel {
 
     private void showStop() {
         state.setText("自动同步已关闭，等待在途请求结束。未确认的事件保留在队列。");
+    }
+
+    private void refreshBacklog() {
+        if (pending==null) {
+            backlog.setText("待发事件：无法读取本机队列");
+            return;
+        }
+        int total=0, blocked=0;
+        SyncSource source=new SyncSource(main,device,()->active);
+        for (var entry : pending.entrySet()) {
+            String key=entry.getKey();
+            int count=entry.getValue();
+            total+=count;
+            if (!prefs.getBoolean(key,false) || !source.granted(key)) blocked+=count;
+        }
+        backlog.setText("待发事件 "+total+" 条"+(blocked==0 ? "" : "\n其中 "+blocked
+            +" 条未勾选或未授权。检查「选择健康权限」或「使用情况访问权限」，再勾选所需来源。"));
     }
 
     private void offerBackground() {
@@ -204,7 +226,7 @@ final class SyncPanel {
         WORK.execute(() -> {
             String message;
             String address = null;
-            int pending = 0;
+            Map<String,Integer> queued = null;
             try (SyncStore db = new SyncStore(main.getApplicationContext())) {
                 try { message = task.run(db); }
                 catch (Transport.Failure e) {
@@ -215,28 +237,35 @@ final class SyncPanel {
                         message = "电脑拒绝令牌，已清空配对和待发记录，请重新配对";
                     } else message = switch (e.status) {
                         case 409 -> "编号冲突，请核对电脑已有记录或设备绑定";
-                        case 400,401,403 -> "请求无效，请检查配对码或事件格式";
+                        case 400 -> "请核对配对信息、来源数据及日期";
+                        case 401 -> "配对码失效，请在电脑重新生成并立即使用";
+                        case 403 -> "请求未获允许，请核对电脑接收状态及手机来源权限";
+                        case 503 -> "电脑暂不可接收，请检查接收状态和磁盘后重试";
+                        case 507 -> "电脑空间不足，请释放空间后重试";
                         default -> "电脑响应 HTTP "+e.status+"，请稍后重试";
                     };
                 } catch (SSLException e) { message = "证书或安全连接异常，已停止发送，请核对电脑"; }
                 catch (IOException e) { message = "连接中断或未发现电脑，请检查网络和接收服务后重试"; }
                 catch (InterruptedException e) { message = "已停止或权限已变更，未确认的事件保留在队列"; }
-                catch (Exception e) { message = "操作未完成，请检查授权与存储后重试 "+e.getClass().getSimpleName(); }
+                catch (Exception e) { message = "操作未完成，请检查授权与存储后重试"; }
                 String endpoint = db.endpoint();
                 if (endpoint!=null) {
                     String[] parts = Transport.parse(endpoint,false);
                     address = parts[1]+":"+parts[2];
                 } else prefs.edit().putBoolean("auto",false).apply();
-                pending = db.pending();
+                queued = db.pendingByCategory();
             } catch (Exception e) { message = "本地安全存储不可用，请检查设备"; }
             String destination=address;
             boolean connected = address!=null;
-            String result = (connected ? "已配对 "+address+" · 待发 "+pending+" 条" : "未配对")+"\n"+message;
+            Map<String,Integer> snapshot = queued;
+            String result = (connected ? "已配对 "+address : "未配对")+"\n"+message;
             handler.post(() -> {
                 if (main.isDestroyed() || main.isFinishing()) return;
                 if (paired!=connected) main.refreshAudioQueue();
                 target=destination;
                 paired=connected;
+                pending=snapshot;
+                refreshBacklog();
                 busy=false;
                 if (paired) input.setText("");
                 else {
@@ -266,7 +295,7 @@ final class SyncPanel {
         if (!device.equals(reply.getString("device")) || !token.matches("[A-Za-z0-9_-]{43}"))
             throw new JSONException("pair");
         db.pair(endpoint,token);
-        return "请选择同步项目及同步方式";
+        return "配对成功。可在录音区检查电脑连接，然后勾选需要的同步项目。";
     }
 
     private String disconnect(SyncStore db) {
@@ -341,25 +370,34 @@ final class SyncPanel {
                 if (completed) skipped.add(label(key));
             }
         }
-        String read = (skipped.isEmpty()?"":"\n未授权 · "+String.join("、",skipped))
+        String read = (skipped.isEmpty()?"":"\n未授权 · "+String.join("、",skipped)+"，请在手机系统设置核对权限")
             +(failed.isEmpty()?"":"\n读取失败 · "+String.join("、",failed)+"，检查系统服务与权限")
             +(empty.isEmpty()?"":"\n近 7 天读取为空 · "+String.join("、",empty)+"，请核对时间范围与来源写入");
         if (categories.isEmpty()) return (failed.isEmpty()?"没有已授权并勾选的项目":"本次未发送，请检查读取失败的项目")+read;
         int[] counts = new int[3];
+        List<String> changed = new ArrayList<>();
         for (String key : categories) {
-            db.drain(key,endpoint,token,body -> {
-                String response=Transport.retry(()->{
-                    active.check();
-                    if (!source.granted(key) || !prefs.getBoolean(key,false)) throw new InterruptedException();
-                },()->t.post("sync/events",token,body),retry);
-                JSONObject reply = new JSONObject(response);
-                if (!reply.getBoolean("ok")) throw new IOException();
-                int n = reply.getInt("inserted"), d = reply.getInt("duplicates"), x = reply.getInt("expired");
-                if (n<0 || d<0 || x<0 || n+d+x!=new JSONObject(body).getJSONArray("events").length())
-                    throw new IOException();
-                counts[0]+=n; counts[1]+=d; counts[2]+=x;
-            });
+            try {
+                db.drain(key,endpoint,token,body -> {
+                    String response=Transport.retry(()->{
+                        active.check();
+                        SyncPolicy.requireSend(prefs.getBoolean(key,false),source.granted(key));
+                    },()->t.post("sync/events",token,body),retry);
+                    JSONObject reply = new JSONObject(response);
+                    if (!reply.getBoolean("ok")) throw new IOException();
+                    int n = reply.getInt("inserted"), d = reply.getInt("duplicates"), x = reply.getInt("expired");
+                    if (n<0 || d<0 || x<0 || n+d+x!=new JSONObject(body).getJSONArray("events").length())
+                        throw new IOException();
+                    counts[0]+=n; counts[1]+=d; counts[2]+=x;
+                });
+            } catch (SyncPolicy.SendPermissionChanged e) {
+                changed.add(label(key));
+            }
         }
+        if (!changed.isEmpty()) read += "\n发送前权限或勾选已变更 · "+String.join("、",changed)
+            +"。未确认记录保留，恢复权限并勾选后可重试。";
+        if (changed.size()==categories.size() && counts[0]+counts[1]+counts[2]==0)
+            return "本次未发送，待发事件仍在手机"+read;
         if (counts[0]+counts[1]+counts[2]==0) {
             active.check();
             String response=Transport.retry(active,()->t.status(token),retry);

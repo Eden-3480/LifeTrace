@@ -18,6 +18,12 @@ enum SyncPolicy {
         if (!selected || !granted) throw new SecurityException("Source authorization changed");
     }
 
+    static final class SendPermissionChanged extends Exception {}
+
+    static void requireSend(boolean selected,boolean granted) throws SendPermissionChanged {
+        if (!selected || !granted) throw new SendPermissionChanged();
+    }
+
     // A misbehaving Health Connect provider must not trap a sync in a repeated page.
     static final class PageCursor {
         private final java.util.Set<Long> seen=new java.util.HashSet<>();

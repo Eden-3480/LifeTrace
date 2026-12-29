@@ -2,12 +2,15 @@
 import os
 os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 from datetime import date
 from PySide6.QtWidgets import QApplication
 from activity import Store
 from sync_page import SyncPage
+from sync_server import Trace
 import hub
 from main import button, label, row, table, fill
 
@@ -50,9 +53,19 @@ class DevicePage(unittest.TestCase):
                 self.assertIn("未知",page.hint.text())
             self.assertIn("最近数据确认",details)
             self.assertIn("录音",details)
-            for secret in (pair["token"], code, event["device"], "Private Name"):
+            page.core.history.append(Trace("secret-time", "secret-channel", 503, True, "secret-payload"))
+            report=page.diagnostic_report()
+            for secret in (pair["token"], code, event["device"], "Private Name", "secret-time",
+                           "secret-channel", "secret-payload"):
                 self.assertNotIn(secret,details)
-                self.assertNotIn(secret,page.diagnostic_report())
+                self.assertNotIn(secret,report)
+            for phrase in ("配对步骤", "待发事件", "HTTP 403", "HTTP 503", "加密库与磁盘"):
+                self.assertIn(phrase, report)
+            with TemporaryDirectory() as folder:
+                file = Path(folder)/"report.txt"
+                with patch("sync_page.QFileDialog.getSaveFileName", return_value=(str(file), "")):
+                    page.save_diagnostics(page, report)
+                self.assertEqual(file.read_text(encoding="utf-8"), report+"\n")
         finally:
             page.clock_timer.stop()
             page.close()

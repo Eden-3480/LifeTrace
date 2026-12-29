@@ -69,6 +69,13 @@ class DesktopBeta(unittest.TestCase):
             action()
         self.assertEqual(observed,[(True,False,True)])
 
+    def test_wide_home_uses_available_space_for_status(self):
+        self.w.resize(1060, 730)
+        self.app.processEvents()
+        for status in (self.w.home.capture, self.w.privacy_state):
+            self.assertTrue(status.isVisible())
+            self.assertGreater(status.width(), self.w.width() // 3)
+
     def test_confirmation_default_and_explicit_choice(self):
         for button in (QMessageBox.No,QMessageBox.Yes):
             observed=[]
@@ -139,6 +146,41 @@ class DesktopBeta(unittest.TestCase):
             w.sync_page.core.media.enabled=False
         w.refresh_privacy()
         self.assertIn("接收关闭",w.privacy_state.text())
+        self.capture.assert_not_called()
+
+    def test_first_run_offline_example_and_source_round_trip(self):
+        w=self.w
+        w.resize(900,640)
+        self.app.processEvents()
+        guide=w.home.offline_example
+        self.assertTrue(guide.isVisible())
+        self.assertTrue(w.home.welcome.rect().contains(guide.mapTo(w.home.welcome,guide.rect().bottomRight())))
+        before=self.store.db.total_changes
+        guide.setFocus()
+        QTest.keyClick(guide,Qt.Key_Space)
+        self.app.processEvents()
+        review=w.memory_page.cross_review
+        self.assertEqual(w.navigation.active.key,"cross")
+        self.assertIsNone(QApplication.activeModalWidget())
+        self.assertIsNot(review.db(),self.store.db)
+        self.assertTrue(review.demo.isChecked())
+        self.assertFalse(review.save.isEnabled())
+        self.assertEqual(review.tabs.currentIndex(),review.timeline_tab)
+        self.assertIs(self.app.focusWidget(),review.timeline)
+        review.timeline.grab()
+        QTest.keyClick(review.timeline,Qt.Key_Home)
+        QTest.keyClick(review.timeline,Qt.Key_Return)
+        self.assertIn("星桥 · 项目评审",review.original.toPlainText())
+        self.assertIs(self.app.focusWidget(),review.original)
+        QTest.keyClick(review.to_timeline,Qt.Key_Space)
+        self.assertIs(self.app.focusWidget(),review.timeline)
+        self.assertEqual(review.timeline.active,0)
+        review.demo.click()
+        self.assertIsNone(review.sandbox)
+        self.assertFalse(review.original.toPlainText())
+        self.assertEqual(self.store.db.total_changes,before)
+        self.assertFalse(w.recording)
+        self.assertIsNone(w.sync_page.listener)
         self.capture.assert_not_called()
 
     def test_charts_dark_surface_contrast_and_timeline_keyboard(self):
