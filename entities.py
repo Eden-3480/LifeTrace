@@ -212,3 +212,15 @@ def example(today):
     for kind,name in suggest(item):
         save(db,item,kind,name,name)
     return store
+
+
+def merge_scoped(db,kind,old,new,refs):
+    """Legacy UI renames only source revisions explicitly shown in its filter."""
+    new=label(new)
+    if old==new or kind not in KINDS:raise ValueError('请输入不同的统一名称。')
+    count=0
+    with atomic(db):
+        for ref in refs:
+            item=ref.read(db)
+            count+=db.execute('UPDATE entity_links SET name=? WHERE source=? AND device=? AND uid=? AND revision=? AND kind=? AND name=?',(new,*identity(item),kb.revision(item),kind,old)).rowcount
+    return count
