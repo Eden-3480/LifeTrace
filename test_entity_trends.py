@@ -128,11 +128,19 @@ class MoreInterface(unittest.TestCase):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
         from chart_theme import color
+        import main
+        original_style=self.app.styleSheet()
+        self.addCleanup(self.app.setStyleSheet,original_style)
+        self.app.setStyleSheet(main.STYLE)
         store=Store(':memory:');self.addCleanup(store.db.close);p=entities_page.EntitiesPage(SimpleNamespace(store=store));self.addCleanup(p.close)
         before=store.db.serialize();p.demo.setChecked(True);p.resize(900,640);p.show();p.open_scoped();d=p.scoped
         for css in ('','QWidget { background:#20262c; color:#eaeaea; }'):
-            p.setStyleSheet(css);d.scan();self.app.processEvents();self.assertTrue(d.timeline.count())
+            p.setStyleSheet(css);d.resize(820,600);d.scan();self.app.processEvents();self.assertTrue(d.timeline.count())
             self.assertLessEqual(d.minimumSizeHint().width(),900);self.assertLessEqual(d.minimumSizeHint().height(),640)
+            self.assertLessEqual(d.width(),900);self.assertLessEqual(d.height(),640)
+            d.scroll.ensureWidgetVisible(d.project);self.app.processEvents()
+            self.assertTrue(d.scroll.viewport().rect().contains(d.project.mapTo(d.scroll.viewport(),d.project.rect().center())))
+            d.scroll.ensureWidgetVisible(d.timeline)
             d.timeline.setFocus();QTest.keyClick(d.timeline,Qt.Key_Down);QTest.keyClick(d.timeline,Qt.Key_Return)
             self.assertTrue(d.body.toPlainText());self.assertIsNotNone(color(d.graph,'text'))
         d.choice.setCurrentIndex(0);d.name.setText('示例确认');d.confirm();self.assertEqual(store.db.serialize(),before)

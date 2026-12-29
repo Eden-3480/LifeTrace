@@ -402,7 +402,7 @@ class EntitiesPage(QWidget):
         elif ok:
             self.reload()
 from PySide6.QtCore import QDate
-from PySide6.QtWidgets import QDialog, QDateEdit, QListWidget, QGridLayout, QDialogButtonBox
+from PySide6.QtWidgets import QDialog, QDateEdit, QListWidget, QGridLayout, QScrollArea
 import entity_trends as trend
 
 class ScopedRelations(QDialog):
@@ -412,7 +412,11 @@ class ScopedRelations(QDialog):
         self.scope=None; self.records=[]; self.links=[]; self.candidates=[]; self.page=0; self.version=-1
         self.setWindowTitle('关系核对与长期趋势')
         self.resize(770,550)
-        box=QVBoxLayout(self)
+        outer=QVBoxLayout(self);outer.setContentsMargins(6,6,6,6)
+        self.scroll=QScrollArea();self.scroll.setWidgetResizable(True)
+        outer.addWidget(self.scroll)
+        content=QWidget();self.scroll.setWidget(content)
+        box=QVBoxLayout(content)
         grid=QGridLayout(); box.addLayout(grid)
         self.first=QDateEdit(QDate.currentDate().addDays(-29)); self.last=QDateEdit(QDate.currentDate())
         for field in (self.first,self.last):field.setCalendarPopup(True); field.dateChanged.connect(self.clear)
