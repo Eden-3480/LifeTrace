@@ -34,10 +34,15 @@ class Store:
         """)
         memory.initialize(self.db)
         hub.init(self.db)
+        self._upgrade_entity_review()
         self.device = self.get("device", None)
         if not self.device:
             self.device = str(uuid.uuid4())
             self.set(device=self.device)
+
+    def _upgrade_entity_review(self):
+        from entity_trends import upgrade_index
+        upgrade_index(self.db)
 
     def get(self, key, fallback):
         row = self.db.execute("SELECT v FROM settings WHERE k=?", (key,)).fetchone()
@@ -54,7 +59,8 @@ class Store:
         day = local(start, offset).date().isoformat()
         with self.db:
             self.db.execute("""INSERT INTO activity_intervals VALUES(?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET end=excluded.end""",
+                ON CONFLICT(id) DO UPDATE SET end=excluded.end
+                WHERE activity_intervals.end IS NOT excluded.end""",
                 (key, day, app, start, end, offset))
 
     def rows(self, day):

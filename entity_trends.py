@@ -13,6 +13,7 @@ import memory_tasks
 import entities
 
 TABLE = 'entity_review_v21'
+LOCAL_UPDATE = 'entity_review_v21_activity_intervals_revision'
 LIMIT = 50000
 PAGE = 100
 UTC = timezone.utc
@@ -71,7 +72,12 @@ def _event(db, rec):
     event,_ = review.source_row(db,rec.kind,rec.uid)
     if event is None:
         raise ValueError('来源已删除。')
-    return Ref(rec.kind,rec.uid,rec.day,kb.revision(rec),event.start.astimezone(UTC),event.end.astimezone(UTC),rec.title[:80])
+    # The stored relationship follows the local interval identity, not its
+    # growing duration. A Ref still carries the exact current UTC endpoints,
+    # so stale UI snapshots cannot be used as fresh review input.
+    version = (hashlib.sha256(b'entity-review-v21/local\0' + event.revision + rec.day.encode()).digest()
+               if rec.kind=='local' else kb.revision(rec))
+    return Ref(rec.kind,rec.uid,rec.day,version,event.start.astimezone(UTC),event.end.astimezone(UTC),rec.title[:80])
 
 
 def _inside(ref, scope):
@@ -154,11 +160,48 @@ def exists(db):
     return db.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',('table',TABLE)).fetchone() is not None
 
 
+def _install_local_update(db):
+    # Continue only the same interval, as Tracker does. DELETE and INSERT
+    # (including SQLite REPLACE), tag updates, and other sources stay strict.
+    db.execute(f'''CREATE TRIGGER {LOCAL_UPDATE} AFTER UPDATE ON activity_intervals
+        WHEN NEW.id IS NOT OLD.id OR NEW.day IS NOT OLD.day OR NEW.app IS NOT OLD.app
+          OR NEW.start IS NOT OLD.start OR NEW.offset IS NOT OLD.offset OR NEW.end < OLD.end
+        BEGIN DELETE FROM {TABLE} WHERE source='local' AND device='' AND uid=OLD.id; END''')
+
+
+def upgrade_index(db):
+    # Upgrade an existing 2.1 index before any collection or pruning.
+    if not exists(db) or db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", (LOCAL_UPDATE,)
+    ).fetchone():
+        return
+    with entities.atomic(db):
+        for (uid,) in db.execute(f"SELECT DISTINCT uid FROM {TABLE} WHERE source='local' AND device=''").fetchall():
+            day = db.execute('SELECT day FROM activity_intervals WHERE id=?', (uid,)).fetchone()
+            rec = next(kb.records(db, 'local', (day[0], day[0]), (uid,)), None) if day else None
+            if rec is not None:
+                # Do not reattach a relation already stale at upgrade time.
+                old = kb.revision(rec)
+                db.execute(f"DELETE FROM {TABLE} WHERE source='local' AND device='' AND uid=? AND revision<>?", (uid, old))
+                db.execute(f"UPDATE {TABLE} SET revision=? WHERE source='local' AND device='' AND uid=?",
+                           (_event(db,rec).revision, uid))
+            else:
+                db.execute(f"DELETE FROM {TABLE} WHERE source='local' AND device='' AND uid=?", (uid,))
+        db.execute(f"UPDATE {TABLE} SET alias='' WHERE entity_id='' AND alias<>''")
+        db.execute("DROP TRIGGER IF EXISTS entity_review_v21_activity_intervals_UPDATE")
+        _install_local_update(db)
+
+
 def _init(db):
-    if exists(db):return
+    if exists(db):
+        upgrade_index(db)
+        return
     db.execute('''CREATE TABLE entity_review_v21(id TEXT PRIMARY KEY, source TEXT NOT NULL,device TEXT NOT NULL,uid TEXT NOT NULL,revision BLOB NOT NULL,kind TEXT NOT NULL,alias TEXT NOT NULL,marker TEXT NOT NULL,entity_id TEXT NOT NULL,name TEXT NOT NULL, UNIQUE(source,device,uid,kind,marker))''')
     for table,source in (("notes","'notes'"),("activity_intervals","'local'"),("tags","'local'"),("archive","'archive'"),("hub_events","{row}.kind")):
         for action in ('DELETE','UPDATE','INSERT'):
+            if table=='activity_intervals' and action=='UPDATE':
+                _install_local_update(db)
+                continue
             row='NEW' if action=='INSERT' else 'OLD'
             device=row+'.device' if table=='archive' else "''"
             key=row+('.uid' if table=='hub_events' else '.id')
@@ -238,7 +281,7 @@ def decide(store,scope,candidate,name=None,entity_id=None):
     node=(entity_id or uuid.uuid4().hex) if name is not None else ''
     def op(db):
         read(db,scope,candidate.ref)
-        db.execute(f'INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?,?,?,?)',(uuid.uuid4().hex,*_key(candidate.ref),candidate.ref.revision,candidate.kind,candidate.alias,candidate.marker,node,name or ''))
+        db.execute(f'INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?,?,?,?)',(uuid.uuid4().hex,*_key(candidate.ref),candidate.ref.revision,candidate.kind,candidate.alias if node else '',candidate.marker,node,name or ''))
         return node
     return _change(store,op)
 

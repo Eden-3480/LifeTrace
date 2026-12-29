@@ -51,6 +51,164 @@ class Relationships(unittest.TestCase):
             with self.assertRaises(OSError):t.decide(self.store,self.scope,c,'故障')
         self.assertFalse(t.exists(self.db))
 
+
+class ActiveProject(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(':memory:')
+        self.addCleanup(self.store.db.close)
+        self.db = self.store.db
+        self.day = date(2026, 1, 1)
+        self.zone = timezone(timedelta(hours=8))
+        self.start = int(datetime(2026, 1, 1, 9, tzinfo=self.zone).timestamp())
+        self.scope = t.Scope(self.day, self.day, frozenset({'local'}), self.zone)
+
+    def confirm(self):
+        ref, = t.refs(self.db, self.scope)
+        node = t.decide(self.store, self.scope, t.manual(self.db, self.scope, ref, '项目', '验收'), '验收')
+        self.assertEqual(t.edges(self.db, self.scope)[0].entity_id, node)
+        return ref, node
+
+    def save(self):
+        self.store.save('qa', 'app.exe', self.start, self.start + 2, 480)
+
+    def test_identical_write_preserves_project(self):
+        self.save()
+        _, node = self.confirm()
+        self.save()
+        edges = t.edges(self.db, self.scope)
+        self.assertEqual([edge.entity_id for edge in edges], [node])
+        self.assertEqual(t.trends(self.db, self.scope, node)[0][-1], 2)
+
+    def test_tracker_extension_preserves_project_and_rechecks_snapshot(self):
+        from activity import Tracker
+        tracker = Tracker(self.store)
+        tracker.allowed = {'app.exe'}
+        for offset in (0, 2):
+            tracker.sample(self.start + offset, offset, 480, 'app.exe')
+        before, node = self.confirm()
+        tracker.sample(self.start + 4, 4, 480, 'app.exe')
+        edges = t.edges(self.db, self.scope)
+        self.assertEqual([edge.entity_id for edge in edges], [node])
+        edge = edges[0]
+        self.assertEqual(edge.ref.end, before.end + timedelta(seconds=2))
+        self.assertEqual(t.trends(self.db, self.scope, node)[0][-1], 4)
+        # A still-open UI snapshot must be refetched, not used to edit associations.
+        with self.assertRaises(ValueError):
+            t.read(self.db, self.scope, before)
+        denied = t.Scope(self.day, self.day, frozenset({'notes'}), self.zone)
+        self.assertEqual(t.edges(self.db, denied), [])
+        with self.assertRaises(ValueError):
+            t.read(self.db, denied, edge.ref)
+
+    def test_real_changes_and_removal_clear_associations(self):
+        actions = (
+            "UPDATE activity_intervals SET end=end-1",
+            "UPDATE activity_intervals SET start=start-1",
+            "UPDATE activity_intervals SET day='2025-12-31'",
+            "UPDATE activity_intervals SET app='other.exe'",
+            "UPDATE activity_intervals SET offset=0",
+            "UPDATE activity_intervals SET id='other'",
+            "UPDATE tags SET project='改名'",
+            "DELETE FROM activity_intervals",
+            "INSERT OR REPLACE INTO activity_intervals SELECT * FROM activity_intervals",
+        )
+        for sql in actions:
+            with self.subTest(sql=sql):
+                with self.db:
+                    self.db.execute("DELETE FROM activity_intervals")
+                    self.db.execute("DELETE FROM tags")
+                self.save()
+                with self.db:
+                    self.db.execute("INSERT INTO tags VALUES('qa','分类','项目')")
+                self.confirm()
+                with self.db:
+                    self.db.execute(sql)
+                self.assertEqual(self.db.execute(f"SELECT count(*) FROM {t.TABLE}").fetchone()[0], 0)
+        self.store.delete()
+        self.save()
+        self.confirm()
+        self.store.prune(self.day + timedelta(days=31), 30)
+        self.assertEqual(self.db.execute(f"SELECT count(*) FROM {t.TABLE}").fetchone()[0], 0)
+
+    def test_imported_activity_keeps_exact_end_version(self):
+        scope = t.Scope(self.day, self.day, frozenset({'archive'}), self.zone)
+        with self.db:
+            self.db.execute("INSERT INTO archive VALUES(?,?,?,?,?,?,?)",
+                            ('device', 'qa', self.day.isoformat(), 'app.exe', self.start, self.start + 2, 480))
+        ref, = t.refs(self.db, scope)
+        t.decide(self.store, scope, t.manual(self.db, scope, ref, '项目', '验收'), '验收')
+        with self.db:
+            self.db.execute("UPDATE archive SET end=end+2")
+        self.assertEqual(t.edges(self.db, scope), [])
+
+
+class RejectionPrivacy(unittest.TestCase):
+    def test_rejection_stores_marker_not_literal_alias(self):
+        store = Store(':memory:')
+        self.addCleanup(store.db.close)
+        today = date.today()
+        memory.note(store.db, '合成', '@隐私占位', datetime.combine(today, datetime.min.time()) + timedelta(hours=12))
+        scope = t.Scope(today, today, frozenset({'notes'}))
+        ref, = t.refs(store.db, scope)
+        candidate, = t.candidates(store.db, scope, ref)
+        t.decide(store, scope, candidate)
+        self.assertEqual(t.candidates(store.db, scope, ref), [])
+        self.assertEqual(tuple(store.db.execute(f"SELECT alias,name,entity_id,marker FROM {t.TABLE}").fetchone()),
+                         ('', '', '', candidate.marker))
+
+    def test_existing_v21_vault_migrates_before_capture_and_scrubs_rejections(self):
+        from contextlib import closing
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import knowledge as kb
+        from vault import Vault
+        today = date.today()
+        now = datetime.combine(today, datetime.min.time()).replace(hour=12).astimezone()
+        offset = int(now.utcoffset().total_seconds() // 60)
+        ts = int(now.timestamp())
+        scope = t.Scope(today, today, frozenset({'local', 'notes'}))
+        with TemporaryDirectory() as folder:
+            with closing((old := Vault(Path(folder))).db) as db:
+                old.save('qa', 'test.exe', ts, ts+2, offset)
+                memory.note(db, '合成', '@隐私占位 #保留项目', now)
+                local = next(r for r in t.refs(db, scope) if r.kind=='local')
+                note = next(r for r in t.refs(db, scope) if r.kind=='notes')
+                node = t.decide(old, scope, t.manual(db, scope, local, '项目', '继续绑定'), '继续绑定')
+                reject = next(c for c in t.candidates(db, scope, note) if c.kind=='人物')
+                confirm = next(c for c in t.candidates(db, scope, note) if c.kind=='项目')
+                t.decide(old, scope, reject)
+                note_node = t.decide(old, scope, confirm, '保留项目')
+                with db:
+                    db.execute("DROP TRIGGER IF EXISTS entity_review_v21_activity_intervals_revision")
+                    db.execute("DROP TRIGGER IF EXISTS entity_review_v21_activity_intervals_UPDATE")
+                    db.execute(f"""CREATE TRIGGER entity_review_v21_activity_intervals_UPDATE
+                               AFTER UPDATE ON activity_intervals BEGIN DELETE FROM {t.TABLE}
+                               WHERE source='local' AND device='' AND uid=OLD.id; END""")
+                    old_revision = kb.revision(t.read(db, scope, local))
+                    db.execute(f"UPDATE {t.TABLE} SET revision=? WHERE source='local'", (old_revision,))
+                    db.execute(f"UPDATE {t.TABLE} SET alias=? WHERE entity_id=''", (reject.alias,))
+                    db.execute(f"""INSERT INTO {t.TABLE} VALUES
+                               ('orphan','local','','qa',X'01','项目','旧失效','orphan','stale','旧失效')""")
+                old.flush()
+                path = old.path
+            before = path.read_bytes()
+            with patch('vault.atomic_write', side_effect=OSError('合成写盘故障')), self.assertRaises(OSError):
+                with closing(Vault(Path(folder)).db):
+                    pass
+            self.assertEqual(path.read_bytes(), before)
+            with closing((migrated := Vault(Path(folder))).db) as db:
+                self.assertEqual({e.entity_id for e in t.edges(db, scope)}, {node, note_node})
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {t.TABLE}").fetchone()[0], 3)
+                self.assertEqual(db.execute(f"SELECT alias FROM {t.TABLE} WHERE entity_id=''").fetchone()[0], '')
+                self.assertNotIn(reject, t.candidates(db, scope, note))
+                migrated.save('qa', 'test.exe', ts, ts+4, offset)
+                self.assertEqual(t.trends(db, scope, node)[0][-1], 4)
+                migrated.flush()
+            with patch('vault.atomic_write') as write, closing(Vault(Path(folder)).db) as db:
+                self.assertEqual({e.entity_id for e in t.edges(db, scope)}, {node, note_node})
+                write.assert_not_called()
+
+
 class Interface(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
