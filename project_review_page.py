@@ -299,15 +299,17 @@ class ProjectReviewDialog(QDialog):
         try:
             row=self.selected
             self.fresh(row)
-            original=next((x for x in self.result.rows if x.key==("source",*key)),None)
-            if original is None and key[0]=="audio":original=next((x for x in self.result.rows if x.key[0]=="linked" and key in x.support),None)
+            if row.segment_origin is not None:
+                original=next((x for x in self.result.rows if x.key[0]=="linked" and x.segment_origin==row.segment_origin),None)
+            else:original=next((x for x in self.result.rows if x.key==("source",*key)),None)
             if original is None:
                 raise ValueError("原件不在当前项目授权内。")
             self.fresh(original)
             if key[0]=="audio":
                 from segment_page import open_scoped
                 lo,hi=self.scope.bounds()
-                if row.category=="segment" or row.key[0]=="suggestion" and row.source=="audio":
+                if row.segment_origin is not None:lo,hi=original.start,original.end
+                elif row.category=="segment" or row.key[0]=="suggestion" and row.source=="audio":
                     lo,hi=row.start,row.end
                 elif original.key[0]=="linked":lo,hi=original.start,original.end
                 if lo>=hi:

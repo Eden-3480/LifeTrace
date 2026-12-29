@@ -172,3 +172,39 @@ def scoped(db,scope,project_id=None):
         a=src.start+timedelta(milliseconds=ref.start_ms);b=src.start+timedelta(milliseconds=ref.end_ms)
         if a<hi and b>lo and _valid(db,ref):out.append((tuple(row),src,a,b,names[row[-1]]))
     return tuple(out)
+
+
+def current_origin(db,row):
+    """An exact native confirmed relation, never a portable or logical fallback."""
+    row=validate_row(row)
+    if not _exists(db):return None
+    current=db.execute(f"SELECT * FROM {TABLE} WHERE id=?",(row[0],)).fetchone()
+    if current is None or tuple(current)!=row or row[-1] not in _names(db) or not _valid(db,_ref(row)):
+        return None
+    return row
+
+
+def read_origin(db,row,lo=None,hi=None):
+    row=current_origin(db,row)
+    if row is None:return None
+    src=audio.source(db,(row[1],))
+    a=src.start+timedelta(milliseconds=row[4]);b=src.start+timedelta(milliseconds=row[5])
+    if lo is not None and (a<lo or b>hi):return None
+    return audio.read(db,_ref(row),a,b,audio_allowed=True,text_allowed=True)
+
+
+def native_origin(db,origin):
+    """Archive-only verified native mapping of exact relation ID and approved cue."""
+    origin=validate_row(origin)
+    native=_native_row(db,origin)
+    return current_origin(db,native) if native is not None else None
+
+
+def portable_origin(db,origin):
+    current=native_origin(db,origin)
+    if current is None:return None
+    src=audio.source(db,(current[1],))
+    doc=audio.get(db,src)
+    checked=tuple(c for c in doc.segments if c.checked)
+    portable=audio._hash(audio._encoded(src,checked))
+    return (*current[:3],portable,*current[4:])

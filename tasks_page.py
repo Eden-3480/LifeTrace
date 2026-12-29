@@ -147,6 +147,7 @@ class Editor(QDialog):
         self.kind=kind
         self.picker=None
         self.value=None
+        self.segment_origin=task.draft.segment_origin if task else None
         self.refs=list(task.draft.refs if task else ())
         self.setWindowTitle(("修订" if task else "新建")+tasks.KINDS[kind])
         self.resize(600,440)
@@ -171,7 +172,9 @@ class Editor(QDialog):
         self.sources=QListWidget()
         self.sources.setMaximumHeight(90)
         root.addWidget(self.sources)
-        root.addLayout(line(button("选择来源…",self.add_source),button("移除选中来源",self.remove_source),None))
+        add=button("选择来源…",self.add_source);remove=button("移除选中来源",self.remove_source)
+        add.setEnabled(self.segment_origin is None);remove.setEnabled(self.segment_origin is None)
+        root.addLayout(line(add,remove,None))
         self.notice=label("只有确认后才保存；允许无来源的手工记录，不由系统猜测。")
         root.addWidget(self.notice)
         root.addLayout(line(None,button("取消",self.reject),button("继续核对",self.ready)))
@@ -180,10 +183,14 @@ class Editor(QDialog):
     def render_sources(self):
         self.sources.clear()
         for ref in self.refs:
+            if self.segment_origin is not None:
+                self.sources.addItem("录音 · 已确认片段项目来源（不可改绑）")
+                continue
             resolved=tasks.resolve(self.db,ref)
             self.sources.addItem(f"{review.LABELS[ref.kind]} · {resolved.item.title if resolved.item else resolved.status}")
 
     def add_source(self):
+        if self.segment_origin is not None:return
         if len(self.refs)>=tasks.MAX_REFS:
             self.notice.setText("最多 12 项来源。")
             return
@@ -197,6 +204,7 @@ class Editor(QDialog):
             self.render_sources()
 
     def remove_source(self):
+        if self.segment_origin is not None:return
         i=self.sources.currentRow()
         if 0<=i<len(self.refs):
             self.refs.pop(i)
@@ -397,7 +405,7 @@ class TasksPage(QWidget):
                 "superseded" if task.state=="active" else "active")
         self.state_change.setText({"done":"完成待办","open":"重新打开","superseded":"标记决定被取代","active":"恢复现行决定"}[target])
         for ref in task.draft.refs:
-            self.sources.addItem(self.source_label(ref))
+            self.sources.addItem(self.source_label(ref,task.draft))
         try:
             self.history_items=tasks.history(self.db(),task.uid)
         except ValueError as err:
@@ -408,12 +416,20 @@ class TasksPage(QWidget):
         for h in self.history_items:
             self.versions.addItem(f"v{h.sequence} · {h.action} · {h.stamp[:19].replace('T',' ')}")
 
-    def source_label(self,ref):
+    def source_label(self,ref,draft=None):
+        if draft is not None and draft.segment_origin is not None:
+            from project_relations import current_origin
+            valid=not draft.segment_blocked and not ref.blocked and current_origin(self.db(),draft.segment_origin) is not None and tasks.resolve(self.db(),ref).item is not None
+            return "录音 · 已确认片段项目来源" if valid else "录音 · 片段项目来源已失效"
         value=tasks.resolve(self.db(),ref)
         title=value.item.title if value.item else value.status
         return f"{review.LABELS[ref.kind]} · {title}"
 
-    def read_source(self,ref):
+    def read_source(self,ref,draft=None):
+        if draft is not None and draft.segment_origin is not None:
+            from project_relations import read_origin
+            clip=None if ref.blocked or draft.segment_blocked or tasks.resolve(self.db(),ref).item is None else read_origin(self.db(),draft.segment_origin)
+            return "片段项目来源已失效；本机任务快照仍保留。" if clip is None else f"已核对片段\n{clip.start.isoformat()} — {clip.end.isoformat()}\n\n{clip.text or ''}"
         value=tasks.resolve(self.db(),ref)
         if not value.item:
             return value.status
@@ -426,7 +442,7 @@ class TasksPage(QWidget):
             if current!=self.current:
                 self.open_current(self.results.currentRow())
                 return
-            self.original.setPlainText(self.read_source(current.task.draft.refs[i]))
+            self.original.setPlainText(self.read_source(current.task.draft.refs[i],current.task.draft))
         else:
             self.original.clear()
 
@@ -446,7 +462,7 @@ class TasksPage(QWidget):
             self.history_sources.clear()
             self.history_sources.addItem("选择此版本的来源" if refs else "此版本没有来源")
             for ref in refs:
-                self.history_sources.addItem(self.source_label(ref))
+                self.history_sources.addItem(self.source_label(ref,h.draft))
         self.history_sources.setEnabled(bool(refs))
 
     def show_history_source(self,index):
@@ -458,7 +474,7 @@ class TasksPage(QWidget):
             self.reload()
             return
         ref=self.history_items[version].draft.refs[index-1]
-        self.history_original.setPlainText(self.read_source(ref))
+        self.history_original.setPlainText(self.read_source(ref,self.history_items[version].draft))
 
     def reload(self):
         if self.current and self.version!=self.db().total_changes:
@@ -487,7 +503,7 @@ class TasksPage(QWidget):
                     for i,ref in enumerate(current.task.draft.refs):
                         item=self.sources.item(i)
                         if item:
-                            item.setText(self.source_label(ref))
+                            item.setText(self.source_label(ref,current.task.draft))
                     source=self.history_sources.currentIndex()
                     self.show_version(self.versions.currentIndex())
                     if source>0:

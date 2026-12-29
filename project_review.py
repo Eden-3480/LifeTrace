@@ -56,6 +56,7 @@ class Row:
     proof: str = ""
     clip: object = None
     support: tuple = ()
+    segment_origin: tuple | None = None
 
     def public(self):
         """Only bounded facts, never source keys, row IDs or revisions."""
@@ -221,7 +222,19 @@ def _reports(db,scope,selected,cache):
             continue
 
 
-def _history(db,scope,selected,cache,period=None):
+def _draft_support(db,scope,project_id,draft,selected,cache,text):
+    if draft.segment_origin is None:
+        # A legacy whole-record origin requires an independently confirmed whole-record edge.
+        return _support(db,scope,draft.refs,selected,cache)
+    origin=draft.segment_origin
+    if (draft.segment_blocked or origin[-1]!=project_id or not text or "audio" not in scope.sources
+            or len(draft.refs)!=1 or draft.refs[0].blocked):return None
+    if links.read_origin(db,origin,*scope.bounds()) is None:return None
+    if review_sources.resolve(db,draft.refs[0]).item is None:return None
+    return (("audio",(origin[1],)),)
+
+
+def _history(db,scope,selected,cache,period=None,*,project_id=None,text=False):
     if not memory_tasks._has(db):
         return
     lo,hi=period or scope.bounds()
@@ -235,6 +248,8 @@ def _history(db,scope,selected,cache,period=None):
         if not view or not view.task:
             continue
         task=view.task
+        if task.draft.segment_origin is not None and not _draft_support(db,scope,project_id,task.draft,selected,cache,text):
+            continue
         try:
             items=tuple(reversed(memory_tasks.history(db,uid)))
             times=tuple(datetime.fromisoformat(x.stamp).astimezone(UTC) for x in items)
@@ -243,20 +258,20 @@ def _history(db,scope,selected,cache,period=None):
         except (ValueError,TypeError,OverflowError):
             # A valid current reference can identify the project, but neither
             # the title nor current state is evidence of a historical state.
-            active=_support(db,scope,task.draft.refs,selected,cache)
-            if active or period and {(r.kind,r.key) for r in task.draft.refs}.intersection(selected):
+            active=_draft_support(db,scope,project_id,task.draft,selected,cache,text)
+            if active or period and task.draft.segment_origin is None and {(r.kind,r.key) for r in task.draft.refs}.intersection(selected):
                 yield Row(("history",uid),"history_unknown","notes",lo,lo,
                           "变更历史缺失或不可核对",details=(("start_state","unknown"),("end_state","unknown")),
-                          proof=_version(task.uid,task.revision,"invalid"),support=active or ())
+                          proof=_version(task.uid,task.revision,"invalid"),support=active or (),segment_origin=task.draft.segment_origin)
             continue
         rows_read+=len(items)
         if rows_read>MAX_HISTORY_ROWS:
             raise ValueError("任务历史超过查询上限，请缩小范围。")
-        supports=tuple(_support(db,scope,x.draft.refs,selected,cache) if t<hi or x is items[-1] else None
+        supports=tuple(_draft_support(db,scope,project_id,x.draft,selected,cache,text) if t<hi or x is items[-1] else None
                        for t,x in zip(times,items))
         known=[i for i,t in enumerate(times) if t<hi and supports[i]]
         if not known:
-            if period and any(t<hi and {(r.kind,r.key) for r in x.draft.refs}.intersection(selected) for t,x in zip(times,items)):
+            if period and task.draft.segment_origin is None and any(t<hi and {(r.kind,r.key) for r in x.draft.refs}.intersection(selected) for t,x in zip(times,items)):
                 yield Row(("history",uid),"history_unknown","notes",lo,lo,"历史来源无法核对",details=(("start_state","unknown"),("end_state","unknown")),proof=_version(items,supports),support=next((v for v in supports if v),()))
             continue
         def state(at):
@@ -280,13 +295,13 @@ def _history(db,scope,selected,cache,period=None):
             summary+=(("reopened",reopened),("final_completed",completed and end_state=="done"),("still_open",task.kind=="task" and end_state=="open"))
         yield Row(("history",uid),task.kind,"notes",max(lo,times[last]),max(lo,times[last]),
                   items[last].draft.title,details=summary,proof=_version(items,times,supports),
-                  support=supports[last])
+                  support=supports[last],segment_origin=items[last].draft.segment_origin)
         for i in interval:
             x=items[i]
             detail=(("state",x.state),("action",x.action),("historical_version",x.sequence))
             yield Row(("change",uid,x.sequence),"change","notes",times[i],times[i],x.draft.title,
                       x.draft.detail[:300],details=detail,support=supports[i],
-                      proof=_version(x,times[i],supports[i]))
+                      proof=_version(x,times[i],supports[i]),segment_origin=x.draft.segment_origin)
 
 
 def _originals(db,scope,selected,text):
@@ -329,11 +344,11 @@ def _suggestions(rows,confirmed):
             if not phrase or len(phrase)>160:
                 continue
             decision=any(x in phrase for x in ("决定","决策","方案"))
-            if (decision or ACTION.search(phrase)) and (row.support,phrase) not in confirmed:
+            if (decision or ACTION.search(phrase)) and (row.support,row.segment_origin,phrase) not in confirmed:
                 yield Row(("suggestion",row.key,i),"suggestion",row.source,row.start,row.end,
                           "待确认决定" if decision else "待办候选",phrase,
                           details=(("state","unverified"),),support=row.support,
-                          proof=_version(row.proof,phrase))
+                          proof=_version(row.proof,phrase),segment_origin=row.segment_origin)
 
 
 def build(db,scope,project_id,*,history=False,text=False):
@@ -385,29 +400,37 @@ def build(db,scope,project_id,*,history=False,text=False):
             excerpt=(clip.text or "")[:300] if clip else ""
             if key in link_only:metric_refs.append(trend.Ref("audio",src.key,original.day,original.revision,a,b,""))
             rows=[r for r in rows if not (r.category=="segment" and r.support==(key,) and r.start==max(a,lo) and r.end==min(b,hi))]
-            add((Row(("linked",*key,row[0]),"segment","audio",max(a,lo),min(b,hi),"已关联校对片段" if excerpt else "已关联片段时间",excerpt,clipped or not bool(excerpt),proof=_version(row,clip),clip=clip.ref if clip else None,support=(key,)),))
+            add((Row(("linked",*key,row[0]),"segment","audio",max(a,lo),min(b,hi),"已关联校对片段" if excerpt else "已关联片段时间",excerpt,clipped or not bool(excerpt),proof=_version(row,clip),clip=clip.ref if clip else None,support=(key,),segment_origin=row),))
     # Exact link identity remains in the result proof even if a legacy whole-record relation also exists.
     relation_version=_version(tuple(r for r,*_ in linked))
     add(_events(db,scope,selected,cache))
     add(_reports(db,scope,selected,cache))
     if history and "notes" in scope.sources:
-        add(_history(db,scope,selected,cache))
+        add(_history(db,scope,selected,cache,project_id=project_id,text=text))
         history_status="unknown" if any(r.category=="history_unknown" or
                     any(k in ("start_state","end_state") and v=="unknown" for k,v in r.details)
                     for r in rows) else "verified" if any(r.category in ("task","decision") for r in rows) else "no_evidence"
     else:
         history_status="not_granted"
-    confirmed={(r.support,r.excerpt) for r in rows if r.category=="change" and r.excerpt}
+    confirmed={(r.support,r.segment_origin,r.excerpt) for r in rows if r.category=="change" and r.excerpt}
     add(_suggestions(tuple(rows),confirmed))
     rows.sort(key=lambda r:(r.start,r.end,r.category,repr(r.key)))
     if linked:
-        rows=[Row(r.key,r.category,r.source,r.start,r.end,r.title,r.excerpt,r.clipped,r.details,_version(r.proof,relation_version),r.clip,r.support) for r in rows]
+        rows=[Row(r.key,r.category,r.source,r.start,r.end,r.title,r.excerpt,r.clipped,r.details,_version(r.proof,relation_version),r.clip,r.support,r.segment_origin) for r in rows]
     days={}
     for i in range((scope.last-scope.first).days+1):
         d=scope.first+timedelta(days=i)
         days[d.isoformat()]=_metrics(metric_refs,*scope.boundaries(d))
     return Result(scope,project_id,label,tuple(rows),_metrics(metric_refs,lo,hi),days,
                   len(selected)+len(link_only),history_status)
+
+
+def source_rows(rows,hit):
+    """Bound task/history/candidate citations may only return their exact cue."""
+    if hit.segment_origin is not None:
+        return tuple(r for r in rows if r.key!=hit.key and r.key[0]=="linked" and r.segment_origin==hit.segment_origin)
+    wanted=set(hit.support)
+    return tuple(r for r in rows if r.key!=hit.key and r.category=="evidence" and wanted.intersection(r.support))
 
 
 def recheck(db,scope,project_id,row,*,history=False,text=False,with_sources=False):
@@ -421,8 +444,7 @@ def recheck(db,scope,project_id,row,*,history=False,text=False,with_sources=Fals
         if clip is None or clip.start!=current.start or clip.end!=current.end or (clip.text or "")[:300]!=current.excerpt:
             raise ValueError("录音片段版本或授权已变化，请重新查询。")
     if with_sources:
-        wanted=set(current.support)
-        originals=tuple(r for r in result.rows if r.key!=current.key and (r.category=="evidence" or r.key[0]=="linked") and wanted.intersection(r.support))
+        originals=source_rows(result.rows,current)
         return current,originals
     return current
 
@@ -440,7 +462,7 @@ def task_version(db,scope,project_id,row,*,history=False,text=False):
     change=next((x for x in memory_tasks.history(db,uid) if x.sequence==sequence),None)
     selected={(e.ref.kind,e.ref.key):e.ref for e in trend.project_edges(db,scope,project_id)}
     if (change is None or datetime.fromisoformat(change.stamp).astimezone(UTC)>=scope.bounds()[1]
-            or not _support(db,scope,change.draft.refs,selected,{})):
+            or not _draft_support(db,scope,project_id,change.draft,selected,{},text)):
         raise ValueError("旧版本或原件已失效，请重新生成。")
     return change
 
@@ -502,9 +524,6 @@ def compare(db,scope,project_id,*,history=False,text=False):
         raise ValueError("请选择周一开始的两个完整连续周（14天）。")
     base=build(db,scope,project_id,history=history,text=text)
     selected={(e.ref.kind,e.ref.key):e.ref for e in trend.project_edges(db,scope,project_id)}
-    for row,src,a,b,name in links.scoped(db,scope,project_id):
-        ref=trend.exact_ref(db,scope,"audio",src.key)
-        if ref and text: selected.setdefault(("audio",src.key),ref)
     weeks=[]; rows=[r for r in base.rows if r.category not in {"task","decision","change","history_unknown"}]
     for week in range(2):
         first=scope.first+timedelta(days=7*week);last=first+timedelta(days=6)
@@ -512,7 +531,7 @@ def compare(db,scope,project_id,*,history=False,text=False):
         totals={k:sum(base.days[(first+timedelta(days=i)).isoformat()][k] for i in range(7)) for k in STAT_NAMES}
         found=_evidence_present(base.rows,lo,hi)
         metric_status=_metric_status(scope.sources,found)
-        hrows=list(_history(db,scope,selected,{},(lo,hi))) if history and "notes" in scope.sources else []
+        hrows=list(_history(db,scope,selected,{},(lo,hi),project_id=project_id,text=text)) if history and "notes" in scope.sources else []
         if len(rows)+len(hrows)>MAX_ROWS:raise ValueError("双周历史超过查询上限。")
         unknown=not history or "notes" not in scope.sources or any(r.category=="history_unknown" or any(k in {"start_state","end_state"} and v=="unknown" for k,v in r.details) for r in hrows)
         if not hrows: unknown=True
@@ -526,7 +545,7 @@ def compare(db,scope,project_id,*,history=False,text=False):
         weeks.append(dict(first=first.isoformat(),last=last.isoformat(),evidence="verified" if found else "no_evidence",history=state,
                           totals=_masked_metrics(totals,metric_status),metric_status=metric_status,counts=counts if not unknown else {k:None for k in counts}))
         for r in hrows:
-            rows.append(Row(("week",week,*r.key),r.category,r.source,r.start,r.end,r.title,r.excerpt,r.clipped,r.details+(("week",week+1),),_version(r.proof,week),r.clip,r.support))
+            rows.append(Row(("week",week,*r.key),r.category,r.source,r.start,r.end,r.title,r.excerpt,r.clipped,r.details+(("week",week+1),),_version(r.proof,week),r.clip,r.support,r.segment_origin))
     return Comparison(base,tuple(weeks),tuple(rows))
 
 
@@ -536,7 +555,7 @@ def comparison_recheck(db,scope,project_id,row,*,history=False,text=False,expect
     hit=next((r for r in result.rows if r.key==row.key and r.proof==row.proof),None)
     if hit is None:raise ValueError("双周引用已失效。")
     if with_sources:
-        originals=tuple(r for r in result.base.rows if r.key!=hit.key and (r.category=="evidence" or r.key[0]=="linked") and set(hit.support).intersection(r.support))
+        originals=source_rows(result.base.rows,hit)
         return hit,originals
     return hit
 
@@ -548,7 +567,8 @@ def comparison_task_version(db,scope,project_id,row,*,history=False,text=False,e
     seq=dict(hit.details).get("historical_version")
     if hit.category not in {"task","decision","change"} or not seq:raise ValueError("没有历史版本。")
     value=next((v for v in memory_tasks.history(db,k[1]) if v.sequence==seq),None)
-    if value is None:raise ValueError("历史版本已失效。")
+    selected={(e.ref.kind,e.ref.key):e.ref for e in trend.project_edges(db,scope,project_id)}
+    if value is None or not _draft_support(db,scope,project_id,value.draft,selected,{},text):raise ValueError("历史版本已失效。")
     return value
 
 
@@ -559,16 +579,18 @@ def confirm_suggestion(store,scope,project_id,row,*,history=False,text=False,com
     if hit.category!="suggestion" or hit.title!="待办候选" or len(hit.support)!=1:
         raise ValueError("请选择可确认的待办候选。")
     key=hit.support[0]
-    source=trend.exact_ref(store.db,scope,*key)
-    if source is None or not trend._full(source,scope):
-        raise ValueError("完整原件不在授权日期；不能保存候选为待办。")
-    if key[0]=="audio" and (not text or not hit.key[1][0]=="linked"):
-        # Generic legacy audio references cannot assert a specific transcript version.
-        raise ValueError("请先校对并明确关联此录音片段，再确认待办。")
+    if key[0]=="audio":
+        origin=hit.segment_origin
+        if not text or origin is None or origin[-1]!=project_id or links.read_origin(store.db,origin,*scope.bounds()) is None:
+            raise ValueError("请先校对并明确关联本项目的录音片段，再确认待办。")
+    else:
+        origin=None
+        source=trend.exact_ref(store.db,scope,*key)
+        if source is None or not trend._full(source,scope):raise ValueError("完整原件不在授权日期；不能保存候选为待办。")
     event,_=review.source_row(store.db,*key)
     if event is None:raise ValueError("原件已失效。")
     ref=review_sources.Reference(key[0],key[1],event.revision.hex(),event.end)
-    return memory_tasks.create_report_task(store,ref,hit.excerpt)
+    return memory_tasks.create_report_task(store,ref,hit.excerpt,segment_origin=origin)
 
 
 def model_report(result):
