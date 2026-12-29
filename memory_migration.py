@@ -112,11 +112,11 @@ def _project_rows(db, *, confirm_only):
         yield (*row[:4],bytes(row[4]).hex(),*row[5:])
 
 
-def _replace_task_refs(row, filter_refs):
+def _replace_task_refs(row, filter_refs, filter_origin=lambda draft:draft):
     uid,item,history=row
     def convert(raw):
         draft=tasks._unpack(raw)
-        return tasks._pack(replace(draft,refs=filter_refs(draft.refs)))
+        return tasks._pack(filter_origin(replace(draft,refs=filter_refs(draft.refs))))
     return uid,[*item[:-1],convert(item[-1])],[[*v[:-1],convert(v[-1])] for v in history]
 
 
@@ -138,33 +138,98 @@ def _blocked(ref, ordinary, retained, final, current=None):
                    or (current is not None and key in current and not valid(current)))
 
 
+def _origin(draft):
+    return getattr(draft,"segment_origin",None)
+
+
+def _portable_origin(db,origin):
+    from project_relations import portable_origin
+    return portable_origin(db,origin)
+
+
+def _canonical_origin(db,origin):
+    return _portable_origin(db,origin) or origin
+
+
+def _block_origin(draft,origin):
+    # The legacy whole-audio reference is structural only. A permanently
+    # blocked exact segment must never leave an independently readable
+    # whole-source reference, even through a generic resolver.
+    return replace(draft,segment_origin=origin,segment_blocked=True,
+                   refs=tuple(replace(ref,blocked=True) for ref in draft.refs))
+
+
+def _project_ids(rows):
+    return {row[8] for key,row in rows.items() if key[0]==PROJECTS and len(row)>8}
+
+
+def _has_origin(rows,origin,projects):
+    """Match the entire authenticated tuple and all its bundled dependencies."""
+    relation_id,uid,source_rev,transcript_rev,_,_,project=origin
+    segment=rows.get((SEGMENTS,uid))
+    return (rows.get((SEGMENT_PROJECTS,relation_id))==tuple(origin) and
+            segment is not None and segment[1:3]==(source_rev,transcript_rev) and
+            ("hub_events",uid) in rows and ("media_links",uid) in rows and
+            project in projects)
+
+
+def dependency_order(key):
+    # Projects/approved cues must be installed before relation and then task
+    # origins. Reports/ordinary source references have no such dependency.
+    return {SEGMENT_PROJECTS:1,TASKS:2}.get(key[0],0)
+
+
 def export(db,ordinary,options,*,freeze):
+    # Precompute the optional, actually selected parent rows. Don't infer
+    # availability from a destination or source DB relationship not in this pack.
+    dependencies={}
+    if "projects" in options:
+        for row in _project_rows(db,confirm_only=True):
+            if _parent(PROJECTS,row) in ordinary and _revision(db,*row[1:4])==row[4]:
+                dependencies[(PROJECTS,row[0])]=row
+    if "segments" in options:
+        from audio_segments import export_rows
+        for row in export_rows(db):
+            dependencies[(SEGMENTS,row[0])]=tuple(row)
+    if "segment_projects" in options:
+        from project_relations import export_rows
+        for row in export_rows(db):
+            dependencies[(SEGMENT_PROJECTS,row[0])]=tuple(row)
+    yield from dependencies.items()
+    # Only dependency/source records are needed; avoid copying the entire
+    # ordinary archive for packs without a task origin.
+    from collections import ChainMap
+    selected=ChainMap(dependencies,ordinary)
+    project_ids=_project_ids(dependencies)
+    portable_cache={}
+    def pack_origin(draft):
+        origin=_origin(draft)
+        if origin is None:
+            return draft
+        if draft.segment_blocked:
+            return _block_origin(draft,origin)
+        if origin not in portable_cache:
+            portable_cache[origin]=_portable_origin(db,origin)
+        portable=portable_cache[origin]
+        if (portable and _has_origin(selected,portable,project_ids)
+                and not any(ref.blocked for ref in draft.refs)):
+            return replace(draft,segment_origin=portable)
+        return _block_origin(draft,portable or origin)
+
     if "tasks" in options:
         for row in _task_rows(db):
             uid=row[0]
             view=tasks.load(db,uid)
             if view and view.task and tasks.history(db,uid):
                 if freeze:
-                    row=_replace_task_refs(row,lambda refs:tuple(_blocked(r,ordinary,ordinary,ordinary) for r in refs))
+                    row=_replace_task_refs(row,lambda refs:tuple(_blocked(r,ordinary,ordinary,ordinary) for r in refs),pack_origin)
                 yield (TASKS,uid),row
-    if "projects" in options:
-        for row in _project_rows(db,confirm_only=True):
-            if _parent(PROJECTS,row) in ordinary and _revision(db,*row[1:4])==row[4]:
-                yield (PROJECTS,row[0]),row
     if "reports" in options:
         for row in _report_rows(db):
             note=ordinary.get(_parent(REPORTS,row))
             if note and note[3].startswith(reports.PREFIX) and reports._hash(note)==row[1]:
                 filter_refs=(lambda refs:tuple(_blocked(r,ordinary,ordinary,ordinary) for r in refs)) if freeze else tuple
                 yield (REPORTS,row[0]),_replace_report_refs(row,filter_refs)
-    if "segments" in options:
-        from audio_segments import export_rows
-        for row in export_rows(db):
-            yield (SEGMENTS,row[0]),row
-    if "segment_projects" in options:
-        from project_relations import export_rows
-        for row in export_rows(db):
-            yield (SEGMENT_PROJECTS,row[0]),row
 
 
 def _validate(table,row,previous):
@@ -213,8 +278,16 @@ def _without_block(refs):
     return tuple(replace(ref,blocked=False) for ref in refs)
 
 
-def _same_task(a,b):
-    return _replace_task_refs(a,_without_block)==_replace_task_refs(b,_without_block)
+def _same_task(db,a,b):
+    cache={}
+    def canonical(draft):
+        origin=_origin(draft)
+        if origin is None:
+            return draft
+        if origin not in cache:
+            cache[origin]=_canonical_origin(db,origin)
+        return replace(draft,segment_origin=cache[origin],segment_blocked=False)
+    return _replace_task_refs(a,_without_block,canonical)==_replace_task_refs(b,_without_block,canonical)
 
 
 def _same_report(a,b):
@@ -225,6 +298,12 @@ def install(db,table,row):
     """Install only into a transaction controlled by the complete restore."""
     if table==TASKS:
         uid,item,history=row
+        draft=tasks._unpack(item[-1])
+        origin=_origin(draft)
+        if origin is not None and not draft.segment_blocked:
+            from project_relations import native_origin
+            if native_origin(db,origin)!=origin or any(ref.blocked for ref in draft.refs):
+                raise ValueError("任务的片段项目来源已变化")
         tasks._ensure(db)
         db.execute("INSERT OR REPLACE INTO memory_task_items VALUES (?,?,?,?,?,?)",item)
         db.execute("DELETE FROM memory_task_history WHERE note_id=?",(uid,))
@@ -269,6 +348,8 @@ def stage(db,current,previous,retained,options,merge):
     output=dict(retained)
     conflicts=expired=unavailable=0
     counts=Counter()
+    archive_projects=_project_ids(previous)
+    restored_projects=None
     with closing(sqlite3.connect(":memory:")) as shadow:
         shadow.row_factory=sqlite3.Row
         shadow.deserialize(db.serialize())
@@ -280,7 +361,7 @@ def stage(db,current,previous,retained,options,merge):
         existing_reports={r[0]:r for r in _report_rows(db)} if "reports" in options else {}
         existing_projects={r[0]:r for r in _project_rows(db,confirm_only=False)} if "projects" in options else {}
         markers={(*r[1:4],r[5],r[7]):r for r in existing_projects.values()}
-        for key,row in sorted(incoming.items(),key=lambda item: item[0][0]==SEGMENT_PROJECTS):
+        for key,row in sorted(incoming.items(),key=lambda item: dependency_order(item[0])):
             table,uid=key
             _validate(table,row,previous)
             parent=_parent(table,row)
@@ -292,23 +373,51 @@ def stage(db,current,previous,retained,options,merge):
                 conflicts+=1
                 continue
             if table==TASKS:
+                if restored_projects is None:
+                    restored_projects=_project_ids(output)
                 old=existing_tasks.get(uid)
-                if old and not _same_task(old,row):
+                if old and not _same_task(db,old,row):
                     conflicts+=1
                     continue
                 # Non-revivable flags are monotone across repeated restores.
                 old_refs=set()
+                old_origins=set()
                 if old:
-                    for draft in (old[1][-1],*(v[-1] for v in old[2])):
-                        old_refs.update(replace(r,blocked=False) for r in tasks._unpack(draft).refs if r.blocked)
+                    for raw in (old[1][-1],*(v[-1] for v in old[2])):
+                        draft=tasks._unpack(raw)
+                        old_refs.update(replace(r,blocked=False) for r in draft.refs if r.blocked)
+                        if _origin(draft) is not None and draft.segment_blocked:
+                            if not old_origins:
+                                old_origins.add(_canonical_origin(db,draft.segment_origin))
                 blocked_refs=set()
+                blocked_origins=set()
+                native_cache={}
+                def restore_origin(draft):
+                    origin=_origin(draft)
+                    if origin is None:
+                        return draft
+                    # The source tuple has to occur verbatim in the authenticated
+                    # archive AND the dependency-checked restore output. A local
+                    # lookalike, even with the same hub UID, is insufficient.
+                    from project_relations import native_origin
+                    if (not draft.segment_blocked and origin not in old_origins
+                            and not any(ref.blocked for ref in draft.refs)
+                            and _has_origin(previous,origin,archive_projects) and _has_origin(output,origin,restored_projects)):
+                        if origin not in native_cache:
+                            native_cache[origin]=native_origin(shadow,origin)
+                        if native_cache[origin] is not None:
+                            return replace(draft,segment_origin=native_cache[origin])
+                    blocked_origins.add(origin)
+                    result=_block_origin(draft,origin)
+                    blocked_refs.update(result.refs)
+                    return result
                 def change(refs):
                     result=tuple(replace(r,blocked=True) if replace(r,blocked=False) in old_refs else
                                  _blocked(r,previous,retained,final,current) for r in refs)
                     blocked_refs.update(r for r in result if r.blocked)
                     return result
-                ready=_replace_task_refs(row,change)
-                unavailable+=len(blocked_refs)
+                ready=_replace_task_refs(row,change,restore_origin)
+                unavailable+=len(blocked_refs)+len(blocked_origins)
             elif table==REPORTS:
                 old=existing_reports.get(uid)
                 if old and not _same_report(old,row):

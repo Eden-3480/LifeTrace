@@ -298,7 +298,7 @@ def merge(db, current, incoming, install=None, *, reset_access=False):
                 evidence.install(db,k[0],row)
                 count+=1
         indexes=((k,row) for k,row in incoming.items() if k[0] in memory_index.TABLES)
-        for k,row in sorted(indexes,key=lambda item: item[0][0]==memory_index.SEGMENT_PROJECTS):
+        for k,row in sorted(indexes,key=lambda item: memory_index.dependency_order(item[0])):
             if current.get(k)!=row:
                 memory_index.install(db,k[0],row)
                 count+=1
