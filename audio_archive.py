@@ -37,12 +37,14 @@ class MissingRecording(ValueError):
     """A required encrypted clip is absent or malformed."""
 
 
-def verify(disk, cipher, salt, rows, ids):
+def verify(disk, cipher, salt, rows, ids, *, guard=None):
     """Authenticate the complete source before writing a single restored file."""
     index = _index(rows, ids)
     if set(index.values()) != {i for i, in disk.execute("SELECT i FROM clips")}:
         raise MissingRecording("missing or extra recording")
     for digest,i in index.items():
+        if guard:
+            guard()
         read(disk,cipher,salt,digest,i)
     return index
 

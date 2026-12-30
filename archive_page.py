@@ -68,11 +68,83 @@ def unseal(cipher, context, blob):
     return json.loads(cipher.decrypt(blob[:12], blob[12:], FORMAT + context))
 
 
-def digest(blocks):
+def digest(blocks, guard=None):
     h = hashlib.sha256()
-    for i, blob in sorted(blocks.items()):
+    for n, (i, blob) in enumerate(sorted(blocks.items())):
+        if guard and n % 256 == 0:
+            guard()
         h.update(i.to_bytes(8) + hashlib.sha256(blob).digest())
     return h.digest()
+
+
+def _header_context(include_audio, include_links, include_refs, memory_options, point_name):
+    header = b"media-header" if include_audio else b"header"
+    if include_links:
+        header += b"-reviewed-links-v1"
+    if include_refs:
+        header += b"-evidence-refs-v1"
+    if memory_options:
+        header += f"-memory-v{memory_index.version(memory_options)}".encode()
+    if point_name:
+        # Authenticate identity, timestamp and declared scope, not just row data.
+        header += b"-point-v1\0" + point_name.encode("ascii")
+    return header
+
+
+def _archive_owner(cipher, proof, header, blocks, memory_options, guard=None):
+    owner = unseal(cipher, header + digest(blocks, guard), proof)
+    archived = memory_index.archived_options(
+        owner, version=memory_index.version(memory_options)) if memory_options else ()
+    return owner, archived
+
+
+def _read_rows(disk, cipher, salt, blocks, include_audio, include_links, include_refs,
+               archived, *, guard=None):
+    accepted = tables(include_audio, include_links, include_refs, memory_options=archived)
+    previous, ids = {}, {}
+    for n, (i, blob) in enumerate(blocks.items()):
+        if guard and n % 256 == 0:
+            guard()
+        table, row = unseal(cipher, b"row" + i.to_bytes(8), blob)
+        k = (table, *row[:accepted[table]])
+        if k in previous:
+            raise ValueError("duplicate archive identity")
+        previous[k], ids[k] = tuple(row), i
+    clips = audio_archive.verify(disk, cipher, salt, previous, ids, guard=guard) if include_audio else {}
+    return previous, ids, clips
+
+
+def _inspect_point(path, password, point_name, *, include_audio, include_links, include_refs,
+                   memory_options, guard):
+    # Independent points are created and closed as standalone files. Do not
+    # create a SQLite journal/WAL sidecar or consult a concurrent writer.
+    guard()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as disk:
+        disk.execute("PRAGMA trusted_schema=OFF")
+        disk.execute("PRAGMA temp_store=MEMORY")
+        disk.execute("PRAGMA query_only=ON")
+        disk.execute("BEGIN")
+        (salt, proof), = disk.execute("SELECT salt,proof FROM header")
+        if len(salt) != 32:
+            raise ValueError("archive changed")
+        key = Scrypt(salt=salt, length=32, n=2**16, r=8, p=2).derive(password.encode())
+        guard()
+        blocks = {}
+        for n, (i, blob) in enumerate(disk.execute("SELECT i,data FROM blocks")):
+            if n % 256 == 0:
+                guard()
+            if i in blocks:
+                raise ValueError("duplicate archive block")
+            blocks[i] = blob
+        header = _header_context(include_audio, include_links, include_refs, memory_options, point_name)
+        cipher = AESGCM(key)
+        _, archived = _archive_owner(cipher, proof, header, blocks, memory_options, guard)
+        if frozenset(archived) != memory_options:
+            raise ValueError("历史备份点分项与已验证内容不一致。")
+        rows, _, _ = _read_rows(disk, cipher, salt, blocks, include_audio, include_links,
+                                 include_refs, archived, guard=guard)
+        guard()
+    return rows
 
 
 def backup(store, directory, password, expected=None, restore=False, records=None, include_audio=False, include_links=False, *, confirmed=None, include_refs=False,memory_options=()):
@@ -139,20 +211,9 @@ def _write(store,path,password,expected,restore,records,include_audio,create,reh
         cipher = AESGCM(key)
         blocks = dict(disk.execute("SELECT i,data FROM blocks"))
         previous, ids, old_clips = {}, {}, {}
-        header = b"media-header" if include_audio else b"header"
-        if include_links:
-            header += b"-reviewed-links-v1"
-        if include_refs:
-            header += b"-evidence-refs-v1"
-        if memory_options:
-            header += f"-memory-v{memory_index.version(memory_options)}".encode()
-        if point_name:
-            # The identity, timestamp and declared scope are authenticated, not
-            # merely inferred from an editable filename.
-            header += b"-point-v1\0"+point_name.encode("ascii")
+        header = _header_context(include_audio, include_links, include_refs, memory_options, point_name)
         if not create:
-            owner = unseal(cipher, header + digest(blocks), proof)
-            archived=memory_index.archived_options(owner,version=memory_index.version(memory_options)) if memory_options else ()
+            owner, archived = _archive_owner(cipher, proof, header, blocks, memory_options)
             if memory_options:
                 if not restore and archived!=memory_options:
                     raise ValueError("归档中已选择不同分项；请选择另一目录以防覆盖。")
@@ -161,15 +222,8 @@ def _write(store,path,password,expected,restore,records,include_audio,create,reh
                 owner=owner["owner"]
             if not restore and owner != store.device:
                 raise PermissionError("other device")
-            accepted=tables(include_audio,include_links,include_refs,memory_options=archived)
-            for i, blob in blocks.items():
-                table, row = unseal(cipher, b"row" + i.to_bytes(8), blob)
-                k = (table, *row[:accepted[table]])
-                if k in previous:
-                    raise ValueError("duplicate archive identity")
-                previous[k], ids[k] = tuple(row), i
-            if include_audio:
-                old_clips=audio_archive.verify(disk,cipher,salt,previous,ids)
+            previous, ids, old_clips = _read_rows(
+                disk, cipher, salt, blocks, include_audio, include_links, include_refs, archived)
         current = snapshot(store.db,include_audio,include_links,include_refs,freeze=not restore,
                            memory_options=memory_options) if records is None or rehearsal else records
         if restore:
@@ -481,7 +535,7 @@ class ArchivePage(QWidget,PointControls):
             self.save()
 
     def busy(self):
-        return self.worker is not None
+        return self.worker is not None or self.point_comparison_busy()
 
     def written(self):
         job,self.worker = self.worker,None
