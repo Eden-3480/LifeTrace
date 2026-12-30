@@ -22,6 +22,7 @@ import time
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+import daily_receipts
 import hub
 import retention
 import sync_diagnostics as diagnostics
@@ -112,6 +113,7 @@ class SyncCore:
         self.expired_checks = {}  # Only the fixed source codes after expiration.
         self.source_receipts = {}  # Current receiving session, separate from device claims.
         self.recording_checks = {}  # Explicit authenticated recording checks, local memory only.
+        self.daily = daily_receipts.Daily()
         self.recording_generation = self.media.generation
 
     def issue(self, watch=False):
@@ -206,6 +208,7 @@ class SyncCore:
         self.expired_checks.clear()
         self.source_receipts.clear()
         self.recording_checks.clear()
+        self.daily.clear()
         self.version += 1
 
     def source_status(self, key):
@@ -229,6 +232,21 @@ class SyncCore:
             return ()
         return tuple(dict(row) for _,row in self.recording_checks.get(key, {}).values())
 
+    def daily_status(self, key):
+        """Latest authorized day/source summaries, never inferred from raw record totals."""
+        if key not in self.devices or self.devices[key].get("watch"):
+            return ()
+        return self.daily.status(key)
+
+    def _day_check(self, device, data):
+        before = self.daily.version
+        host_today = date.today()
+        cutoffs = retention.cutoffs(retention.limits(self.store), host_today)
+        answer = self.daily.check(self.store.db, device, data, cutoffs, host_today)
+        if self.daily.version != before:
+            self.version += 1
+        return answer
+
     def _recording_check(self, device, data, answer):
         key = device["device"]
         self.expire_checks(key)
@@ -247,6 +265,10 @@ class SyncCore:
         self.version += 1
 
     def expire_checks(self, key=None):
+        before = self.daily.version
+        self.daily.expire(key)
+        if self.daily.version != before:
+            self.version += 1
         if self.recording_generation != self.media.generation:
             self.clear_recording_checks()
         now = time.monotonic()
@@ -284,6 +306,7 @@ class SyncCore:
         self.expired_checks.pop(device,None)
         self.source_receipts.pop(device,None)
         self.recording_checks.pop(device,None)
+        self.daily.clear(device)
         with self.store.db as db:
             db.execute("DELETE FROM sync_receipts WHERE owner=?", (entry["owner"],))
         self.save()
@@ -464,10 +487,14 @@ class SyncCore:
             return self._self_check(d, data)
         if d.get("watch") and route not in ("devices/unpair", "sync/status", "sync/clock"):
             return error(403, "recordings_only")
+        if method == "POST" and path == daily_receipts.ROUTE:
+            return self._day_check(d, data)
         if method == "GET" and route == "sync/status":
             result = {k: d[k] for k in ("device", "name", "last", "inserted", "duplicates", "expired")}
             result.update(media_enabled=self.media.enabled, retention_days=self.store.get("days", 30),
                           server_time=int(time.time()), clock_probe=1, self_check=1, media_receipt=1)
+            if not d.get("watch"):
+                result["day_check"] = 1
             # Optional fields are understood by Alpha2 clients only.
             result.update(last_data=d.get("last_data", ""), last_media=d.get("last_media", ""))
             return 200, result
@@ -533,7 +560,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(lengths) != 1 or not re.fullmatch("[0-9]{1,10}", lengths[0]):
                 return error(400, "invalid_length")
             n = int(lengths[0])
-            if n > (4096 if self.path in (diagnostics.CHECK_ROUTE, diagnostics.RECEIPT_ROUTE) else MAX_BYTES):
+            limit = (4096 if self.path in (diagnostics.CHECK_ROUTE, diagnostics.RECEIPT_ROUTE) else
+                     daily_receipts.MAX_BYTES if self.path == daily_receipts.ROUTE else MAX_BYTES)
+            if n > limit:
                 return error(413, "batch_too_large")
             try:
                 data = json.loads(self.rfile.read(n).decode("utf-8"))

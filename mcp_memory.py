@@ -105,7 +105,7 @@ def metrics(items,lo,hi):
 
 class Session:
     def __init__(self,db,first,last,sources,*,zone=None,unlocked=lambda:False,
-                 project=None,history=False,text=False,comparison=False):
+                 project=None,history=False,text=False,comparison=False,open_items=False,open_items_body=False):
         self.db=db
         self.first,self.last=range_days(first,last)
         self.sources=kinds(sources)
@@ -120,6 +120,11 @@ class Session:
             raise Denied("COMPARISON_NOT_GRANTED")
         self.history=history is True and "notes" in self.sources
         self.text=text is True and "audio" in self.sources
+        self.open_items=open_items is True
+        self.open_items_body=open_items_body is True
+        if ((self.open_items and not (project is not None and self.comparison and self.history))
+                or (self.open_items_body and not self.open_items)):
+            raise Denied("OPEN_ITEMS_NOT_GRANTED")
         if project is not None:
             import entity_trends
             import project_review
@@ -237,6 +242,100 @@ class Session:
         result["source_refs_truncated"]=len(originals)>12
         return result
 
+    def _open_granted(self):
+        return self.open_items and self.comparison and self.history and self.project is not None
+
+    @staticmethod
+    def _open_view(row,body):
+        view=row.public()
+        if not body and row.category=="evidence":
+            # This path has its own body consent; a secondary reference may
+            # not silently fall back to the older generic source adapter.
+            view.update(title="已核对原件",excerpt="")
+        return view
+
+    def _open_items(self,args):
+        if not self._open_granted():
+            raise Denied("OPEN_ITEMS_NOT_GRANTED")
+        if set(args)-{"first","last","sources","limit","cursor","item_ref"}:
+            raise Denied("INVALID_ARGUMENTS")
+        first,last,sources=self.scope(args)
+        if first!=self.first or last!=self.last or "notes" not in sources:
+            raise Denied("OPEN_ITEMS_NOT_GRANTED")
+        limit=args.get("limit",10)
+        cursor=args.get("cursor")
+        item_ref=args.get("item_ref")
+        if type(limit)!=int or not 1<=limit<=20:
+            raise Denied("INVALID_LIMIT")
+        if cursor is not None and (type(cursor)!=str or not 1<=len(cursor)<=128):
+            raise Denied("INVALID_CURSOR")
+        if item_ref is not None and (type(item_ref)!=str or not 1<=len(item_ref)<=128):
+            raise Denied("INVALID_ARGUMENTS")
+        import entity_trends
+        import project_review
+        scope=entity_trends.Scope(first,last,sources,self.zone)
+        text=self.text and "audio" in sources
+        body=self.open_items_body
+        try:
+            result=project_review.open_items(self.db,scope,self.project,history=True,text=text,body=body)
+        except ValueError as exc:
+            if cursor:
+                self.cursors.pop(cursor,None)
+                raise Denied("CURSOR_EXPIRED") from exc
+            raise Denied("PROJECT_NO_EVIDENCE_OR_BUDGET") from exc
+        pool=result.rows;owner_key=None
+        if item_ref is not None:
+            saved=self.refs.get(item_ref)
+            if (not saved or len(saved)!=8 or saved[0]!="open_items"
+                    or saved[1:5]!=(scope,text,body,self.project)
+                    or saved[5].key[0]!="open_item"):
+                raise Denied("REFERENCE_EXPIRED")
+            row,version=saved[5:7]
+            if version!=result.version or not any(r.key==row.key and r.proof==row.proof for r in result.rows):
+                self.refs.clear();self.cursors.clear()
+                raise Denied("STALE_SOURCE")
+            owner_key=row.key
+            pool=result.changes(row)
+        key=("get_project_open_items",scope,text,body,owner_key,limit)
+        offset=0
+        if cursor is not None:
+            prior=self.cursors.pop(cursor,None)
+            if not prior or prior[:2]!=(key,result.version):
+                raise Denied("CURSOR_EXPIRED")
+            offset=prior[2]
+        records=[]
+        for row in pool[offset:offset+limit]:
+            ref=self._ref(("open_items",scope,text,body,self.project,row,result.version,True))
+            records.append(dict(self._open_view(row,body),ref=ref))
+        next_=None
+        if offset+limit<len(pool):
+            next_=secrets.token_urlsafe(24)
+            self.cursors[next_]=(key,result.version,offset+limit)
+            if len(self.cursors)>32:self.cursors.pop(next(iter(self.cursors)))
+        self.check()
+        return dict(project=project_review.public_text(result.label),history=result.history_status,
+                    start_of_current_week=result.midpoint.isoformat(),counts=result.counts,
+                    known_counts=result.known_counts,count=len(pool),records=records,next_cursor=next_)
+
+    def _open_source(self,state):
+        _,scope,text,body,project,row,version,_=state
+        if (not self._open_granted() or project!=self.project or not scope.sources<=self.sources
+                or text!=(self.text and "audio" in scope.sources) or body!=self.open_items_body):
+            raise Denied("OUT_OF_SCOPE")
+        import project_review
+        try:
+            _,hit,originals=project_review.open_item_recheck(
+                self.db,scope,project,row,history=True,text=text,body=body,expected=version)
+        except ValueError as exc:
+            self.refs.clear();self.cursors.clear()
+            raise Denied("STALE_SOURCE") from exc
+        self.check()
+        view=self._open_view(hit,body)
+        view["source_refs"]=[{"source":r.source,"ref":self._ref(("open_items",scope,text,body,project,r,version,True))}
+                              for r in originals[:12]]
+        view["source_refs_truncated"]=len(originals)>12
+        return view
+
     def item_view(self,item,lo,hi):
         # A source crossing the requested range exposes timing only.
         inside=lo<=item.start and item.end<=hi
@@ -258,16 +357,22 @@ class Session:
         if name=="_tool_profile":
             if args:
                 raise Denied("INVALID_ARGUMENTS")
-            return {"project_review":self.project is not None,"project_comparison":self.comparison}
+            profile={"project_review":self.project is not None,"project_comparison":self.comparison}
+            if self._open_granted():profile["project_open_items"]=True
+            return profile
         if name=="get_project_review":
             return self._project_review(args)
         if name=="get_project_comparison":
             return self._project_review(args,True)
+        if name=="get_project_open_items":
+            return self._open_items(args)
         if name=="get_source":
             if set(args)!={"ref"} or not isinstance(args["ref"],str):
                 raise Denied("INVALID_ARGUMENTS")
             state=self.refs.get(args["ref"])
             if not state: raise Denied("REFERENCE_EXPIRED")
+            if len(state)==8 and state[0]=="open_items":
+                return self._open_source(state)
             if len(state)==7 and state[0]=="comparison":
                 return self._comparison_source(state)
             if len(state)==5 and state[0]=="project":

@@ -55,6 +55,41 @@ final class SyncSource {
         else for (var entry : TYPES.entrySet())
             if (entry.getValue().equals(category)) read(out,entry.getKey(),begin,end);
     }
+    /** Reuse the ordinary event identities and collection path; retain only the frozen date. */
+    void collectDay(String category,DailyReceipt.Scope scope,Sink out) throws Exception {
+        requireAccess(category);
+        Instant start=scope.day().atStartOfDay().toInstant(scope.offset());
+        Instant end=start.plusSeconds(86400), now=Instant.now();
+        if (!start.isBefore(now)) throw new Unavailable();
+        Sink select=raw->{
+            requireAccess(category);
+            JSONObject event=new JSONObject(raw);
+            Instant a=OffsetDateTime.parse(event.getString("start")).toInstant();
+            Instant b=OffsetDateTime.parse(event.getString("end")).toInstant();
+            if (!scope.contains(a,b)) return;
+            // Use that same offset for normal v1 upload. Preserve the complete
+            // original instants and IDs even when the interval crosses midnight.
+            event.put("start",DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(a.atOffset(scope.offset())));
+            event.put("end",DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(b.atOffset(scope.offset())));
+            out.add(event.toString());
+        };
+        if ("USAGE".equals(category)) {
+            // Older resumes provide context only. Closures after midnight are
+            // needed to reconstruct the original (not a clipped) event ID.
+            usage(select,start.minus(Duration.ofDays(1)),now);
+        } else {
+            Instant stop=end.isBefore(now)?end:now;
+            // A provider can filter interval records by start. Include bounded
+            // context for wake-up dates and time-series samples, then test
+            // the selected date on each converted record only.
+            Instant begin=(category.equals("SLEEP") || category.equals("HEART_RATE"))
+                ?start.minus(Duration.ofDays(7)):start;
+            for (var entry:TYPES.entrySet())
+                if (entry.getValue().equals(category)) read(select,entry.getKey(),begin,stop);
+        }
+        requireAccess(category);
+    }
+
     private static final class Found extends Exception {}
     String checkRead(String category) throws InterruptedException {
         // Stop at one record: only report known empty vs readable, never export a value.

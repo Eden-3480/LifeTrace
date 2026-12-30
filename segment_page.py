@@ -734,3 +734,211 @@ def close_scoped(host):
     for dialog in tuple(_SCOPED):
         if dialog.host is host:
             dialog.reject()
+
+
+# Mask bins at the sample boundary, not after taking maxima for the whole
+# recording. Even the first and last partially overlapping bins contain only
+# the authorized cue. The original timeline remains absolute milliseconds.
+_SCOPED_WAVE = recording_review.DECODER + r"""
+import array,json
+duration,a,b=map(int,sys.argv[1:])
+if not 0<=a<b<=duration or b*32>len(samples):
+    sys.exit(4)
+pcm=array.array("h")
+pcm.frombytes(samples[a*32:b*32])
+if sys.byteorder!="little":
+    pcm.byteswap()
+peaks=[0]*((duration+99)//100)
+for i in range(a//100,(b+99)//100):
+    l=max(0,i*1600-a*16)
+    r=min(len(pcm),(i+1)*1600-a*16)
+    peaks[i]=max((abs(n) for n in pcm[l:r]),default=0)
+sys.stdout.buffer.write(json.dumps({"peaks":peaks,"active":[]},separators=(",",":")).encode("ascii"))
+"""
+
+
+class ExactCueDialog(QDialog):
+    """Only one checked, authorized recording hit, without segment editing."""
+    def __init__(self,parent,host,scope,hit,allowed):
+        super().__init__(parent)
+        self.host,self.scope,self.hit,self.allowed=host,scope,hit,allowed
+        self.db=host.store.db
+        self.media=_media(host)
+        self.db_revision=self.db.total_changes
+        self.closed=False
+        self.wave_process=None
+        self.setWindowTitle("已校对片段 · 原声定位")
+        self.resize(640,360)
+        layout=QVBoxLayout(self)
+        a,b=hit.ref.start_ms,hit.ref.end_ms
+        self.note=_hint(f"本次精确授权区间：{display(a)} — {display(b)}（{a}–{b} 毫秒）。不读取相邻句。")
+        layout.addWidget(self.note)
+        self.body=QPlainTextEdit()
+        self.body.setReadOnly(True)
+        self.body.setAccessibleName("当前授权片段的校对文字")
+        self.body.setPlainText(hit.text)
+        layout.addWidget(self.body)
+        self.wave=Waveform(hit.source.duration_ms,self)
+        self.wave.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.wave.setAccessibleName("当前授权片段的原件时间轴")
+        self.wave.setToolTip("只显示本次授权区间内的信号，时间仍是原件毫秒。")
+        self.wave.view(a,b-a)
+        self.wave.selected(a,b)
+        layout.addWidget(self.wave)
+        self.audio_ok=QCheckBox("本次允许此区间的原声与波形")
+        self.audio_ok.toggled.connect(self.audio_changed)
+        layout.addWidget(self.audio_ok)
+        self.player=RangePlayback(host,self.media)
+        layout.addWidget(self.player)
+        row=QHBoxLayout()
+        layout.addLayout(row)
+        self.wave_button=_button(row,"加载波形",self.load_wave)
+        self.wave_cancel=_button(row,"取消波形",self.abort_wave)
+        self.play_button=_button(row,"回听当前句",self.play)
+        row.addStretch()
+        _button(row,"关闭",self.reject)
+        self.timeout=QTimer(self)
+        self.timeout.setSingleShot(True)
+        self.timeout.timeout.connect(self.abort_wave)
+        self.poll=QTimer(self)
+        self.poll.timeout.connect(self.guard)
+        self.poll.start(200)
+        self.finished.connect(self.wipe)
+        self.audio_changed()
+
+    def current(self, force=False):
+        from cue_search import still_current
+        try:
+            if (self.closed or not _ok(self.host,self.allowed) or self.host.store.db is not self.db):
+                return False
+            now=self.db.total_changes
+            valid=still_current(self.db,self.media,self.scope,self.hit,
+                                data=force or self.db_revision!=now)
+            if valid:
+                self.db_revision=now
+            return valid
+        except (OSError,ValueError,sqlite3.Error,RuntimeError):
+            return False
+
+    def guard(self):
+        if not self.current():
+            self.reject()
+
+    def permitted(self):
+        return self.audio_ok.isChecked() and self.current()
+
+    def audio_changed(self,*_):
+        if not self.audio_ok.isChecked():
+            self.player.stop()
+            self.abort_wave()
+            self.wave.clear()
+        self.wave_button.setEnabled(self.audio_ok.isChecked() and self.wave_process is None)
+        self.play_button.setEnabled(self.audio_ok.isChecked())
+        self.wave_cancel.setEnabled(self.wave_process is not None)
+
+    def play(self):
+        self.guard()
+        if self.permitted():
+            ref=self.hit.ref
+            self.player.start(self.hit.source,((ref.start_ms,ref.end_ms),),self.permitted)
+
+    def load_wave(self):
+        self.guard()
+        if self.wave_process or not self.permitted():
+            return
+        runtime=recording_review.local_runtime()
+        if not runtime:
+            self.note.setText("本机尚未准备 Python 与 PyAV，仍可查看原件毫秒区间。")
+            return
+        try:
+            raw,_=read_original(self.media,self.hit.source.digest,self.hit.stamp)
+        except (ValueError,OSError):
+            self.reject()
+            return
+        if not self.permitted():
+            return
+        process=self.wave_process=QProcess(self)
+        process.setStandardErrorFile(QProcess.nullDevice())
+        process.finished.connect(lambda code,_:self.wave_done(process,code))
+        process.errorOccurred.connect(lambda error:self.wave_done(process,-1)
+                                      if error==QProcess.FailedToStart else None)
+        self.audio_changed()
+        self.timeout.start(120000)
+        a,b=self.hit.ref.start_ms,self.hit.ref.end_ms
+        process.start(runtime,["-I","-c",_SCOPED_WAVE,str(self.hit.source.duration_ms),str(a),str(b)])
+        if self.wave_process is process:
+            process.write(raw)
+            process.closeWriteChannel()
+
+    def wave_done(self,process,code):
+        if process is not self.wave_process:
+            return
+        raw=bytes(process.readAllStandardOutput())
+        self.abort_wave()
+        if not self.permitted():
+            return
+        try:
+            if code!=0:
+                raise ValueError()
+            peaks,active=recording_review.parse_waveform(raw,self.hit.source.duration_ms)
+            a,b=self.hit.ref.start_ms,self.hit.ref.end_ms
+            if (len(peaks)!=(self.hit.source.duration_ms+99)//100 or active or
+                    any(peaks[:a//100]) or any(peaks[(b+99)//100:])):
+                raise ValueError()
+        except ValueError:
+            self.note.setText("无法读取所选区间的波形，仍可核对原件毫秒。")
+            return
+        self.wave.data(peaks,())
+
+    def abort_wave(self,*_):
+        process,self.wave_process=self.wave_process,None
+        self.timeout.stop()
+        if process:
+            dispose_process(process)
+        self.wave_button.setEnabled(not self.closed and self.audio_ok.isChecked())
+        self.wave_cancel.setEnabled(False)
+
+    def wipe(self,*_):
+        if self.closed:
+            return
+        self.closed=True
+        self.poll.stop()
+        self.player.stop()
+        self.abort_wave()
+        self.wave.clear()
+        self.body.clear()
+        self.note.clear()
+        self.hit=None
+        with QSignalBlocker(self.audio_ok):
+            self.audio_ok.setChecked(False)
+        self.play_button.setEnabled(False)
+
+
+def open_exact(parent, host, scope, ref, allowed, *, relation=None, expected=None):
+    """Shared exact B/C citation viewer. No project or time/title fallback."""
+    from cue_search import locate, still_current
+    if not _ok(host,allowed) or not hasattr(host,"sync_page"):
+        return False
+    db,media=host.store.db,_media(host)
+    def active():
+        return _ok(host,allowed) and host.store.db is db
+    try:
+        hit=locate(db,media,scope,ref,relation=relation,active=active)
+        if expected is not None:
+            if (hit is None or expected.ref!=ref or expected.relation!=relation or
+                    expected.stamp!=hit.stamp or not still_current(db,media,scope,expected,active=active)):
+                return False
+            hit=expected
+    except (ValueError,OSError,sqlite3.Error,RuntimeError):
+        return False
+    if hit is None or not active():
+        return False
+    dialog=ExactCueDialog(parent,host,scope,hit,allowed)
+    _SCOPED.add(dialog)
+    try:
+        dialog.exec()
+        return True
+    finally:
+        _SCOPED.discard(dialog)
+        dialog.wipe()
+        dialog.deleteLater()

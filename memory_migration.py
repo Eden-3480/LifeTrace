@@ -154,8 +154,33 @@ def _portable_origin(db,origin):
     return portable_origin(db,origin)
 
 
+def _retired_portable_origin(db,origin):
+    """Normalize a retired origin for equality/export only, never for access.
+
+    A source with an unchecked cue has a native transcript hash distinct from
+    its reviewed-only portable hash. After revocation the relation resolver
+    must refuse it, but an unchanged exact native version still proves the
+    portable representation. Keep every other origin field unchanged and
+    leave a version we cannot verify untouched (fail-closed conflict).
+    """
+    import audio_segments as audio
+    from project_relations import retired
+    if not retired(db,origin[0]):
+        return origin
+    src=audio.source(db,(origin[1],))
+    if src is None or src.revision!=origin[2]:
+        return origin
+    doc=audio.get(db,src)
+    if doc is None or doc.revision!=origin[3]:
+        return origin
+    checked=tuple(c for c in doc.segments if c.checked)
+    if not any((c.start_ms,c.end_ms)==origin[4:6] for c in checked):
+        return origin
+    return (*origin[:3],audio._hash(audio._encoded(src,checked)),*origin[4:])
+
+
 def _canonical_origin(db,origin):
-    return _portable_origin(db,origin) or origin
+    return _portable_origin(db,origin) or _retired_portable_origin(db,origin)
 
 
 def _block_origin(draft,origin):
@@ -213,19 +238,24 @@ def export(db,ordinary,options,*,freeze):
     selected=ChainMap(dependencies,ordinary)
     project_ids=_project_ids(dependencies)
     portable_cache={}
+    retired_cache={}
+    def blocked_version(origin):
+        if origin not in retired_cache:
+            retired_cache[origin]=_retired_portable_origin(db,origin)
+        return retired_cache[origin]
     def pack_origin(draft):
         origin=_origin(draft)
         if origin is None:
             return draft
         if draft.segment_blocked:
-            return _block_origin(draft,origin)
+            return _block_origin(draft,blocked_version(origin))
         if origin not in portable_cache:
             portable_cache[origin]=_portable_origin(db,origin)
         portable=portable_cache[origin]
         if (portable and _has_origin(selected,portable,project_ids)
                 and not any(ref.blocked for ref in draft.refs)):
             return replace(draft,segment_origin=portable)
-        return _block_origin(draft,portable or origin)
+        return _block_origin(draft,portable or blocked_version(origin))
 
     if "tasks" in options:
         for row in _task_rows(db):

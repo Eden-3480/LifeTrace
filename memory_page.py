@@ -176,7 +176,7 @@ class MemoryPage(QWidget):
         self.current = self.active = self.process = self.tools = self.dialog = None
         self.generation = 0
         self.segment_dialog = None
-        self.review_board = None
+        self.review_board = self.cue_search_board = None
         self.scan = QTimer(self)
         self.scan.timeout.connect(self.tick)
         self.setStyleSheet("""
@@ -229,9 +229,10 @@ class MemoryPage(QWidget):
         self.toggle = button("开启本次自动转写", self.toggle_queue, True)
         self.progress = hint()
         self.review_button = button("待校对列表…",self.open_review_board)
+        self.cue_search_button = button("搜索已校对片段…",self.open_cue_search)
         # Keep the dynamic status on its own wrapping row: a large queue count
         # or wide system font must not push the actual commands off screen.
-        layout.addLayout(row(self.toggle, button("刷新", self.reload), self.review_button, None))
+        layout.addLayout(row(self.toggle, button("刷新", self.reload), self.review_button, self.cue_search_button, None))
         layout.addWidget(self.progress)
         layout.addWidget(hint("仅处理已接收的加密原件，单段最长 30 分钟。草稿只在内存中保留，锁屏、睡眠或退出会清空。"))
         self.files = QListWidget()
@@ -528,6 +529,20 @@ class MemoryPage(QWidget):
         else:
             self.message.setText("暂无已接收录音。在「设备同步」中允许并接收原件后刷新。")
 
+    def open_cue_search(self):
+        if (self.cue_search_board is not None or self.tabs.currentWidget() is not self.audio or
+                not windows.unlocked() or getattr(self.host,"blocked",False)):
+            return
+        from audio_review_page import CueSearchBoard
+        generation=self.generation
+        dialog=self.cue_search_board=CueSearchBoard(
+            self,self.host,lambda:self.generation==generation and self.tabs.currentWidget() is self.audio)
+        try:
+            dialog.exec()
+        finally:
+            self.cue_search_board=None
+            dialog.deleteLater()
+
     def open_review_board(self):
         if self.review_board is not None or not windows.unlocked() or getattr(self.host,"blocked",False):
             return
@@ -716,6 +731,8 @@ class MemoryPage(QWidget):
                 or self.evidence_report.busy())
 
     def stop(self):
+        if self.cue_search_board is not None:
+            self.cue_search_board.reject()
         if self.review_board is not None:
             self.review_board.reject()
         if self.segment_dialog is not None:

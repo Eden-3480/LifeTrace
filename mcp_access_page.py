@@ -55,17 +55,23 @@ class AccessPage(QWidget):
         self.project_history=QCheckBox("允许读取已确认任务历史")
         self.project_comparison=QCheckBox("另行授权完整双周对比")
         self.project_text=QCheckBox("允许读取已校对片段文字")
+        self.project_open_items=QCheckBox("另行授权双周未结事项")
+        self.project_open_body=QCheckBox("另行授权未结事项正文")
         extra=QHBoxLayout()
         extra.addWidget(self.project_history);extra.addWidget(self.project_text)
         layout.addLayout(extra)
         layout.addWidget(self.project_comparison)
+        layout.addWidget(self.project_open_items)
+        layout.addWidget(self.project_open_body)
         self.project_enabled.toggled.connect(self._project_toggled)
         self.project_load.clicked.connect(self.load_projects)
         for control,signal in ((self.project,self.project.currentIndexChanged),
                                (self.project_history,self.project_history.toggled),
                                (self.project_text,self.project_text.toggled),
-                               (self.project_comparison,self.project_comparison.toggled)):
-            signal.connect(lambda *_:self.stop(keep_project=True))
+                               (self.project_comparison,self.project_comparison.toggled),
+                               (self.project_open_items,self.project_open_items.toggled),
+                               (self.project_open_body,self.project_open_body.toggled)):
+            signal.connect(self._scope_toggled)
         self.consent=QCheckBox("我确认以上日期和来源，并信任将接收结果的本机客户端。")
         shell.addWidget(self.consent)
         self.start_button=QPushButton("生成一次性客户端授权")
@@ -99,6 +105,18 @@ class AccessPage(QWidget):
         self.project_history.setEnabled(enabled and self.sources["notes"].isChecked())
         self.project_text.setEnabled(enabled and self.sources["audio"].isChecked())
         self.project_comparison.setEnabled(enabled)
+        detail=(enabled and self.project_history.isEnabled() and self.project_history.isChecked()
+                and self.project_comparison.isChecked())
+        self.project_open_items.setEnabled(detail)
+        self.project_open_body.setEnabled(detail and self.project_open_items.isChecked())
+        from PySide6.QtCore import QSignalBlocker
+        for field in (self.project_open_items,self.project_open_body):
+            if not field.isEnabled():
+                with QSignalBlocker(field):field.setChecked(False)
+
+    def _scope_toggled(self,*_):
+        self.stop(keep_project=True)
+        self._project_controls()
 
     def _project_toggled(self,*_):
         self.stop()
@@ -153,7 +171,9 @@ class AccessPage(QWidget):
                 return
             session=mcp_memory.Session(self.store.db,self.first.text(),self.last.text(),selected,
               unlocked=self.allowed,project=project,history=self.project_history.isChecked(),
-              text=self.project_text.isChecked(),comparison=self.project_comparison.isChecked())
+              text=self.project_text.isChecked(),comparison=self.project_comparison.isChecked(),
+              open_items=self.project_open_items.isEnabled() and self.project_open_items.isChecked(),
+              open_items_body=self.project_open_body.isEnabled() and self.project_open_body.isChecked())
             self.broker=Broker(session)
             self.timer.start(20)
             self.stop_button.setEnabled(True)
@@ -182,9 +202,13 @@ class AccessPage(QWidget):
         self.consent.blockSignals(False)
         if not keep_project:
             from PySide6.QtCore import QSignalBlocker
-            with QSignalBlocker(self.project), QSignalBlocker(self.project_history), QSignalBlocker(self.project_text), QSignalBlocker(self.project_comparison):
+            with (QSignalBlocker(self.project), QSignalBlocker(self.project_history), QSignalBlocker(self.project_text),
+                  QSignalBlocker(self.project_comparison), QSignalBlocker(self.project_open_items),
+                  QSignalBlocker(self.project_open_body)):
                 self.project.clear()
                 self.project_history.setChecked(False)
                 self.project_text.setChecked(False)
                 self.project_comparison.setChecked(False)
+                self.project_open_items.setChecked(False)
+                self.project_open_body.setChecked(False)
             self._project_controls()

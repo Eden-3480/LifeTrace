@@ -23,6 +23,7 @@ class PointControls:
     def point_controls(self,layout):
         self.point_identity=None
         self.point_results={}
+        self.point_compare_dialog=None
         label=QLabel("独立历史备份点")
         label.setObjectName("metric")
         layout.addWidget(label)
@@ -41,6 +42,9 @@ class PointControls:
             btn.clicked.connect(fn)
             row.addWidget(btn)
         layout.addLayout(row)
+        compare=QPushButton("比较两个历史备份点…")
+        compare.clicked.connect(self.point_compare)
+        layout.addWidget(compare)
         self.point_status=QLabel("请选择归档目录。口令核验前可恢复性未知。")
         self.point_status.setTextFormat(Qt.PlainText)
         self.point_status.setWordWrap(True)
@@ -68,6 +72,8 @@ class PointControls:
         self.point_selection_changed()
 
     def point_clear(self):
+        if self.point_compare_dialog is not None:
+            self.point_compare_dialog.reject()
         self.point_results.clear()
         self.points.clear()
         self.point_status.setText("已清除历史备份点核验结果，请重新刷新。")
@@ -148,6 +154,59 @@ class PointControls:
                                       +("\n"+notice if notice else ""))
         except Exception:
             self.point_status.setText("未能创建完整备份点；已有副本不受影响。请检查空间、磁盘和口令。")
+
+    def point_comparison_busy(self):
+        d=self.point_compare_dialog
+        return d is not None and d.worker is not None
+
+    def point_compare(self):
+        from backup_compare_dialog import CompareDialog
+        if self.busy():
+            self.point_status.setText("请等待其它归档操作结束后再比较。")
+            return
+        if not windows.unlocked():
+            self.lock()
+            return
+        self.disarm()
+        old=self.point_compare_dialog
+        if old is not None:
+            old.reject()
+            old.deleteLater()
+        self.point_compare_dialog=CompareDialog(self)
+        self.point_compare_dialog.open()
+
+    def point_select_for_rehearsal(self,directory,p,identity,*,guard=None):
+        from backup_compare import selected_path
+        try:
+            self._point_guard()
+            if guard:
+                guard()
+            selected_path(directory,p,identity)
+            self.secret.setText("")
+            if self.path.text()==directory:
+                self.pin_points()
+            else:
+                self.path.setText(directory)
+            if self.point_identity!=identity:
+                raise OSError("磁盘已变化。")
+            for i in range(self.points.count()):
+                candidate=self.points.itemData(i)
+                if (candidate.name,candidate.stamp)==(p.name,p.stamp):
+                    self.points.setCurrentIndex(i)
+                    break
+            chosen=self.points.currentData()
+            if chosen is None or (chosen.name,chosen.stamp)!=(p.name,p.stamp):
+                raise OSError("历史点已变化。")
+            selected_path(directory,p,identity)
+            if guard:
+                guard()
+        except (OSError,ValueError):
+            self.point_clear()
+            self.point_status.setText("文件或磁盘已变化，请重新明确选择。")
+            return
+        self.point_status.setText("已选定历史点。请重新输入口令并点「隔离演练」。"
+                                  "当前库恢复仍需新预览和明确确认。")
+        self.secret.setFocus()
 
     def _point_rehearse(self,p):
         self._point_access()
