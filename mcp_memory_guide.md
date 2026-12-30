@@ -27,3 +27,13 @@
 ## v2.3：独立授权完整双周对比（可选）
 
 在固定项目授权之上另勾「另行授权完整双周对比」，日期恰为周一至下周周日。只此时公布 `get_project_comparison`：使用 `first,last,sources,limit,cursor`，必须覆盖所授权两周的完整日期，不能从相邻日补取。结果另外包含 `weeks`（两周日期、证据/历史状态、合计、任务/决定计数），未知为 `null`（周、总量、日分别提供 `metric_status` 或 `day_metric_status`：`not_granted` 未授权、`no_evidence` 无证据、`verified` 有据）。仅电脑或手机一端授权时，该端可报告有据数值；完整前台并集和重叠保持未知。`get_source` 重建对比并核验完整结果版本；关系重新确认、原件修改、撤权、锁屏、项目切换或断连后旧比较引用/分页均不可再用。只读、无文件内容或永久键、无模型调用。原项目回顾与默认三工具保持兼容。详见项目回顾指南。
+
+## v2.4：另行授权双周未结事项（可选）
+
+在固定项目、完整双周、笔记来源与已确认任务历史均已授权的前提下，再勾「另行授权双周未结事项」。只有这个新授权才公布 `get_project_open_items`。默认三个工具、项目回顾四个、纯双周五个，均保持原行为。可选「另行授权未结事项正文」允许授权版本的有限正文和非录音引用摘要；不代替录音片段文字授权。工具不能获取音频文件或播放，不写库、不比较或加载未来版本。
+
+输入：`first,last,sources,limit,cursor`，必须是本次授权的同一对完整周，且来源含 notes。首次不传游标；下一页使用本页 `next_cursor`，不能跨权限或混用光标。输出 `project,history,start_of_current_week,counts,known_counts,count,records,next_cursor`。主表每个稳定事项一行，不返回永久 ID；包含切点状态、历史版本和变化类型。未知总数指标为 `null`，`known_counts` 只计已核对的证据子集，不是估算。期末版本不含下一周零点起的状态和标题。
+
+在同一工具传入主表项的 `item_ref`（该行不透明 `ref`），即可逐页查看这项在授权两周内有证据的版本；`count` 为该查询的总行数。用 `get_source` 回查主表行、历史版本或其 `source_refs`，包括精确已校对片段，但不借其他来源放宽正文范围。每次回查重新核对项目、原件、范围与历史版本。旧游标单次使用；权限已撤回、原件改变或引用失效时，不降级到旧的通用搜索模式。明确拒绝用 `OPEN_ITEMS_NOT_GRANTED`、`OUT_OF_SCOPE`、`STALE_SOURCE` 或 `CURSOR_EXPIRED` 等固定代码。
+
+Windows 合成验证：`python -m unittest -v test_project_open_items.Workflow.test_official_sdk_and_revoke`；设置 `LIFETRACE_MCP_TEST_EXE` 为已构建的本轮 `LifeTrace-MCP.exe` 绝对路径时，同一测试覆盖实际打包桥。官方客户端通过命名管道测试发现、分页、两级引用和撤销；不等同于真机物理锁屏或真实宿主验证。

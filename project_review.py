@@ -572,6 +572,341 @@ def comparison_task_version(db,scope,project_id,row,*,history=False,text=False,e
     return value
 
 
+
+# This separate, strictly as-of view does not use the legacy comparison's
+# "current state" fields. Its history reader takes only time metadata outside
+# the grant, never an out-of-range state/title/body from the version table.
+OPEN_COUNTS=("previous_open","end_open","carried_open","new_open",
+             "previous_open_final_completed","completed","reopened","completed_then_reopened",
+             "new","insufficient","decision_changes")
+
+
+@dataclass(frozen=True)
+class OpenItems:
+    scope: trend.Scope
+    project: str
+    label: str
+    rows: tuple
+    versions: tuple
+    originals: tuple
+    counts: dict
+    known_counts: dict
+    history_status: str
+    midpoint: datetime
+
+    @property
+    def version(self):
+        return _version(self.project,self.label,self.counts,self.history_status,
+                        tuple((row.key,row.proof) for row in self.rows))
+
+    def changes(self,row):
+        return next((items for key,items in self.versions if key==row.key),())
+
+
+def _item_support(db,scope,project,draft,selected,cache,text):
+    # An ordinary task must not borrow a different project's evidence from
+    # the same recording or from a mixed set of otherwise granted sources.
+    if draft.segment_origin is None and (not draft.refs or
+            any(r.kind=="audio" or (r.kind,r.key) not in selected for r in draft.refs)):
+        return None
+    return _draft_support(db,scope,project,draft,selected,cache,text)
+
+
+def _item_binding(row):
+    """Recheck the *live* authorization binding without opening its text/state."""
+    version,refs,blocked,origin,is_blocked=row
+    data={"version":version,"title":"范围核验","detail":"","project":"","people":[],
+          "refs":json.loads(refs)}
+    if blocked is not None:
+        data["blocked"]=json.loads(blocked)
+    if version==3:
+        data["segment_origin"]=json.loads(origin)
+        if is_blocked not in ("true","false"):
+            raise ValueError("invalid binding marker")
+        data["segment_blocked"]=is_blocked=="true"
+    return memory_tasks._unpack(json.dumps(data,ensure_ascii=False))
+
+
+def _item_indexes(db,last):
+    # Read no current index title, state, or body. The note fingerprint below
+    # is solely an integrity guard; it never supplies history facts.
+    return db.execute("""
+        SELECT n.id,t.kind,t.revision,t.note_revision,
+            CASE WHEN length(t.payload)<=100000 AND json_valid(t.payload) THEN json_extract(t.payload,'$.version') END,
+            CASE WHEN length(t.payload)<=100000 AND json_valid(t.payload) THEN json_extract(t.payload,'$.refs') END,
+            CASE WHEN length(t.payload)<=100000 AND json_valid(t.payload) THEN json_extract(t.payload,'$.blocked') END,
+            CASE WHEN length(t.payload)<=100000 AND json_valid(t.payload) THEN json_extract(t.payload,'$.segment_origin') END,
+            CASE WHEN length(t.payload)<=100000 AND json_valid(t.payload) THEN json_type(t.payload,'$.segment_blocked') END
+        FROM memory_task_items t JOIN notes n ON n.id=t.note_id
+        WHERE n.day<=? AND substr(n.title,1,?)=?
+        ORDER BY n.day,n.stamp,n.id LIMIT ?""",
+        (last.isoformat(),len(memory_tasks.PREFIX),memory_tasks.PREFIX,MAX_ORIGINALS+1))
+
+
+def _unknown_item(uid,lo,base_proof):
+    row=Row(("open_item",uid),"open_item_unknown","notes",lo,lo,"历史不足，无法核对当时状态",
+            details=(("status","insufficient"),("start_state","unknown"),("end_state","unknown"),
+                     ("history_count",0)),proof=_version("insufficient",base_proof))
+    return row,(),()
+
+
+def _item_versions(db,scope,project,uid,kind,revision,expected,metas,selected,cache,text,body):
+    lo,hi=scope.bounds()
+    mid=scope.boundaries(scope.first+timedelta(days=7))[0]
+    # This SELECT never returns the text, action, or state of an ineligible
+    # sequence. Chronological/missing-version checks require only timestamps.
+    try:
+        if type(revision)!=int or revision<1 or revision>memory_tasks.MAX_HISTORY or len(metas)!=revision:
+            raise ValueError("invalid revision")
+        times=tuple(datetime.fromisoformat(ts) for _,ts in metas)
+        if any(t.utcoffset() is None for t in times) or tuple(sorted(times))!=times:
+            raise ValueError("invalid version times")
+        if tuple(i for i,_ in metas)!=tuple(range(1,revision+1)):
+            raise ValueError("incomplete version sequence")
+        if times[0]>=hi:
+            return None
+        note=db.execute("SELECT id,day,stamp,title,body FROM notes WHERE id=?",(uid,)).fetchone()
+        if not note or memory_tasks._fingerprint(note)!=expected:
+            raise ValueError("stale task index")
+        eligible={seq:t for (seq,_),t in zip(metas,times) if lo<=t<hi}
+        if not eligible:
+            return _unknown_item(uid,lo,"dates")
+        allowed_state=memory_tasks.STATES[kind]
+        changes=[]
+        for seq,stamp,action,state,payload in db.execute("""
+            SELECT seq,stamp,action,state,payload FROM memory_task_history
+            WHERE note_id=? AND seq BETWEEN ? AND ? ORDER BY seq""",(uid,min(eligible),max(eligible))):
+            t=eligible[seq]
+            if state not in allowed_state or action not in {"新建","修订",*allowed_state.values()}:
+                raise ValueError("invalid historical state")
+            draft=memory_tasks._unpack(payload)
+            if seq==1 and (action!="新建" or state!=("open" if kind=="task" else "active")):
+                raise ValueError("invalid initial state")
+            if ((seq>1 and action=="新建") or
+                    action not in ("新建","修订") and action!=allowed_state[state]):
+                raise ValueError("invalid version action")
+            if changes:
+                prev,_,_=changes[-1]
+                if (prev.draft.segment_origin,prev.draft.segment_blocked)!=(draft.segment_origin,draft.segment_blocked):
+                    raise ValueError("historical binding changed")
+                if action=="修订":
+                    if prev.state!=state or prev.draft==draft:
+                        raise ValueError("invalid revision state")
+                elif action!=allowed_state[state] or prev.state==state or prev.draft!=draft:
+                    raise ValueError("invalid transition")
+            changes.append((memory_tasks.Change(seq,stamp,action,state,draft),t,
+                            _item_support(db,scope,project,draft,selected,cache,text)))
+        if len(changes)!=len(eligible):
+            raise ValueError("incomplete approved range")
+        if revision in eligible:
+            newest=changes[-1][0]
+            snapshot=memory_tasks.Task(uid,note[1],kind,newest.state,revision,newest.draft)
+            if note[3]!=memory_tasks.PREFIX+newest.draft.title or note[4]!=memory_tasks.render(snapshot):
+                raise ValueError("historical snapshot disagrees with index")
+    except (ValueError,TypeError,KeyError,OverflowError,AttributeError,sqlite3.Error):
+        return _unknown_item(uid,lo,"invalid")
+
+    def snapshot(at):
+        prior=[entry for entry in changes if entry[1]<at]
+        if not prior:
+            return ("not_created",None) if times[0]>=at else ("unknown",None)
+        entry=prior[-1]
+        return (entry[0].state,entry) if entry[2] else ("unknown",None)
+
+    start,before=snapshot(mid)
+    end,after=snapshot(hi)
+    if kind=="decision" and not any(t>=mid for _,t,_ in changes):
+        return None
+    recent=[c for c,t,support in changes if t>=mid and support]
+    missing=any(t>=mid and not support for _,t,support in changes)
+    insufficient=start=="unknown" or end=="unknown" or missing
+    completed=any(c.action==allowed_state.get("done") and c.state=="done" for c in recent)
+    reopened=any(c.action==allowed_state.get("open") and c.state=="open" for c in recent)
+    completed_then_reopened=False
+    seen_completion=False
+    for change in recent:
+        if kind=="task" and change.action==allowed_state[change.state]:
+            if change.state=="done":seen_completion=True
+            elif seen_completion:completed_then_reopened=True
+    new=any(c.sequence==1 for c in recent)
+    if insufficient: status="insufficient"
+    elif kind=="decision":status="decision_change"
+    elif new:status="new"
+    elif reopened:status="reopened"
+    elif end=="done" and completed:status="completed"
+    elif start==end=="open":status="carried"
+    elif end=="open":status="open"
+    else:status="closed"
+    ver=[]
+    for c,t,support in changes:
+        if not support:
+            continue
+        extra=(("historical_version",c.sequence),("action",c.action),("state",c.state),
+               ("in_current_week",t>=mid),("item_kind",kind))
+        excerpt=c.draft.detail[:300] if body else ""
+        ver.append(Row(("open_item_version",uid,c.sequence),"open_item_version","notes",t,t,c.draft.title,
+                       excerpt,details=extra,support=support,segment_origin=c.draft.segment_origin,
+                       proof=_version(c.sequence,t,c.action,c.state,c.draft.title,excerpt,support,c.draft.segment_origin)))
+    if not ver:
+        return _unknown_item(uid,lo,"support")
+    details=(("status",status),("item_kind",kind),("start_state",start),("end_state",end),
+             ("start_version",before[0].sequence if before else None),
+             ("historical_version",after[0].sequence if after else None),
+             ("history_count",len(ver)),("new",new),("completed",completed),
+             ("reopened",reopened),("completed_then_reopened",completed_then_reopened))
+    # Never fall back to the current title or to an earlier title when the
+    # last pre-cutoff version itself cannot be verified.
+    title=after[0].draft.title if after else "期末版本不可核对"
+    when=after[1] if after else lo
+    support=after[2] if after else ()
+    origin=after[0].draft.segment_origin if after else None
+    row=Row(("open_item",uid),"open_item" if kind=="task" else "open_decision","notes",when,when,
+            title,details=details,support=support,segment_origin=origin)
+    return row,tuple(ver),details
+
+
+def _open_originals(db,scope,hit,selected,cache,text,body):
+    lo,hi=scope.bounds()
+    origin=hit.segment_origin
+    if origin is not None:
+        key=("linked","audio",(origin[1],),origin[0])
+        if key not in cache:
+            clip=links.read_origin(db,origin,lo,hi) if text else None
+            if clip is None:
+                cache[key]=None
+            else:
+                excerpt=(clip.text or "")[:300]
+                cache[key]=Row(key,"segment","audio",clip.start,clip.end,"已关联校对片段",
+                               excerpt,proof=_version(origin,clip),clip=clip.ref,
+                               support=hit.support,segment_origin=origin)
+        if cache[key] is not None:
+            yield cache[key]
+        return
+    for k in hit.support:
+        key=("source",*k)
+        if key not in cache:
+            ref=selected[k]
+            a,b=_span(ref,lo,hi); partial=not trend._full(ref,scope)
+            title,excerpt="已核对原件",""
+            if not partial and body:
+                item,raw=review.source_row(db,*k)
+                if item is None:
+                    continue
+                title,excerpt=item.title[:120],review.source_body(item,raw)[:300]
+            cache[key]=Row(key,"evidence",ref.kind,a,b,title,excerpt,partial,
+                           proof=_version(ref.revision,a,b,title,excerpt),support=(k,))
+        yield cache[key]
+
+
+def open_items(db,scope,project_id,*,history=False,text=False,body=False):
+    """Read-only two-week history. The boundary at both Mondays is half-open."""
+    lo,hi=_bounds(scope)
+    if scope.first.weekday()!=0 or (scope.last-scope.first).days!=13:
+        raise ValueError("未结事项需要完整的两个连续周。")
+    if history is not True or "notes" not in scope.sources:
+        raise ValueError("未结事项需要另行授权任务和决定历史。")
+    mid=scope.boundaries(scope.first+timedelta(days=7))[0]
+    text=text is True;body=body is True
+    if type(project_id) is not str or not project_id or len(project_id)>128:
+        raise ValueError("请选择已确认项目，不能使用名称或别名代替。")
+    edges=tuple(trend.project_edges(db,scope,project_id))
+    linked=tuple(links.scoped(db,scope,project_id))
+    if not edges and not linked:
+        raise ValueError("当前授权日期和来源中没有可核对的项目证据。")
+    names={e.name for e in edges if e.ref.kind!="audio" or trend._full(e.ref,scope)}
+    names.update(name for _,_,a,b,name in linked if lo<=a<=b<=hi)
+    label=" / ".join(sorted(names))[:100] or "已授权项目"
+    selected={(e.ref.kind,e.ref.key):e.ref for e in edges if e.ref.kind!="audio"}
+    cache={}; original_cache={}; rows=[]; versions=[]; originals={}
+    counts=dict.fromkeys(OPEN_COUNTS,0)
+    examined=0
+    if memory_tasks._has(db):
+        for i,row in enumerate(_item_indexes(db,scope.last)):
+            if i>=MAX_ORIGINALS:
+                raise ValueError("未结事项候选超限，请缩小授权来源。")
+            uid,kind,rev,expected,*binding=row
+            if kind not in memory_tasks.STATES:
+                continue
+            try:
+                if not _item_support(db,scope,project_id,_item_binding(binding),selected,cache,text):
+                    continue
+            except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                continue
+            metas=tuple(db.execute("""SELECT seq,stamp FROM memory_task_history
+                       WHERE note_id=? ORDER BY seq LIMIT ?""",(uid,memory_tasks.MAX_HISTORY+1)))
+            examined+=len(metas)
+            if examined>MAX_HISTORY_ROWS:
+                raise ValueError("未结事项历史超过查询上限。")
+            if metas:
+                try:
+                    first=datetime.fromisoformat(metas[0][1])
+                    if first.utcoffset() is not None and first>=hi:
+                        continue
+                except (ValueError,TypeError,OverflowError):
+                    pass
+            result=_item_versions(db,scope,project_id,uid,kind,rev,expected,metas,selected,cache,text,body)
+            if result is None:
+                continue
+            item,history_rows,details=result
+            # Do not treat unknown snapshots as zero. Keep positive evidence
+            # separately for the explicitly verified subset.
+            stats=dict(details)
+            insufficient=not stats or stats["status"]=="insufficient"
+            counts["insufficient"]+=insufficient
+            if stats:
+                if kind=="task":
+                    a,b=stats["start_state"],stats["end_state"]
+                    counts["previous_open"]+=a=="open"
+                    counts["end_open"]+=b=="open"
+                    counts["carried_open"]+=a=="open" and b=="open"
+                    counts["new_open"]+=stats["new"] and b=="open"
+                    counts["previous_open_final_completed"]+=a=="open" and b=="done"
+                    for k in ("new","completed","reopened","completed_then_reopened"):
+                        counts[k]+=bool(stats[k])
+                else:
+                    counts["decision_changes"]+=sum(dict(x.details)["in_current_week"]
+                                                         for x in history_rows)
+            refs={}
+            for hit in (item,*history_rows):
+                for source in _open_originals(db,scope,hit,selected,original_cache,text,body):
+                    refs[source.key]=source
+            confirmed=tuple(refs.values())
+            if len(rows)>=MAX_ORIGINALS:
+                raise ValueError("未结事项结果超过查询上限。")
+            proof=_version(item.details,item.title,item.start,item.support,item.segment_origin,
+                           tuple((x.key,x.proof) for x in history_rows),
+                           tuple((s.key,s.proof) for s in confirmed))
+            item=Row(item.key,item.category,item.source,item.start,item.end,item.title,item.excerpt,
+                     item.clipped,item.details,proof,item.clip,item.support,item.segment_origin)
+            rows.append(item)
+            versions.append((item.key,history_rows))
+            originals.update(refs)
+    state="unknown" if not rows or counts["insufficient"] else "verified"
+    totals={k:(n if state=="verified" or k=="insufficient" and rows else None) for k,n in counts.items()}
+    ordered=tuple(sorted(rows,key=lambda r:(dict(r.details).get("end_state")!="open",
+                                            r.start,r.key)))
+    return OpenItems(scope,project_id,label,ordered,tuple(versions),tuple(originals.values()),
+                     totals,counts,state,mid)
+
+
+def open_item_recheck(db,scope,project_id,row,*,history=False,text=False,body=False,expected=None):
+    """Revalidate the owning item and the exact read-only citation."""
+    result=open_items(db,scope,project_id,history=history,text=text,body=body)
+    if expected is not None and result.version!=expected:
+        raise ValueError("未结事项结果已变化，请重新生成。")
+    if row.key[0]=="open_item":
+        pool=result.rows
+    elif row.key[0]=="open_item_version":
+        pool=next((values for key,values in result.versions if key==("open_item",row.key[1])),())
+    else:
+        pool=result.originals
+    hit=next((r for r in pool if r.key==row.key and r.proof==row.proof),None)
+    if hit is None:
+        raise ValueError("未结事项引用已失效。")
+    originals=source_rows(result.originals,hit)
+    return result,hit,originals
+
+
 def confirm_suggestion(store,scope,project_id,row,*,history=False,text=False,comparison=False,expected=None):
     """Explicitly confirm a task candidate; reuse report task's atomic dedupe."""
     hit=(comparison_recheck(store.db,scope,project_id,row,history=history,text=text,expected=expected)
