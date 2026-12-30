@@ -4,7 +4,7 @@
 
 ## 2.4.0 · 开发候选
 
-- [任务 #26](https://github.com/Eden-3480/LifeTrace/issues/26) 从已发布的 main e1ae734c05585a1e25f8467050f1b3d7152d1c9f 切出 dot/lifetrace-v2.4，四线并行：每日核对补传、逐句搜索、跨周未结及授权 MCP、历史点只读比较。仅合成临时库；保留旧回归、原8条及 Matrix/Rollback，待最终候选同 SHA 双 CI、完整独立验收和维护者另行授权。
+- [任务 #26](https://github.com/Eden-3480/LifeTrace/issues/26) 从已发布的 main e1ae734c05585a1e25f8467050f1b3d7152d1c9f 切出 dot/lifetrace-v2.4，四线并行：每日核对补传、逐句搜索、跨周未结及授权 MCP、历史点只读比较。四线专项与共享跨年合成联调已通过；联调中发现退休旧任务的原生/已校对便携转写版本误冲突，修复后原场景及专项通过，未改变真冲突和封锁保护。仅合成临时库；保留旧回归、原8条及 Matrix/Rollback，待最终候选同 SHA 双 CI、完整独立验收和维护者另行授权。
 
 ## 2.3.0 · 已发布 / 已合入
 

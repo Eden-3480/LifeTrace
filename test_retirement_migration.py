@@ -290,6 +290,63 @@ class RetirementMigration(unittest.TestCase):
             self.assertEqual(tasks.history(db,task.uid),history)
         self.assertEqual(Media(target).read(self.f.digest),self.f.raw)
 
+    def test_retired_task_origin_with_unchecked_cue_keeps_portable_identity(self):
+        from unittest.mock import patch
+        from dataclasses import replace
+        f=self.f
+        # The fixture deliberately has an unapproved second cue, so its native
+        # transcript version differs from the portable approved-only version.
+        task,created=tasks.create_report_task(f.a,fixtures.reference(f.a,f.uid,"audio"),
+                                              "已校对的合成句",segment_origin=self.origin)
+        self.assertTrue(created)
+        private=tasks.revise(f.a,task.uid,task.revision,
+                             tasks.Draft("private synthetic title",refs=task.draft.refs))
+        original_history=tasks.history(f.a.db,private.uid)
+        first=self.point()
+        target=self.vault("retired-origin-with-unchecked")
+        self.apply(target,first)
+        before=tasks.load(target.db,private.uid).task
+        portable=before.draft.segment_origin
+        self.assertNotEqual(portable[3],self.origin[3])
+        self.assertEqual(portable[:3]+portable[4:],self.origin[:3]+self.origin[4:])
+        self.assertTrue(relations.disassociate(f.a,self.pid,self.ref))
+        self.assertTrue(relations.associate(f.a,self.pid,self.ref))
+        second=self.point()
+        plan=self.plan(target,second)
+        self.assertTrue(plan.ready)
+        self.assertEqual(plan.conflicts,0)
+        # Same private body/history can be restored atomically, with the old
+        # task origin blocked permanently rather than reattached to new relation.
+        original=target.db.serialize(),target.path.read_bytes()
+        with patch.object(target,"flush",side_effect=OSError("synthetic retirement failure")):
+            with self.assertRaises(OSError):
+                points.restore(target,self.disk,second,PASSWORD,expected=self.identity,confirmed=plan)
+        self.assertEqual((target.db.serialize(),target.path.read_bytes()),original)
+        self.assertGreater(self.apply(target,second)[0],0)
+        self.assertEqual(self.apply(target,first)[0],0)
+        self.assertEqual(self.apply(target,second)[0],0)
+        self.assertEqual(tasks.history(f.a.db,private.uid),original_history)
+        with closing(Vault(target.path.parent).db) as reopened:
+            loaded=tasks.load(reopened,private.uid).task
+            self.assertEqual(loaded.draft.title,private.draft.title)
+            self.assertEqual(loaded.draft.segment_origin,portable)
+            self.assertTrue(loaded.draft.segment_blocked)
+            self.assertTrue(all(ref.blocked for ref in loaded.draft.refs))
+            self.assertTrue(relations.retired(reopened,portable[0]))
+            self.assertIsNone(relations.read_origin(reopened,loaded.draft.segment_origin))
+            live=tuple(reopened.execute("SELECT * FROM project_segment_relations").fetchone())
+            self.assertNotEqual(live[0],portable[0])
+            self.assertIsNotNone(relations.read_origin(reopened,live))
+            # A genuine change to any origin identity/interval/version remains
+            # a task conflict, even for the now-retired source.
+            raw=next(r for r in migration._task_rows(reopened) if r[0]==private.uid)
+            for changed in ((*portable[:3],"a"*64,*portable[4:]),
+                            ("b"*32,*portable[1:]),
+                            (*portable[:4],1,*portable[5:]),
+                            (*portable[:-1],"c"*32)):
+                other=migration._replace_task_refs(raw,tuple,lambda d:replace(d,segment_origin=changed))
+                self.assertFalse(migration._same_task(reopened,raw,other))
+
     def test_replacement_does_not_ignore_conflicting_same_id(self):
         from types import SimpleNamespace
         from unittest.mock import patch
