@@ -18,9 +18,9 @@ def read(path):
 
 class ReleaseChecks(unittest.TestCase):
     def test_version_and_resources(self):
-        self.assertEqual(VERSION, "2.3.0")
-        self.assertEqual(release_info.ANDROID_CODE, 14)
-        self.assertEqual(release_info.WINDOWS, (2, 3, 0, 5))
+        self.assertEqual(VERSION, "2.4.0")
+        self.assertEqual(release_info.ANDROID_CODE, 15)
+        self.assertEqual(release_info.WINDOWS, (2, 4, 0, 6))
         self.assertEqual(TRIAL_PROFILE, "LifeTrace-1.6.1-Trial")
         with TemporaryDirectory() as tmp:
             release_info.windows_resources(Path(tmp))
@@ -32,7 +32,7 @@ class ReleaseChecks(unittest.TestCase):
             self.assertIn(release_info.FILE_VERSION, setup)
 
     def test_stable_release_requires_matching_tag(self):
-        for tag, valid in [(f"v{VERSION}", True), ("v2.0.0-rc.1", False), ("v2.2.0", False)]:
+        for tag, valid in [(f"v{VERSION}", True), ("v2.0.0-rc.1", False), ("v2.2.0", False), ("v2.3.0", False)]:
             result = subprocess.run([sys.executable, ROOT / "release_info.py", "--tag", tag],
                                     capture_output=True, timeout=15)
             self.assertEqual(result.returncode == 0, valid)
@@ -68,7 +68,7 @@ class ReleaseChecks(unittest.TestCase):
             bundle.check_manifest(valid, package, minimum)
             bundle.check_manifest(valid.replace("minSdkVersion", "sdkVersion"), package, minimum)
             for invalid in ("", valid.replace(package, package + ".other"),
-                            valid.replace("versionCode='14'", "versionCode='13'"), valid.replace(VERSION, "1.8"),
+                            valid.replace("versionCode='15'", "versionCode='14'"), valid.replace(VERSION, "1.8"),
                             valid.replace("minSdkVersion:", "other:"), valid.replace("'34'", "'35'")):
                 with self.subTest(report=invalid), self.assertRaises(ValueError):
                     bundle.check_manifest(invalid, package, minimum)
