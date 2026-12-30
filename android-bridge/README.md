@@ -1,4 +1,9 @@
-# LifeTrace 手机同步与导出 · 2.3.0
+# LifeTrace 手机同步与导出 · 2.4.0
+
+## 前台按日核对补传
+
+勾选并取得所需系统授权后，点击「按日核对补传」。选最近七个自然日中的一天和一个来源，确认后仅向原配对 Windows 发送该范围的身份和版本摘要。Windows「设备同步 → 日期核对」可查看分类。旧电脑、权限不足或读取不完整显示未知；不相减总数、不查旧配对。补传另需确认，先复读选中日期及来源，再用现有的批次和幂等重试，仅发送仍缺且版本未变的项目。不改普通待发队列，不增加后台授权或自动补传。见 [接口说明](../API.md#24--可选手机按日核对和补传)。
+
 
 需要 Android 14 或更新系统，且系统已提供 Health Connect。该工程使用 Android 原生 API，发行包提供调试 APK。源码不附 Gradle Wrapper 或 Android SDK。构建可用 JDK 17、Gradle 8.9、Android SDK Platform 34 和 Build Tools 34。在本目录运行 `gradle assembleDebug`，调试安装包输出到 `build/outputs/apk/debug/`。本机使用官方平台接口、AAPT2、D8 和 apksig 直接构建和校验 APK。CI 另用 Gradle 构建，调试签名不用于覆盖旧包。
 

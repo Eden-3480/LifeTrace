@@ -4,6 +4,7 @@ import sqlite3
 import time
 
 import qrcode
+import daily_receipts
 import sync_diagnostics as diagnostics
 from PySide6.QtCore import QIODevice, QSaveFile, Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
@@ -58,6 +59,7 @@ class SyncPage(QWidget):
         self.table = table
         self.status_dialog = None
         self.receipt_dialog = None
+        self.daily_dialog = None
         self.report_dialog = None
         self.ids = []
         self.copied = None
@@ -122,6 +124,8 @@ class SyncPage(QWidget):
         self.remove = button("撤销选中设备", self.revoke, "danger")
         self.details = button("设备详情与历史", self.show_device_history)
         layout.addLayout(row(self.count, None, self.details, button("联调报告与复测",self.show_diagnostics), self.remove))
+        self.day_details = button("日期核对", self.show_daily_status)
+        layout.addLayout(row(self.day_details, None))
         self.devices = table(["设备名称", "类型", "最近确认", "累计新增", "重复跳过", "过期跳过", "本次异常"])
         self.devices.setSelectionMode(QAbstractItemView.SingleSelection)
         self.devices.itemSelectionChanged.connect(self.selection)
@@ -516,6 +520,81 @@ class SyncPage(QWidget):
             self.receipt_dialog = None
             dialog.deleteLater()
 
+    def daily_rows(self, key):
+        rows = []
+        for entry in self.core.daily_status(key):
+            off = entry["offset"]
+            hr, minute = divmod(abs(off), 60)
+            zone = f"UTC{'+' if off >= 0 else '-'}{hr:02}:{minute:02}"
+            counts = entry["counts"]
+            if counts is None:
+                state = "无法判断"
+                next_step = "在原配对手机核对所选来源权限及读取状态后再试；没有当前配对凭据的日期不作缺失推断。"
+            else:
+                state = (f"已核验 {counts['verified']} · 可补传 {counts['missing']} · 冲突 {counts['conflict']}\n"
+                         f"保留期外 {counts['expired']} · 无法判断 {counts['unknown']}")
+                if counts["conflict"]:
+                    next_step = "同标识版本不符：核对原记录，不覆盖；可在手机只补传可核验的缺项。"
+                elif counts["missing"]:
+                    next_step = "在原配对手机确认该日、来源和缺项笔数后补传。"
+                elif counts["expired"]:
+                    next_step = "核对电脑的该来源保留期，不补传保留期外记录。"
+                elif counts["unknown"]:
+                    next_step = "部分记录无法核验；核对时区和授权，勿用两端总数相减。"
+                else:
+                    next_step = "仅表示手机本次选读记录已核对，不推断其他日期或记录。"
+            rows.append((f"{entry['day']} {zone}\n{daily_receipts.SOURCES[entry['source']]}",
+                         self.shown_time(entry["at"]), state, next_step))
+        if not rows:
+            rows.append(("未知", "未知", "无法判断",
+                         "在原配对手机选择「按日核对补传」。旧端、未上报、过期或停收不推断缺失。"))
+        return rows
+
+    def show_daily_status(self):
+        key = self.selected_device()
+        entry = self.core.devices.get(key)
+        if entry is None or entry.get("watch") or self.daily_dialog is not None:
+            return
+        owner = entry["owner"]
+        dialog = QDialog(self)
+        self.daily_dialog = dialog
+        dialog.setWindowTitle("日期核对 · 当前手机配对")
+        dialog.resize(745, 470)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("由手机前台主动选择一天及一个来源。这里只显示五分钟内完成的核对或未知状态，"
+                      "不显示应用名、健康数值、身份或原始事件。仅在手机明确确认后补传。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        view = self.table(["日期与来源", "本机核验时间", "核对状态", "下一步"])
+        view.setAccessibleName("当前配对日期核对")
+        view.setWordWrap(True)
+        view.verticalHeader().setDefaultSectionSize(80)
+        layout.addWidget(view)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        timer = QTimer(dialog)
+        previous = None
+        def update():
+            nonlocal previous
+            if (self.core.devices.get(key, {}).get("owner") != owner
+                    or self.selected_device() != key):
+                dialog.reject()
+                return
+            rows = self.daily_rows(key)
+            if rows != previous:
+                self.fill(view, rows)
+                previous = rows
+        timer.timeout.connect(update)
+        update()
+        timer.start(1000)
+        try:
+            dialog.exec()
+        finally:
+            timer.stop()
+            self.daily_dialog = None
+            dialog.deleteLater()
+
     def show_device_history(self):
         key = self.selected_device()
         if key not in self.core.devices or self.status_dialog is not None:
@@ -575,6 +654,7 @@ class SyncPage(QWidget):
         chosen = key in self.core.devices
         self.remove.setEnabled(chosen)
         self.details.setEnabled(chosen)
+        self.day_details.setEnabled(chosen and not self.core.devices[key].get("watch"))
         if not chosen:
             hint = "选择设备查看确认时间、本次运行异常和时钟提示。未收到请求的设备状态未知。"
         else:
@@ -631,7 +711,7 @@ class SyncPage(QWidget):
 
     def stop(self):
         self.timer.stop()
-        for dialog in (self.receipt_dialog, self.status_dialog, self.report_dialog):
+        for dialog in (self.daily_dialog, self.receipt_dialog, self.status_dialog, self.report_dialog):
             if dialog is not None:
                 dialog.reject()
         self.audio.setChecked(False)

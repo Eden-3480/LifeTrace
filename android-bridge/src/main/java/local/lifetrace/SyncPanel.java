@@ -4,7 +4,7 @@ import android.content.SharedPreferences;
 import android.os.*;
 import android.widget.*;
 import java.io.*;
-import java.time.LocalDateTime;
+import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import javax.net.ssl.SSLException;
@@ -20,19 +20,21 @@ final class SyncPanel {
     private final CheckBox auto;
     private final EditText input;
     private final TextView state, backlog;
-    private final Button find,pair,now,forget,background,selfCheck;
+    private final Button find,pair,now,forget,background,selfCheck,daily;
     private android.app.AlertDialog selfCheckDialog;
+    private android.app.AlertDialog dailyDialog;
+    private volatile long dailySession;
     private volatile long diagnosticSession;
     private final TextView backgroundState;
     private volatile boolean active,stopped;
     private String target;
     private Map<String,Integer> pending;
     private boolean busy,paired,initializing=true;
-    private final Runnable tick = () -> { if (active && !busy && paired && enabled()) start(this::sync); };
+    private final Runnable tick = () -> { if (active && !busy && paired && enabled() && dailyDialog==null) start(this::sync); };
     private boolean enabled() { return prefs.getBoolean("auto",false); }
     private void schedule(long delay) {
         handler.removeCallbacks(tick);
-        if (active && enabled() && paired && !busy) handler.postDelayed(tick,delay);
+        if (active && enabled() && paired && !busy && dailyDialog==null) handler.postDelayed(tick,delay);
     }
     void resume() {
         active=true;
@@ -43,6 +45,7 @@ final class SyncPanel {
         schedule(1500);
     }
     void pairingChanged() {
+        dismissDaily();
         SyncService.stop();
         if (!busy && active) start(db->prefs.getString("last",""));
     }
@@ -61,6 +64,7 @@ final class SyncPanel {
         stopped=true;
         active=false;
         diagnosticSession++;
+        dismissDaily();
         if (selfCheckDialog!=null) selfCheckDialog.dismiss();
         prefs.unregisterOnSharedPreferenceChangeListener(changes);
         handler.removeCallbacks(tick);
@@ -104,7 +108,7 @@ final class SyncPanel {
             c.setText(titles[i]);
             c.setChecked(prefs.getBoolean(key,false));
             c.setOnCheckedChangeListener((v,on) -> {
-                if (prefs.getBoolean(key,false)!=on) SyncService.stop();
+                if (prefs.getBoolean(key,false)!=on) { SyncService.stop(); dismissDaily(); }
                 prefs.edit().putBoolean(key,on).apply();
                 refreshBacklog();
             });
@@ -122,8 +126,10 @@ final class SyncPanel {
         now = button(box,"立即同步勾选项",() -> start(this::sync));
         button(box,"查看近期同步检查",this::showHistory);
         selfCheck=button(box,"发送自检摘要",this::offerSelfCheck);
+        daily=button(box,"按日核对补传",this::offerDaily);
         button(box,"停止事件同步和自动重试",()->{
             stopped=true;
+            dismissDaily();
             auto.setChecked(false);
             SyncService.stop();
             handler.removeCallbacks(tick);
@@ -145,8 +151,257 @@ final class SyncPanel {
         start(db -> prefs.getString("last",""));
     }
 
+    private void dismissDaily() {
+        dailySession++;
+        if (dailyDialog!=null) dailyDialog.dismiss();
+    }
+
+    private void setDailyDialog(android.app.AlertDialog dialog) {
+        dailyDialog=dialog;
+        handler.removeCallbacks(tick);
+        dialog.setOnDismissListener(d->{
+            if (dailyDialog==dialog) dailyDialog=null;
+            schedule(300000);
+        });
+    }
+
+    private void offerDaily() {
+        if (!active || !paired || busy || dailyDialog!=null || selfCheckDialog!=null) return;
+        var reader=new SyncSource(main,device,()->active);
+        List<String> keys=new ArrayList<>();
+        for (String key:choices.keySet())
+            if (prefs.getBoolean(key,false) && reader.granted(key)) keys.add(key);
+        if (keys.isEmpty()) { state.setText("没有可读取的已勾选来源，日期核对状态未知。"); return; }
+        ZoneOffset offset=OffsetDateTime.now().getOffset();
+        LocalDate now=Instant.now().atOffset(offset).toLocalDate();
+        List<LocalDate> dates=new ArrayList<>();
+        for (int i=0;i<7;i++) dates.add(now.minusDays(i));
+        var box=new LinearLayout(main);
+        box.setOrientation(LinearLayout.VERTICAL);
+        var dateLabel=new TextView(main);
+        dateLabel.setText("日期（固定时差 "+offset+"）");
+        box.addView(dateLabel);
+        var day=new Spinner(main);
+        day.setContentDescription("最近七个自然日");
+        var days=new ArrayAdapter<>(main,android.R.layout.simple_spinner_dropdown_item,dates);
+        day.setAdapter(days);
+        box.addView(day);
+        var sourceLabel=new TextView(main);
+        sourceLabel.setText("仅一个已授权来源");
+        box.addView(sourceLabel);
+        var kind=new Spinner(main);
+        kind.setContentDescription("按日核对的来源");
+        kind.setAdapter(new ArrayAdapter<>(main,android.R.layout.simple_spinner_dropdown_item,
+            keys.stream().map(SyncPanel::label).toArray(String[]::new)));
+        box.addView(kind);
+        long session=++dailySession;
+        var dialog=new android.app.AlertDialog.Builder(main)
+            .setTitle("选择核对日期与来源")
+            .setMessage("仅向当前配对电脑核对所选日期和来源的记录指纹，不发送应用名或健康数值，不更改队列。补传另需确认。")
+            .setView(box).setNegativeButton("取消",null)
+            .setPositiveButton("同意核对",(d,w)->{
+                if (!active || busy || dailySession!=session) return;
+                String category=keys.get(kind.getSelectedItemPosition());
+                var scope=new DailyReceipt.Scope(dates.get(day.getSelectedItemPosition()),offset,DailyReceipt.source(category));
+                start(db->planDaily(db,category,scope,session));
+            }).show();
+        setDailyDialog(dialog);
+    }
+
+    private record DailyPlan(String category,DailyReceipt.Scope scope,long session,long at,
+                             String endpoint,String token,List<DailyReceipt.Stamp> missing) {}
+    private record DailyRows(Map<DailyReceipt.Stamp,String> events) {
+        List<DailyReceipt.Stamp> stamps() { return new ArrayList<>(events.keySet()); }
+    }
+
+    private Transport.Guard dailyPair(SyncStore db,String endpoint,String token,long session) {
+        return ()->{
+            if (!active || stopped || session!=dailySession || !db.samePair(endpoint,token))
+                throw new InterruptedException();
+        };
+    }
+
+    private Transport.Guard dailyGuard(Transport.Guard pair,SyncSource reader,String category) {
+        return ()->{
+            pair.check();
+            SyncPolicy.requireRead(prefs.getBoolean(category,false),reader.granted(category));
+        };
+    }
+
+    private DailyRows dailyRows(String category,DailyReceipt.Scope scope,SyncSource reader,Transport.Guard guard)
+            throws Exception {
+        Map<DailyReceipt.Stamp,String> events=new LinkedHashMap<>();
+        Set<String> identities=new HashSet<>();
+        int[] bytes={0};
+        guard.check();
+        reader.collectDay(category,scope,event->{
+            guard.check();
+            JSONObject obj=new JSONObject(event), data=obj.getJSONObject("data");
+            Instant start=OffsetDateTime.parse(obj.getString("start")).toInstant();
+            Instant end=OffsetDateTime.parse(obj.getString("end")).toInstant();
+            if (!scope.contains(start,end)) throw new IOException("Date mismatch");
+            String[] fields=category.equals("USAGE")?new String[]{data.getString("app")}:
+                new String[]{data.getString("metric"),data.getString("origin"),data.getString("unit"),
+                    DailyReceipt.number(data.getDouble("value"))};
+            var stamp=DailyReceipt.fingerprint(obj.getString("kind"),obj.getString("source"),device,
+                obj.getString("id"),start,end,fields);
+            if (events.containsKey(stamp)) return;
+            if (!identities.add(stamp.uid()) || events.size()>=DailyReceipt.MAX
+                    || (bytes[0]+=event.getBytes(java.nio.charset.StandardCharsets.UTF_8).length)>8*1024*1024)
+                throw new SyncSource.Unavailable();
+            events.put(stamp,event);
+        });
+        guard.check();
+        return new DailyRows(events);
+    }
+
+    private static DailyReceipt.Reply dayReply(String raw) throws Exception {
+        JSONObject reply=new JSONObject(raw);
+        if (!Boolean.TRUE.equals(reply.get("ok"))) throw new IOException("Day query rejected");
+        JSONArray array=reply.getJSONArray("states");
+        if (array.length()>DailyReceipt.PAGE) throw new IOException("Page limit");
+        List<String> states=new ArrayList<>();
+        for (int i=0;i<array.length();i++) {
+            if (!(array.get(i) instanceof String text)) throw new IOException("Unexpected record state");
+            states.add(text);
+        }
+        return new DailyReceipt.Reply(reply.getString("state"),states);
+    }
+
+    private String dailyProblem(Transport.Failure e) {
+        // Diagnostics never remove the ordinary upload queue, even after 401.
+        return switch (e.status) {
+            case 401 -> "原配对已失效，无法判断。请在两端核对配对，待发队列未更改。";
+            case 404 -> "电脑不支持日期核对，状态未知。仍可使用原有前台同步。";
+            case 409 -> "日期核对状态或记录版本已变更。未覆盖旧记录，请重新核对；待发队列不变。";
+            default -> "电脑无法完成日期核对，请检查接收、网络和权限；待发队列不变。";
+        };
+    }
+
+    private void publishUnknown(Transport server,String token,DailyReceipt.Scope scope,Transport.Guard pair) {
+        try {
+            pair.check();
+            server.post(DailyReceipt.PATH,token,DailyReceipt.body(scope,DailyReceipt.nonce(),0,true,false,List.of()));
+        } catch (Exception ignored) { /* No source data sent; a stopped or offline receiver expires results. */ }
+    }
+
+    private DailyReceipt.Result verifyDaily(Transport server,String token,DailyReceipt.Scope scope,DailyRows rows,
+                                           Transport.Guard guard) throws Exception {
+        return DailyReceipt.verify(scope,rows.stamps(),guard,json->dayReply(Transport.retry(guard,
+            ()->server.post(DailyReceipt.PATH,token,json),n->{})));
+    }
+
+    private String planDaily(SyncStore db,String category,DailyReceipt.Scope scope,long session) throws Exception {
+        String endpoint=db.endpoint();
+        if (endpoint==null) return "尚未配对，日期核对未知。";
+        String token=db.token(endpoint);
+        var pair=dailyPair(db,endpoint,token,session);
+        var server=new Transport(endpoint);
+        var reader=new SyncSource(main,device,()->active && !stopped && session==dailySession);
+        var guard=dailyGuard(pair,reader,category);
+        try {
+            pair.check();
+            JSONObject status=new JSONObject(Transport.retry(pair,()->server.status(token),n->{}));
+            if (!device.equals(status.optString("device")) || !Integer.valueOf(1).equals(status.opt("day_check")))
+                return "当前配对电脑不支持日期核对或身份不符。状态未知，未发送指纹。";
+            // Clear the previous selected source result before any potentially
+            // incomplete or revoked provider read, rather than displaying stale counts.
+            publishUnknown(server,token,scope,pair);
+            DailyRows rows=dailyRows(category,scope,reader,guard);
+            if (rows.events().isEmpty()) return "该日没有完整可读的所选记录，无法判断。";
+            DailyReceipt.Result result=verifyDaily(server,token,scope,rows,guard);
+            if (!result.known()) return "原配对缺少该日期和来源的核验依据，无法判断。未补传。";
+            String summary=scope.day()+" · "+label(category)+"\n已核验 "+result.counts().get(0)
+                +" · 可补传 "+result.counts().get(1)+" · 冲突 "+result.counts().get(2)
+                +" · 保留期外 "+result.counts().get(3)+" · 无法判断 "+result.counts().get(4);
+            if (!result.missing().isEmpty()) {
+                var plan=new DailyPlan(category,scope,session,SystemClock.elapsedRealtime(),endpoint,token,result.missing());
+                handler.post(()->offerDailyRepair(plan,summary));
+            }
+            return summary+"\n仅核对当前读取范围，尚未自动补传。";
+        } catch (Transport.Failure e) {
+            if (e.status!=401 && e.status!=404) publishUnknown(server,token,scope,pair);
+            return dailyProblem(e);
+        } catch (Exception e) {
+            publishUnknown(server,token,scope,pair);
+            return "日期核对未完成或来源权限已变更，无法判断；未发送记录正文或更改待发队列。";
+        }
+    }
+
+    private void offerDailyRepair(DailyPlan plan,String summary) {
+        if (!active || stopped || dailySession!=plan.session() || main.isFinishing() || main.isDestroyed()
+                || !prefs.getBoolean(plan.category(),false)
+                || !new SyncSource(main,device,()->active).granted(plan.category())) return;
+        var dialog=new android.app.AlertDialog.Builder(main)
+            .setTitle("只补传已核对缺少的 "+plan.missing().size()+" 条？")
+            .setMessage(summary+"\n再次检查原配对、权限及版本。只发送仍可补传的所选记录，不发送冲突、未核验或其他来源。")
+            .setNegativeButton("暂不补传",null).setPositiveButton("确认补传",(d,w)->{
+                if (active && !stopped && !busy && dailySession==plan.session())
+                    start(db->sendDaily(db,plan));
+            }).show();
+        setDailyDialog(dialog);
+    }
+
+    private String sendDaily(SyncStore db,DailyPlan plan) throws Exception {
+        if (SystemClock.elapsedRealtime()-plan.at()>=120_000) return "确认已过期，请重新核对。未补传。";
+        String category=plan.category(), token=plan.token();
+        DailyReceipt.Scope scope=plan.scope();
+        var pair=dailyPair(db,plan.endpoint(),token,plan.session());
+        var reader=new SyncSource(main,device,()->active && !stopped && dailySession==plan.session());
+        var guard=dailyGuard(pair,reader,category);
+        var server=new Transport(plan.endpoint());
+        int[] counts=new int[3];
+        try {
+            guard.check();
+            DailyRows rows=dailyRows(category,scope,reader,guard);
+            DailyReceipt.Result result=verifyDaily(server,token,scope,rows,guard);
+            if (!result.known()) return "已无法核验原配对的日期范围，未补传。";
+            Set<DailyReceipt.Stamp> missing=new HashSet<>(result.missing());
+            List<String> selected=new ArrayList<>();
+            for (DailyReceipt.Stamp original:plan.missing())
+                if (missing.contains(original)) selected.add(rows.events().get(original));
+            if (selected.isEmpty()) return "已确认的缺项已收到、变更或无法核验，未补传。";
+            // Existing v1 batch acknowledgements and idempotent retransmission.
+            // Nothing is enqueued, marked seen, removed or drained by this path;
+            // normal pending events retain their own independent acknowledgement.
+            for (int i=0;i<selected.size();) {
+                guard.check();
+                if (SystemClock.elapsedRealtime()-plan.at()>=120_000)
+                    throw new InterruptedException();
+                int at=i, size=0;
+                while (i<selected.size() && i-at<200) {
+                    int n=selected.get(i).getBytes(java.nio.charset.StandardCharsets.UTF_8).length+1;
+                    if (i>at && size+n>1_000_000) break;
+                    size+=n;
+                    i++;
+                }
+                String body="{\"device\":\""+device+"\",\"events\":["+String.join(",",selected.subList(at,i))+"]}";
+                JSONObject reply=new JSONObject(Transport.retry(()->{
+                    guard.check();
+                    if (SystemClock.elapsedRealtime()-plan.at()>=120_000) throw new InterruptedException();
+                },()->server.post("sync/events",token,body),n->{}));
+                int added=reply.getInt("inserted"), duplicates=reply.getInt("duplicates"), expired=reply.getInt("expired");
+                if (!reply.getBoolean("ok") || added<0 || duplicates<0 || expired<0 || added+duplicates+expired!=i-at)
+                    throw new IOException("Incomplete event acknowledgement");
+                counts[0]+=added; counts[1]+=duplicates; counts[2]+=expired;
+            }
+            guard.check();
+            // Refresh the window's selected scope after successful acknowledgements.
+            try { verifyDaily(server,token,scope,rows,guard); }
+            catch (Exception ignored) { publishUnknown(server,token,scope,pair); }
+            return "补传确认 · 新增 "+counts[0]+" · 重复 "+counts[1]+" · 保留期外 "+counts[2]
+                +"。原待发队列不变。";
+        } catch (Transport.Failure e) {
+            if (e.status!=401 && e.status!=404) publishUnknown(server,token,scope,pair);
+            return dailyProblem(e);
+        } catch (Exception e) {
+            publishUnknown(server,token,scope,pair);
+            return "补传已停止。未获确认部分请按原范围重新核对；原待发队列不变。";
+        }
+    }
+
     private void offerSelfCheck() {
-        if (!active || !paired || busy || selfCheckDialog!=null) return;
+        if (!active || !paired || busy || selfCheckDialog!=null || dailyDialog!=null) return;
         long session=diagnosticSession;
         start(db->{
             String endpoint=db.endpoint();
@@ -299,6 +554,7 @@ final class SyncPanel {
         now.setEnabled(!busy && paired);
         background.setEnabled(!busy && paired);
         selfCheck.setEnabled(!busy && paired);
+        daily.setEnabled(!busy && paired);
         forget.setEnabled(!busy && paired);
         for (var c : choices.values()) c.setEnabled(!busy);
     }
