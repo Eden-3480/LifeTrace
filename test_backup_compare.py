@@ -130,24 +130,68 @@ class Comparisons(TestCase):
             os.utime(path,ns=(before.st_atime_ns,before.st_mtime_ns))
         return repair
 
-    def test_original_size_and_mtime_damage_during_compare_both_sides(self):
+    def assert_damage_during_compare(self, *, expect_lease=False):
         original=archive._inspect_point
         for index in (0,1):
             with self.subTest(index=index):
                 l,r,_=self.three()
-                repairs=[]
+                # _selected resolves the directory. CI may supply a different
+                # spelling of the same path (e.g. a short Windows temp path).
+                # Exercise that difference deterministically on every run.
+                aliased=r[0]/".."/r[0].name
+                requested=aliased/r[1].name
+                self.assertNotEqual(requested,r[0]/r[1].name)
+                self.assertEqual(requested.resolve(),(r[0]/r[1].name).resolve())
+                repairs,attempts,denied=[],[],[]
+                target=(l,r)[index]
+                target_path=target[0]/target[1].name
+                intact=target_path.read_bytes()
+                native=all(compare._change_token(compare.selected_path(item[0],item[1],item[3]))
+                           is not None for item in (l,r))
+                if expect_lease:
+                    self.assertFalse(native)
                 def damaged(*args,**kwargs):
                     data=original(*args,**kwargs)
-                    if args[0]==r[0]/r[1].name:
-                        repairs.append(self.damage_in_place((l,r)[index]))
+                    # The successful authenticated point name is stable across
+                    # spelling/normalization of paths; never skip the mutation.
+                    if args[2]==r[1].name:
+                        self.assertEqual(args[0].resolve(),requested.resolve())
+                        self.assertNotEqual(args[0],requested)
+                        attempts.append(args[2])
+                        if native:
+                            repairs.append(self.damage_in_place(target))
+                        else:
+                            # Prove the write open itself is denied, not some
+                            # unrelated failure while reading/writing/statting.
+                            try:
+                                with target_path.open("r+b"):
+                                    pass
+                            except OSError:
+                                denied.append(True)
+                                raise
+                            self.fail("fallback permitted a concurrent write handle")
                     return data
                 try:
                     with patch("archive_page._inspect_point",side_effect=damaged):
                         with self.assertRaises((OSError,ValueError)):
-                            self.run_pair(l,r)
+                            self.run_pair(l,(aliased,*r[1:]))
+                    self.assertEqual(attempts,[r[1].name],"authenticated mutation must run exactly once")
+                    self.assertEqual(len(repairs)+len(denied),1)
+                    if native:
+                        self.assertEqual(denied,[],"native test must actually corrupt the file")
+                        self.assertEqual(len(repairs),1)
+                        self.assertNotEqual(target_path.read_bytes(),intact)
+                    else:
+                        self.assertEqual(denied,[True],"fallback must deny concurrent write")
+                        self.assertEqual(repairs,[])
+                        self.assertEqual(target_path.read_bytes(),intact)
                 finally:
                     for repair in repairs:
                         repair()
+                self.assertEqual(target_path.read_bytes(),intact)
+
+    def test_original_size_and_mtime_damage_during_compare_both_sides(self):
+        self.assert_damage_during_compare()
 
     @patch("windows.unlocked",return_value=True)
     def test_original_size_and_mtime_damage_clears_comparison_and_blocks_handoff(self,_unlocked):
@@ -214,7 +258,7 @@ class Comparisons(TestCase):
 
     @patch("backup_compare._change_token",return_value=None)
     def test_hash_fallback_rejects_mid_compare(self,_):
-        self.test_original_size_and_mtime_damage_during_compare_both_sides()
+        self.assert_damage_during_compare(expect_lease=True)
 
     @patch("backup_compare._change_token",return_value=None)
     def test_fallback_read_leases_pin_both_points_and_fail_closed(self,_):
