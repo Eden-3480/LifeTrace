@@ -216,3 +216,333 @@ class ReviewBoard(QDialog):
         self.list.clear()
         self.rows=()
         self.open.setEnabled(False)
+
+
+class CueSearchBoard(QDialog):
+    """Per-dialog checked-text grant, paginated in-memory search, exact locator."""
+    def __init__(self,parent,host,allowed):
+        from datetime import date,timedelta
+        import project_relations
+        from PySide6.QtCore import QDate
+        from PySide6.QtGui import QKeySequence,QShortcut
+        from PySide6.QtWidgets import QCheckBox,QComboBox,QDateEdit,QLineEdit
+        super().__init__(parent)
+        self.host,self.allowed=host,allowed
+        self.db=host.store.db
+        self.media=host.sync_page.core.media
+        self.closed=False
+        self.runner=self.result=self.scope=None
+        self.visible=()
+        self.offset=0
+        self.epoch=0
+        self.db_revision=self.db.total_changes
+        self.setWindowTitle("跨录音搜索已校对片段")
+        self.resize(670,480)
+        layout=QVBoxLayout(self)
+        dates=QHBoxLayout()
+        layout.addLayout(dates)
+        today=date.today()
+        self.first=QDateEdit(QDate(*(today-timedelta(days=6)).timetuple()[:3]))
+        self.last=QDateEdit(QDate(*today.timetuple()[:3]))
+        for label,widget in (("开始日期",self.first),("截止日期（含）",self.last)):
+            dates.addWidget(QLabel(label))
+            dates.addWidget(widget)
+            widget.setAccessibleName(label)
+            widget.setDisplayFormat("yyyy-MM-dd")
+            widget.setMinimumDate(QDate(1971,1,1))
+            widget.setMaximumDate(QDate(*today.timetuple()[:3]))
+            widget.setCalendarPopup(True)
+        dates.addStretch()
+        filters=QHBoxLayout()
+        layout.addLayout(filters)
+        self.keyword=QLineEdit()
+        self.keyword.setPlaceholderText("输入一句话或关键词")
+        self.keyword.setAccessibleName("片段搜索词")
+        self.keyword.setMaxLength(128)
+        self.keyword.setClearButtonEnabled(True)
+        filters.addWidget(self.keyword,1)
+        self.project=QComboBox()
+        self.project.setAccessibleName("可选的已确认项目")
+        self.project.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.project.setMinimumContentsLength(12)
+        self.project.addItem("不限项目",None)
+        if self.current():
+            try:
+                for identity,label in project_relations.choices(self.db):
+                    self.project.addItem(label,identity)
+            except (ValueError,sqlite3.Error):
+                # Don't silently fall back from a selected project. No named
+                # grant is available if the project index cannot be read.
+                self.project.setEnabled(False)
+        filters.addWidget(self.project)
+        grants=QHBoxLayout()
+        layout.addLayout(grants)
+        self.text_ok=QCheckBox("本次允许读取所选范围的已校对文字")
+        grants.addWidget(self.text_ok,1)
+        self.search_button=QPushButton("搜索")
+        self.cancel_button=QPushButton("取消搜索")
+        grants.addWidget(self.search_button)
+        grants.addWidget(self.cancel_button)
+        self.note=QLabel("只查本机已校对句子。选中结果不会播放；原声另行授权。")
+        self.note.setWordWrap(True)
+        self.note.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.note)
+        self.list=QListWidget()
+        self.list.setAccessibleName("命中的已校对录音片段")
+        self.list.setWordWrap(True)
+        layout.addWidget(self.list,1)
+        pages=QHBoxLayout()
+        layout.addLayout(pages)
+        self.prev=QPushButton("上一页")
+        self.next=QPushButton("下一页")
+        self.up=QPushButton("上一处")
+        self.down=QPushButton("下一处")
+        for widget in (self.prev,self.next,self.up,self.down):
+            pages.addWidget(widget)
+        pages.addStretch()
+        actions=QHBoxLayout()
+        layout.addLayout(actions)
+        self.wave_button=QPushButton("在原件波形定位…")
+        actions.addWidget(self.wave_button)
+        actions.addStretch()
+        close=QPushButton("关闭")
+        actions.addWidget(close)
+        close.clicked.connect(self.reject)
+        self.wave_button.clicked.connect(self.open_hit)
+        self.list.itemActivated.connect(self.open_hit)
+        self.list.currentRowChanged.connect(self.controls)
+        self.prev.clicked.connect(lambda:self.turn(-1))
+        self.next.clicked.connect(lambda:self.turn(1))
+        self.up.clicked.connect(lambda:self.step(-1))
+        self.down.clicked.connect(lambda:self.step(1))
+        for key,step in (("Alt+Left",-1),("Alt+Right",1)):
+            jump=QShortcut(QKeySequence(key),self)
+            jump.activated.connect(lambda direction=step:self.step(direction))
+        self.advance=QTimer(self)
+        self.advance.setInterval(1)
+        self.advance.timeout.connect(self.pump)
+        self.poll=QTimer(self)
+        self.poll.timeout.connect(self.guard)
+        self.poll.start(200)
+        self.first.dateChanged.connect(self.filter_changed)
+        self.last.dateChanged.connect(self.filter_changed)
+        self.project.currentIndexChanged.connect(self.filter_changed)
+        self.keyword.textChanged.connect(self.new_keyword)
+        self.keyword.returnPressed.connect(self.start_search)
+        self.text_ok.toggled.connect(self.permission_changed)
+        self.search_button.clicked.connect(self.start_search)
+        self.cancel_button.clicked.connect(self.cancel_search)
+        self.finished.connect(self.wipe)
+        self.controls()
+
+    def current(self):
+        try:
+            return (not self.closed and windows.unlocked() and not getattr(self.host,"blocked",False)
+                    and self.allowed() is True and self.host.store.db is self.db)
+        except (OSError,ValueError,sqlite3.Error,RuntimeError):
+            return False
+
+    def active(self,epoch):
+        return self.current() and self.epoch==epoch and self.text_ok.isChecked()
+
+    def controls(self,*_):
+        from cue_search import PAGE_SIZE
+        selected=self.list.currentRow()
+        count=len(self.result.hits) if self.result is not None else 0
+        self.wave_button.setEnabled(0<=selected<len(self.visible) and not self.closed)
+        self.prev.setEnabled(self.offset>0)
+        self.next.setEnabled(self.offset+PAGE_SIZE<count)
+        self.up.setEnabled(count>0 and self.offset+selected>0)
+        self.down.setEnabled(count>0 and self.offset+selected<count-1)
+        self.search_button.setEnabled(not self.closed and self.text_ok.isChecked()
+                                      and bool(self.keyword.text().strip()) and self.runner is None)
+        self.cancel_button.setEnabled(self.runner is not None)
+
+    def reset(self):
+        self.epoch+=1
+        self.advance.stop()
+        runner,self.runner=self.runner,None
+        if runner:
+            runner.close()
+        self.result=self.scope=None
+        self.visible=()
+        self.offset=0
+        self.list.clear()
+        self.controls()
+
+    def invalidate(self):
+        from PySide6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.text_ok):
+            self.text_ok.setChecked(False)
+        self.reset()
+        self.note.setText("授权、片段版本、项目关联或原件已变化。旧搜索结果已清空，请重新授权搜索。")
+
+    def filter_changed(self,*_):
+        self.invalidate()
+
+    def new_keyword(self,*_):
+        if self.scope is not None or self.runner is not None or self.result is not None:
+            self.reset()
+            self.note.setText("搜索词已更改，请重新搜索。")
+        self.controls()
+
+    def permission_changed(self,granted):
+        if not granted:
+            self.reset()
+            self.note.setText("已撤销本次搜索文字授权，并清空结果。")
+        self.controls()
+
+    def start_search(self):
+        from datetime import datetime,time as walltime,timedelta
+        from cue_search import Scope,search_steps
+        if not self.current() or not self.text_ok.isChecked() or self.runner is not None:
+            return
+        first,last=self.first.date().toPython(),self.last.date().toPython()
+        if first>last:
+            self.note.setText("开始日期不能晚于截止日期。")
+            return
+        self.reset()
+        try:
+            # Convert both local midnights separately: daylight-saving shifts
+            # don't extend or shrink the UTC grant beyond the chosen days.
+            self.scope=Scope(datetime.combine(first,walltime.min).astimezone(),
+                             datetime.combine(last+timedelta(days=1),walltime.min).astimezone(),
+                             self.project.currentData(),True)
+        except ValueError:
+            self.note.setText("请选择有效的搜索日期。")
+            return
+        self.db_revision=self.db.total_changes
+        epoch=self.epoch
+        self.runner=search_steps(self.db,self.media,self.scope,self.keyword.text(),
+                                 active=lambda:self.active(epoch))
+        self.note.setText("正在搜索本机已校对片段，可取消。")
+        self.advance.start()
+        self.controls()
+
+    def pump(self):
+        from time import perf_counter
+        if not self.current():
+            self.reject()
+            return
+        if self.runner is None:
+            return
+        deadline=perf_counter()+.010
+        try:
+            for _ in range(16):
+                next(self.runner)
+                if perf_counter()>=deadline:
+                    break
+        except StopIteration as end:
+            self.runner=None
+            self.advance.stop()
+            if end.value.cancelled or not self.active(self.epoch):
+                self.invalidate()
+                return
+            self.result=end.value
+            if self.check_result():
+                self.show_page()
+        except (ValueError,sqlite3.Error,OSError,RuntimeError):
+            self.reset()
+            self.note.setText("无法完成搜索。请确认搜索词、日期和本机录音是否可用。")
+
+    def cancel_search(self):
+        self.reset()
+        self.note.setText("已取消，未保留部分结果。")
+
+    def check_result(self,rows=()):
+        from cue_search import data_current,still_current
+        if not self.active(self.epoch):
+            self.invalidate()
+            return False
+        try:
+            now=self.db.total_changes
+            if now!=self.db_revision and not data_current(self.db,self.result.hits):
+                self.invalidate()
+                return False
+            self.db_revision=now
+            stamps={}
+            if not all(still_current(self.db,self.media,self.scope,h,data=False,stamps=stamps)
+                       for h in rows):
+                self.invalidate()
+                return False
+            return True
+        except (ValueError,OSError,sqlite3.Error,RuntimeError):
+            self.invalidate()
+            return False
+
+    def guard(self):
+        if not self.current():
+            self.reject()
+        elif self.result is not None:
+            self.check_result(self.visible)
+
+    def show_page(self,index=-1):
+        from cue_search import PAGE_SIZE
+        if self.result is None:
+            return
+        hits=self.result.page(self.offset)
+        if not self.check_result(hits):
+            return
+        self.visible=hits
+        self.list.clear()
+        for hit in hits:
+            time=hit.start.astimezone().isoformat(sep=" ",timespec="seconds")
+            self.list.addItem(f"{time} · {hit.ref.start_ms}–{hit.ref.end_ms} 毫秒\n{hit.text}")
+        self.list.setCurrentRow(index)
+        count=len(self.result.hits)
+        page=self.offset//PAGE_SIZE+1
+        pages=max(1,(count+PAGE_SIZE-1)//PAGE_SIZE)
+        statement=(f"列出 {count} 条（达到搜索上限，非全部结果），请缩小范围。"
+                   if self.result.truncated else f"匹配 {count} 条已核对片段。")
+        if self.result.unavailable:
+            statement+=" 有无法核验的本机原件或片段，未展示其内容。"
+        self.note.setText(f"{statement} 第 {page}/{pages} 页。")
+        self.controls()
+
+    def turn(self,direction):
+        from cue_search import PAGE_SIZE
+        if self.result is None:
+            return
+        offset=self.offset+direction*PAGE_SIZE
+        if 0<=offset<len(self.result.hits):
+            self.offset=offset
+            self.show_page()
+
+    def step(self,direction):
+        from cue_search import PAGE_SIZE
+        if self.result is None:
+            return
+        index=self.offset+self.list.currentRow()+direction
+        if not 0<=index<len(self.result.hits):
+            return
+        page=index//PAGE_SIZE*PAGE_SIZE
+        if page==self.offset and self.check_result(self.visible):
+            self.list.setCurrentRow(index-page)
+        elif self.result is not None:
+            self.offset=page
+            self.show_page(index-page)
+
+    def open_hit(self,*_):
+        from segment_page import open_exact
+        i=self.list.currentRow()
+        if self.result is None or not 0<=i<len(self.visible) or not self.check_result(self.visible):
+            return
+        hit=self.visible[i]
+        scope,epoch=self.scope,self.epoch
+        if not open_exact(self,self.host,scope,hit.ref,lambda:self.active(epoch),
+                          relation=hit.relation,expected=hit):
+            if self.current():
+                self.invalidate()
+        else:
+            self.guard()
+
+    def wipe(self,*_):
+        from PySide6.QtCore import QSignalBlocker
+        self.closed=True
+        self.poll.stop()
+        self.reset()
+        with QSignalBlocker(self.keyword),QSignalBlocker(self.text_ok):
+            self.keyword.clear()
+            self.text_ok.setChecked(False)
+        self.project.clear()
+        self.note.clear()
