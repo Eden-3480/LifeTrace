@@ -141,12 +141,17 @@ class CompareDialog(QDialog):
         if self.worker is not None:
             self.worker.requestInterruption()
         for password in self.passwords:
-            password.clear()
+            password.setText("")
         self._clear_result()
 
     def done(self, code):
         self.open_for_result = False
         self._forget()
+        for i, combo in enumerate(self.choices):
+            combo.clear()
+            self.identities[i] = None
+            self.directories[i].setText("尚未选择文件夹")
+        self.status.setText("比较开始前无结果。")
         super().done(code)
 
     def open(self):
@@ -157,7 +162,7 @@ class CompareDialog(QDialog):
         if self.worker is not None:
             self._forget()
         else:
-            self.passwords[i].clear()
+            self.passwords[i].setText("")
             self._clear_result()
         self.status.setText("所选点已变化，请分别输入口令重新核验。")
 

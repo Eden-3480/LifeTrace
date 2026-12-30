@@ -180,7 +180,7 @@ class PointControls:
         try:
             self._point_guard()
             selected_path(directory,p,identity)
-            self.secret.clear()
+            self.secret.setText("")
             if self.path.text()==directory:
                 self.pin_points()
             else:

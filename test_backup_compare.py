@@ -159,7 +159,7 @@ class Comparisons(TestCase):
             for w,pw in zip(dlg.passwords,(PASSWORD,OTHER_PASSWORD)):
                 w.setText(pw)
             dlg.start_button.click()
-            self.assertTrue(all(not w.text() for w in dlg.passwords))
+            self.assertTrue(all(not w.text() and not w.isUndoAvailable() for w in dlg.passwords))
 
         def wait():
             until=monotonic()+12
@@ -211,6 +211,7 @@ class Comparisons(TestCase):
         page.lock()
         self.assertFalse(dlg.isVisible())
         self.assertIsNone(dlg.result)
+        self.assertTrue(all(not choice.count() for choice in dlg.choices))
         self.assertFalse(page.secret.text())
 
 
