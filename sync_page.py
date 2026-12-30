@@ -123,9 +123,9 @@ class SyncPage(QWidget):
         self.count = label("")
         self.remove = button("撤销选中设备", self.revoke, "danger")
         self.details = button("设备详情与历史", self.show_device_history)
-        layout.addLayout(row(self.count, None, self.details, button("联调报告与复测",self.show_diagnostics), self.remove))
         self.day_details = button("日期核对", self.show_daily_status)
-        layout.addLayout(row(self.day_details, None))
+        layout.addLayout(row(self.count, None, self.details, self.day_details,
+                             button("联调报告与复测",self.show_diagnostics), self.remove))
         self.devices = table(["设备名称", "类型", "最近确认", "累计新增", "重复跳过", "过期跳过", "本次异常"])
         self.devices.setSelectionMode(QAbstractItemView.SingleSelection)
         self.devices.itemSelectionChanged.connect(self.selection)
