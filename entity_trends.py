@@ -378,6 +378,8 @@ def project_history(db,scope,node,confirmed):
         view=memory_tasks.load(db,row[0])
         if not view or not view.task:continue
         for change in memory_tasks.history(db,row[0]):
+            # The legacy trend view has no separate checked-fragment text grant.
+            if change.draft.segment_origin is not None:continue
             stamp=datetime.fromisoformat(change.stamp).astimezone(UTC)
             keys={(r.kind,r.key) for r in change.draft.refs}
             if a<=stamp<b and keys & selected and keys <= allowed.keys() and all(memory_tasks.resolve(db,r).item is not None for r in change.draft.refs):

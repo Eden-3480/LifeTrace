@@ -3,10 +3,13 @@ import sqlite3
 import weakref
 
 from PySide6.QtCore import QProcess, QSignalBlocker, QTimer, Qt
+from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QInputDialog, QLabel, QListWidget,
-                               QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout)
+                               QPlainTextEdit, QPushButton, QSlider, QSpinBox, QVBoxLayout)
 
 import audio_segments as seg
+import audio_review
+from audio_review_page import Waveform
 from audio_evidence import RangePlayback, display, dispose_process, original_stamp, read_original
 import recording_review
 import windows
@@ -54,14 +57,17 @@ class SegmentEditor(QDialog):
         self.media=_media(host)
         self.db=host.store.db
         self.old=seg.get(self.db,source)
+        self.stamp=original_stamp(self.media,source.digest)
         self.items=list(self.old.segments if self.old else draft)
         self.suggestions=()
         self.suggested=False
         self.silence_ready=False
         self.analysis=None
+        self.wave_process=None
         self.closed=False
+        self.selection_epoch=0
         self.setWindowTitle("录音片段校对与定位")
-        self.resize(650,520)
+        self.resize(700,610)
         layout=QVBoxLayout(self)
         self.hint=_hint("以未更改的原件时间轴为准。先试听并核对时间码与文字，再勾选校对状态。"
                         "缺少时间码的文字请保存为普通转写笔记。")
@@ -69,6 +75,23 @@ class SegmentEditor(QDialog):
         self.list=QListWidget()
         self.list.setAccessibleName("录音片段列表")
         layout.addWidget(self.list,2)
+        self.wave=Waveform(source.duration_ms,self)
+        layout.addWidget(self.wave)
+        waves=QHBoxLayout()
+        layout.addLayout(waves)
+        self.wave_button=_button(waves,"加载波形",self.load_wave)
+        self.wave_cancel=_button(waves,"取消",self.abort_wave)
+        self.wave_cancel.setEnabled(False)
+        self.zoom=QCheckBox("局部30秒")
+        waves.addWidget(self.zoom)
+        self.pan=QSlider(Qt.Horizontal)
+        self.pan.setAccessibleName("波形局部窗口开始")
+        self.pan.setRange(0,max(0,source.duration_ms-30000))
+        self.pan.setEnabled(False)
+        waves.addWidget(self.pan,1)
+        self.zoom.toggled.connect(self.zoom_view)
+        self.pan.valueChanged.connect(self.pan_view)
+        self.wave.chosen.connect(self.drag_range)
         bounds=QHBoxLayout()
         layout.addLayout(bounds)
         self.a,self.b=QSpinBox(),QSpinBox()
@@ -87,9 +110,11 @@ class SegmentEditor(QDialog):
         self.apply_button=_button(editing,"应用当前修改",self.apply)
         self.split_button=_button(editing,"拆分（指定切点）",self.split)
         self.merge_button=_button(editing,"与下一段合并",self.merge)
+        self.add_button=_button(editing,"添加句",self.add_cue)
         self.loop=QCheckBox("循环播放")
         editing.addWidget(self.loop)
         self.player=RangePlayback(host,self.media)
+        self.loop.toggled.connect(self.player.stop)
         player_row=QHBoxLayout()
         layout.addLayout(player_row)
         self.listen=_button(player_row,"试听当前选段",self.play)
@@ -104,9 +129,19 @@ class SegmentEditor(QDialog):
         actions=QHBoxLayout()
         layout.addLayout(actions)
         _button(actions,"关闭",self.reject)
+        self.progress_button=_button(actions,"保存进度标记",self.save_progress)
+        self.project_button=_button(actions,"关联项目",lambda:self.project(False))
+        self.unproject_button=_button(actions,"撤销关联",lambda:self.project(True))
         actions.addStretch()
         _button(actions,"确认保存片段",self.commit)
         self.list.currentRowChanged.connect(self.select)
+        for key,direction in (("Alt+Left",-1),("Alt+Right",1)):
+            shortcut=QShortcut(QKeySequence(key),self)
+            shortcut.activated.connect(lambda d=direction:self.step(d))
+        self.checked.toggled.connect(lambda *_:self.update_projects())
+        self.wave_timeout=QTimer(self)
+        self.wave_timeout.setSingleShot(True)
+        self.wave_timeout.timeout.connect(self.abort_wave)
         for widget in (self.a,self.b,self.body):
             # Substantive changes invalidate a prior check. A user explicitly
             # re-checks AFTER editing; mere navigation never changes it.
@@ -119,19 +154,36 @@ class SegmentEditor(QDialog):
         self.live.timeout.connect(self.guard)
         self.live.start(200)
         self.finished.connect(self.wipe)
-        self.draw(0)
+        marker,_=audio_review.marker(self.host.store,source)
+        index=next((i for i,cue in enumerate(self.items)
+                    if marker and (cue.start_ms,cue.end_ms)==(marker.start_ms,marker.end_ms)),
+                   -1 if marker else 0)
+        self.draw(index)
+        if marker and index<0:
+            self.a.setValue(marker.start_ms)
+            self.b.setValue(marker.end_ms)
+            self.hint.setText("已恢复安全时间标记；未保存文字不恢复，请重新校对。")
 
     def current(self):
-        return (not self.closed and _ok(self.host,self.allowed) and seg.source(self.db,self.source.key)==self.source
-                and _file_available(self.media,self.source))
+        try:
+            return (not self.closed and _ok(self.host,self.allowed) and self.host.store.db is self.db
+                    and seg.source(self.db,self.source.key)==self.source and self.stamp is not None
+                    and original_stamp(self.media,self.source.digest)==self.stamp
+                    and seg.version(self.db,self.source)==(self.old.revision if self.old else None))
+        except (OSError,ValueError,sqlite3.Error,RuntimeError):
+            return False
 
     def guard(self):
         if not self.current():
             self.reject()
 
     def uncheck(self,*_):
+        self.selection_epoch+=1
         self.checked.setChecked(False)
         self.player.stop()
+        self.wave.selected(self.a.value(),self.b.value())
+        self.project_button.setEnabled(False)
+        self.unproject_button.setEnabled(False)
 
     def draw(self,index):
         with QSignalBlocker(self.list):
@@ -144,6 +196,7 @@ class SegmentEditor(QDialog):
         self.select(self.list.currentRow())
 
     def select(self,index):
+        self.selection_epoch+=1
         self.player.stop()
         cue=self.items[index] if 0<=index<len(self.items) else seg.Segment(0,self.source.duration_ms,"")
         with QSignalBlocker(self.a),QSignalBlocker(self.b),QSignalBlocker(self.body):
@@ -151,6 +204,10 @@ class SegmentEditor(QDialog):
             self.b.setValue(cue.end_ms)
             self.body.setPlainText(cue.text)
         self.checked.setChecked(cue.checked)
+        self.wave.selected(cue.start_ms,cue.end_ms)
+        if self.zoom.isChecked():
+            self.zoom_view(True)
+        self.update_projects()
         self.split_button.setEnabled(0<=index<len(self.items))
         self.merge_button.setEnabled(0<=index<len(self.items)-1)
         self.apply_button.setText("应用当前修改" if index>=0 else "添加有可信时间码的片段")
@@ -167,9 +224,10 @@ class SegmentEditor(QDialog):
         cue=self.candidate()
         if index>=0:
             values[index]=cue
-        elif cue.text.strip() and not values:
+        elif cue.text.strip():
             values.append(cue)
-            index=0
+            values.sort(key=lambda item:item.start_ms)
+            index=values.index(cue)
         else:
             return False
         try:
@@ -216,9 +274,155 @@ class SegmentEditor(QDialog):
         except ValueError as exc:
             self.hint.setText(str(exc))
 
+    def step(self,direction):
+        i=self.list.currentRow()
+        if 0<=i<len(self.items) and self.candidate()!=self.items[i] and not self.apply():
+            return
+        self.list.setCurrentRow(max(0,min(len(self.items)-1,i+direction)) if self.items else -1)
+
+    def add_cue(self):
+        self.list.setCurrentRow(-1)
+        self.select(-1)
+        if self.items:
+            self.a.setValue(self.items[-1].end_ms)
+            self.b.setValue(self.source.duration_ms)
+
+    def drag_range(self,a,b):
+        if not self.current():
+            self.reject()
+            return
+        self.a.setValue(a)
+        self.b.setValue(b)
+        self.uncheck()
+
+    def zoom_view(self,on):
+        self.pan.setEnabled(on)
+        if on:
+            self.pan.setValue(max(0,self.a.value()-15000))
+            self.pan_view(self.pan.value())
+        else:
+            self.wave.view(0,self.source.duration_ms)
+
+    def pan_view(self,left):
+        if self.zoom.isChecked():
+            self.wave.view(left,30000)
+
+    def load_wave(self):
+        if self.wave_process or not self.current():
+            return
+        runtime=recording_review.local_runtime()
+        if not runtime:
+            self.hint.setText("请本机准备 Python 与 PyAV；可继续手工输入时间。")
+            return
+        if not self.host.confirm("加载本机波形","仅将原件在本机内存解码，退出时清空。") or not self.current():
+            return
+        try:
+            raw,_=read_original(self.media,self.source.digest,self.stamp)
+        except (OSError,ValueError):
+            self.reject()
+            return
+        proc=self.wave_process=QProcess(self)
+        proc.setStandardErrorFile(QProcess.nullDevice())
+        proc.finished.connect(lambda code,_:self.wave_done(proc,code))
+        proc.errorOccurred.connect(lambda err:self.wave_done(proc,-1) if err==QProcess.FailedToStart else None)
+        self.wave_button.setEnabled(False)
+        self.wave_cancel.setEnabled(True)
+        self.wave_timeout.start(120000)
+        proc.start(runtime,["-I","-c",recording_review.WAVEFORM,str(self.source.duration_ms)])
+        if proc is self.wave_process:
+            proc.write(raw)
+            proc.closeWriteChannel()
+
+    def wave_done(self,proc,code):
+        if proc is not self.wave_process:
+            return
+        raw=bytes(proc.readAllStandardOutput())
+        self.abort_wave()
+        if not self.current():
+            self.reject()
+            return
+        try:
+            if code!=0:
+                raise ValueError()
+            peaks,active=recording_review.parse_waveform(raw,self.source.duration_ms)
+        except ValueError:
+            self.hint.setText("波形无法读取，仍可输入原件毫秒。")
+            return
+        self.wave.data(peaks,active)
+        self.hint.setText("蓝色为信号、灰底为估算静音；拖动选段，长录音可局部放大。Alt+左右键切换句子。")
+
+    def abort_wave(self,*_):
+        proc,self.wave_process=self.wave_process,None
+        self.wave_timeout.stop()
+        self.wave_button.setEnabled(True)
+        self.wave_cancel.setEnabled(False)
+        if proc:
+            dispose_process(proc)
+
+    def save_progress(self):
+        a,b=self.a.value(),self.b.value()
+        revision=self.old.revision if self.old else None
+        if not self.current() or not self.host.confirm("保存安全校对进度","仅保存原件版本、毫秒范围，不保存草稿、波形或授权。"):
+            return
+        if not self.current() or (a,b)!=(self.a.value(),self.b.value()):
+            return
+        try:
+            read_original(self.media,self.source.digest,self.stamp)
+            audio_review.save(self.host.store,self.source,a,b,revision)
+            self.hint.setText("安全时间标记已保存；重新授权后继续校对。")
+        except (ValueError,OSError,sqlite3.Error):
+            self.hint.setText("进度无法保存；请检查保留期、原件与转写版本。")
+
+    def selected_ref(self):
+        if not self.old or not self.current():
+            return None
+        cue=self.candidate()
+        if not cue.checked or cue not in self.old.segments:
+            return None
+        return seg.confirmed_ref(self.db,self.source,cue.start_ms,cue.end_ms)
+
+    def update_projects(self):
+        ready=bool(self.selected_ref())
+        self.project_button.setEnabled(ready)
+        self.unproject_button.setEnabled(ready)
+
+    def project(self,remove):
+        ref=self.selected_ref()
+        if not ref:
+            return
+        try:
+            import project_relations as relations
+            choices=relations.choices(self.db)
+            if remove:
+                linked=set(relations.associations(self.db,ref))
+                choices=tuple(x for x in choices if x[0] in linked)
+            if not choices:
+                self.hint.setText("没有可选的已确认项目或关联。")
+                return
+            labels=[label for _,label in choices]
+            label,ok=QInputDialog.getItem(self,"选择已确认项目","明确选择项目身份",labels,0,False)
+            if not ok or not self.current() or self.selected_ref()!=ref:
+                return
+            pid=choices[labels.index(label)][0]
+            action="撤销关联" if remove else "确认关联"
+            if not self.host.confirm(action,"仅对当前已校对、已保存的片段与所选项目执行此操作。"):
+                return
+            if not self.current() or self.selected_ref()!=ref:
+                return
+            read_original(self.media,self.source.digest,self.stamp)
+            if remove:
+                relations.disassociate(self.host.store,pid,ref)
+            else:
+                relations.associate(self.host.store,pid,ref)
+            self.hint.setText(action+"完成。")
+        except (ImportError,ValueError,OSError,sqlite3.Error):
+            self.hint.setText("项目、片段或原件已变化，未修改项目关联。")
+
     def play(self):
         a,b=self.a.value(),self.b.value()
-        self.player.start(self.source,((a,b),),self.current,self.loop.isChecked())
+        epoch=self.selection_epoch
+        self.player.start(self.source,((a,b),),lambda:self.current() and self.selection_epoch==epoch and
+                          (a,b)==(self.a.value(),self.b.value()),self.loop.isChecked())
 
     def analyze(self):
         if self.analysis or not self.current():
@@ -295,9 +499,11 @@ class SegmentEditor(QDialog):
     def commit(self):
         if not self.apply():
             return
-        if not self.host.confirm("确认保存录音片段","仅在本机加密库保存片段。未勾选校对的文字不会进入回查或归档；原件不会改写。"):
+        pending=tuple(self.items)
+        candidate=self.candidate()
+        if not self.host.confirm("确认保存录音片段","在本机加密库保存片段及本次安全时间标记。未勾选校对的文字不会进入回查或归档；原件不会改写。"):
             return
-        if not self.current():
+        if not self.current() or tuple(self.items)!=pending or self.candidate()!=candidate:
             self.reject()
             return
         try:
@@ -308,6 +514,12 @@ class SegmentEditor(QDialog):
             self.hint.setText(str(exc) if isinstance(exc,ValueError) else "无法保存片段，请核对本机存储。")
             return
         self.hint.setText("已保存片段；原件未改变。")
+        if audio_review.retained(self.host.store,self.source):
+            try:
+                audio_review.save(self.host.store,self.source,candidate.start_ms,candidate.end_ms,self.old.revision)
+            except (OSError,ValueError,sqlite3.Error):
+                self.hint.setText("片段已保存；安全时间标记未保存，可另行重试。")
+        self.update_projects()
 
     def wipe(self,*_):
         self.closed=True
@@ -315,11 +527,15 @@ class SegmentEditor(QDialog):
             modal.setTextValue('')
             modal.reject()
         self.live.stop()
+        self.abort_wave()
+        self.wave.clear()
         self.abort()
         self.player.stop()
         self.items.clear()
         self.suggestions=()
         self.old=None
+        self.a.setValue(0)
+        self.b.setValue(0)
         with QSignalBlocker(self.list),QSignalBlocker(self.body):
             self.list.clear()
             self.body.clear()

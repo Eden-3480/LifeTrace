@@ -37,6 +37,8 @@ class Draft:
     project: str = ""
     people: tuple[str, ...] = ()
     refs: tuple[review_sources.Reference, ...] = ()
+    segment_origin: tuple | None = None
+    segment_blocked: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,7 +110,15 @@ def clean(draft):
             or not all(isinstance(k,str) and 0<len(k)<=512 and "\0" not in k for k in r.key)
             or len(bytes.fromhex(r.revision))!=32 or r.end.utcoffset() is None):
             raise ValueError("来源引用格式无效。")
-    return Draft(title,detail,project,people,refs)
+    origin=draft.segment_origin
+    if type(draft.segment_blocked) is not bool or draft.segment_blocked and origin is None:
+        raise ValueError("片段项目任务绑定无效。")
+    if origin is not None:
+        from project_relations import validate_row
+        origin=validate_row(origin)
+        if len(refs)!=1 or refs[0].kind!="audio" or refs[0].key!=(origin[1],):
+            raise ValueError("片段项目任务必须保留其唯一原件引用。")
+    return Draft(title,detail,project,people,refs,origin,draft.segment_blocked)
 
 
 def _pack(draft):
@@ -120,6 +130,8 @@ def _pack(draft):
     blocked=[i for i,r in enumerate(draft.refs) if r.blocked]
     if blocked:
         data.update(version=2,blocked=blocked)
+    if draft.segment_origin is not None:
+        data.update(version=3,segment_origin=list(draft.segment_origin),segment_blocked=draft.segment_blocked)
     return hub.dump(data)
 
 
@@ -127,15 +139,20 @@ def _unpack(raw):
     if len(raw)>100_000:
         raise ValueError("任务内容无法读取。")
     data=json.loads(raw)
-    if data["version"] not in (1,2):
+    if data["version"] not in (1,2,3):
         raise ValueError("任务索引版本无法读取。")
-    blocked=data.get("blocked",[]) if data["version"]==2 else []
+    blocked=data.get("blocked",[]) if data["version"] in (2,3) else []
+    if data["version"]==3:
+        if not isinstance(data.get("segment_origin"),list) or type(data.get("segment_blocked")) is not bool:
+            raise ValueError("片段项目任务索引不可读。")
+        origin=tuple(data["segment_origin"]);segment_blocked=data["segment_blocked"]
+    else:origin=None;segment_blocked=False
     if (not isinstance(blocked,list) or
             any(type(i) is not int or not 0<=i<len(data["refs"]) for i in blocked)):
         raise ValueError("任务引用不可读取。")
     refs=tuple(review_sources.Reference(k,tuple(key),bytes.fromhex(rev).hex(),datetime.fromisoformat(end),i in blocked)
                for i,(k,key,rev,end) in enumerate(data["refs"]))
-    return clean(Draft(data["title"],data["detail"],data["project"],tuple(data["people"]),refs))
+    return clean(Draft(data["title"],data["detail"],data["project"],tuple(data["people"]),refs,origin,segment_blocked))
 
 
 def _fingerprint(row):
@@ -267,6 +284,8 @@ def _history(db, task):
                 or entries[-1].state!=initial):
             raise ValueError("incomplete history")
         for newer,older in zip(entries,entries[1:]):
+            if (newer.draft.segment_origin,newer.draft.segment_blocked)!=(older.draft.segment_origin,older.draft.segment_blocked):
+                raise ValueError("片段项目来源被重新绑定")
             if newer.action=="修订":
                 if newer.state!=older.state or newer.draft==older.draft:
                     raise ValueError("invalid edit")
@@ -295,16 +314,17 @@ def create(store, kind, draft, day=None):
     day=day or date.today().isoformat()
     _check_date(store,day)
     draft=clean(draft)
+    if draft.segment_origin is not None:raise ValueError("片段项目任务仅能通过明确候选确认创建。")
     _verify(store.db,draft.refs)
     task=Task(str(uuid.uuid4()),day,kind,"open" if kind=="task" else "active",1,draft)
     return _write(store,task,"新建",None)
 
 
-def _report_draft(ref, quote):
+def _report_draft(ref, quote, segment_origin=None):
     # Only these types provide original action text to the report builder.
     if ref.kind not in {"notes", "audio"} or ref.blocked:
         raise ValueError("待办建议缺少可核对的原始来源。")
-    return clean(Draft(quote[:100], quote, refs=(ref,)))
+    return clean(Draft(quote[:100], quote, refs=(ref,),segment_origin=segment_origin))
 
 
 def _matching_report_task(db, draft):
@@ -312,14 +332,14 @@ def _matching_report_task(db, draft):
     if not _has(db):
         return None
     ref=draft.refs[0]
-    row=db.execute("""
-        SELECT n.id FROM memory_task_items t
+    rows=db.execute("""
+        SELECT n.id,h.payload FROM memory_task_items t
         JOIN memory_task_history h ON h.note_id=t.note_id AND h.seq=1
         JOIN notes n ON n.id=t.note_id
         WHERE t.kind='task' AND h.action='新建' AND h.state='open'
         AND substr(n.title,1,?)=?
         AND CASE WHEN json_valid(h.payload) THEN
-            json_extract(h.payload,'$.version') IN (1,2)
+            json_extract(h.payload,'$.version') IN (1,2,3)
             AND coalesce(json_array_length(h.payload,'$.blocked'),0)=0
             AND json_extract(h.payload,'$.detail')=?
             AND json_array_length(h.payload,'$.refs')=1
@@ -327,9 +347,14 @@ def _matching_report_task(db, draft):
             AND json_extract(h.payload,'$.refs[0][1]')=?
             AND json_extract(h.payload,'$.refs[0][2]')=?
         ELSE 0 END
-        ORDER BY n.day,n.stamp,n.id LIMIT 1
-        """, (len(PREFIX),PREFIX,draft.detail,ref.kind,hub.dump(list(ref.key)),ref.revision)).fetchone()
-    return load(db,row[0]) if row else None
+        ORDER BY n.day,n.stamp,n.id
+        """, (len(PREFIX),PREFIX,draft.detail,ref.kind,hub.dump(list(ref.key)),ref.revision))
+    for uid,payload in rows:
+        try:initial=_unpack(payload)
+        except (ValueError,TypeError,KeyError):continue
+        if initial.segment_origin==draft.segment_origin and not initial.segment_blocked:
+            return load(db,uid)
+    return None
 
 
 def report_task(db, ref, quote):
@@ -339,11 +364,15 @@ def report_task(db, ref, quote):
     return _matching_report_task(db,draft)
 
 
-def create_report_task(store, ref, quote):
+def create_report_task(store, ref, quote, *, segment_origin=None):
     """Confirm an authorized report suggestion, reusing an exact prior task."""
     day=date.today().isoformat()
-    draft=_report_draft(ref,quote)
+    draft=_report_draft(ref,quote,segment_origin)
     _verify(store.db,draft.refs)
+    if draft.segment_origin is not None:
+        from project_relations import read_origin
+        cue=read_origin(store.db,draft.segment_origin)
+        if not cue or not cue.text or quote not in cue.text:raise ValueError("片段项目关联或候选原文已失效。")
     task=Task(str(uuid.uuid4()),day,"task","open",1,draft)
     result=_write(store,task,"新建",None,dedupe_report=True)
     return result,isinstance(result,Task)
@@ -351,8 +380,13 @@ def create_report_task(store, ref, quote):
 
 def revise(store, uid, expected, draft):
     old=_current(store.db,uid,expected)
+    if old.draft.segment_origin is not None:
+        if tuple(draft.refs)!=old.draft.refs or draft.segment_origin not in (None,old.draft.segment_origin):
+            raise ValueError("已确认片段项目任务不能改绑来源；请另建任务。")
+        draft=replace(draft,segment_origin=old.draft.segment_origin,segment_blocked=old.draft.segment_blocked)
+    elif draft.segment_origin is not None:raise ValueError("普通任务不能改绑片段项目来源。")
     draft=clean(draft)
-    _verify(store.db,draft.refs)
+    if old.draft.segment_origin is None:_verify(store.db,draft.refs)
     if draft==old.draft:
         return old
     return _write(store,replace(old,revision=old.revision+1,draft=draft),"修订",old)
@@ -395,6 +429,11 @@ def _write(store,task,action,old,*,dedupe_report=False):
     blob=_pack(task.draft)
     db.execute("BEGIN IMMEDIATE")
     try:
+        if dedupe_report and task.draft.segment_origin is not None:
+            from project_relations import read_origin
+            cue=read_origin(db,task.draft.segment_origin)
+            if cue is None or not cue.text or task.draft.detail not in cue.text:
+                raise ValueError("片段项目关联或候选已失效。")
         # Re-check under the same write transaction as the insertion, without
         # writing a duplicate index or copying any extra source text to disk.
         if dedupe_report and (existing := _matching_report_task(db,task.draft)):

@@ -9,6 +9,7 @@ import migration
 import evidence_migration as evidence
 import memory_migration as memory_index
 import windows
+from backup_points_page import PointControls, segment_project_notice
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +30,8 @@ def filename(include_audio=False,include_links=False,include_refs=False,*,memory
         audio_archive.NAME if include_audio else NAME)
     if include_refs:
         name=name.replace(".lta","-Evidence-v1.lta")
-    return name.replace(".lta","-Memory-v1.lta") if memory_index.selection(memory_options) else name
+    options=memory_index.selection(memory_options)
+    return name.replace(".lta",f"-Memory-v{memory_index.version(options)}.lta") if options else name
 
 
 def tables(include_audio,include_links=False,include_refs=False,*,memory_options=()):
@@ -115,7 +117,10 @@ def rehearse(directory,password,expected=None,include_audio=False,records=None,i
 
 
 def _write(store,path,password,expected,restore,records,include_audio,create,rehearsal=False,
-           include_links=False,preview_only=False,confirmed=None,include_refs=False,memory_options=()):
+           include_links=False,preview_only=False,confirmed=None,include_refs=False,memory_options=(),
+           point_name=None, guard=None):
+    if guard:
+        guard()
     mode = "ro" if restore else "rw"
     with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=1)) as disk, disk:
         disk.execute("PRAGMA trusted_schema=OFF")
@@ -140,10 +145,14 @@ def _write(store,path,password,expected,restore,records,include_audio,create,reh
         if include_refs:
             header += b"-evidence-refs-v1"
         if memory_options:
-            header += b"-memory-v1"
+            header += f"-memory-v{memory_index.version(memory_options)}".encode()
+        if point_name:
+            # The identity, timestamp and declared scope are authenticated, not
+            # merely inferred from an editable filename.
+            header += b"-point-v1\0"+point_name.encode("ascii")
         if not create:
             owner = unseal(cipher, header + digest(blocks), proof)
-            archived=memory_index.archived_options(owner) if memory_options else ()
+            archived=memory_index.archived_options(owner,version=memory_index.version(memory_options)) if memory_options else ()
             if memory_options:
                 if not restore and archived!=memory_options:
                     raise ValueError("归档中已选择不同分项；请选择另一目录以防覆盖。")
@@ -200,10 +209,14 @@ def _write(store,path,password,expected,restore,records,include_audio,create,reh
                 raise ValueError("pending database transaction")
             before=store.db.serialize()
             def apply(db,existing,incoming,install=None):
-                count=merge(db,existing,incoming,install,reset_access=bool(memory_options))
+                if guard:
+                    guard()
+                count=merge(db,existing,incoming,install,reset_access=bool(memory_options or point_name))
                 # Finish the archive read before the only durable target write.
                 # Any source-volume error until this point leaves the target intact.
                 disk.commit()
+                if guard:
+                    guard()
                 if count or db.total_changes!=plan.stamp[1]:
                     store.flush()
                 return count
@@ -237,7 +250,7 @@ def _write(store,path,password,expected,restore,records,include_audio,create,reh
             disk.execute("DELETE FROM header")
             disk.execute("INSERT INTO header VALUES(?,?)",
                          (salt, seal(cipher, header + digest(blocks),
-                          {"version":1,"owner":store.device,"components":sorted(memory_options)}
+                          {"version":memory_index.version(memory_options),"owner":store.device,"components":sorted(memory_options)}
                           if memory_options else store.device)))
         return count, salt
 
@@ -284,8 +297,9 @@ def merge(db, current, incoming, install=None, *, reset_access=False):
             if k[0] in evidence.TABLES and current.get(k)!=row:
                 evidence.install(db,k[0],row)
                 count+=1
-        for k,row in incoming.items():
-            if k[0] in memory_index.TABLES and current.get(k)!=row:
+        indexes=((k,row) for k,row in incoming.items() if k[0] in memory_index.TABLES)
+        for k,row in sorted(indexes,key=lambda item: memory_index.dependency_order(item[0])):
+            if current.get(k)!=row:
                 memory_index.install(db,k[0],row)
                 count+=1
         if reset_access:
@@ -331,7 +345,7 @@ class Writer(QThread):
             self.params = None
 
 
-class ArchivePage(QWidget):
+class ArchivePage(QWidget,PointControls):
     def __init__(self, w):
         super().__init__()
         self.w = w
@@ -370,12 +384,19 @@ class ArchivePage(QWidget):
         options=QGridLayout()
         self.memory_checks={}
         for i,(key,title) in enumerate((("tasks","任务与决定历史"),("projects","已确认项目关系"),
-                                        ("reports","报告来源引用"),("segments","已校对录音片段"))):
+                                        ("reports","报告来源引用"),("segments","已校对录音片段"),
+                                        ("segment_projects","片段项目关系"))):
             check=QCheckBox(title)
             check.toggled.connect(self.mode)
             options.addWidget(check,i//2,i%2)
             self.memory_checks[key]=check
         layout.addLayout(options)
+        self.segment_project_hint=QLabel()
+        self.segment_project_hint.setTextFormat(Qt.PlainText)
+        self.segment_project_hint.setWordWrap(True)
+        self.segment_project_hint.hide()
+        layout.addWidget(self.segment_project_hint)
+        self.memory_checks["segment_projects"].setToolTip("需要无线录音原件、已确认项目关系、已校对录音片段同时入包。")
         privacy=QLabel("历史版本可能含已修改的文字。完整记忆归档不含配对、设置、密钥、授权或会话。"
                        "录音原件需另选；无原件时不恢复片段正文。换机后须重新配对和授权。")
         privacy.setWordWrap(True)
@@ -401,7 +422,7 @@ class ArchivePage(QWidget):
         self.auto.toggled.connect(self.toggle)
         layout.addWidget(self.auto)
         warning = QLabel("手动和自动归档都会同步本机的修改、删除和到期清理，仅保留最新快照。"
-                         "如需保留历史版本，请先复制归档。恢复的数据仍受本机保留期限制。")
+                         "历史备份点需另行主动创建，恢复的数据仍受本机保留期限制。")
         warning.setWordWrap(True)
         layout.addWidget(warning)
         actions = QHBoxLayout()
@@ -415,6 +436,7 @@ class ArchivePage(QWidget):
         self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.point_controls(layout)
         layout.addStretch()
 
     def memory_options(self):
@@ -424,6 +446,9 @@ class ArchivePage(QWidget):
         self.disarm()
         self.heading.setText("便携归档   /   "+filename(self.media.isChecked(),self.links.isChecked(),self.refs.isChecked(),
                                                   memory_options=self.memory_options()))
+        notice=segment_project_notice(self.media.isChecked(),self.memory_options())
+        self.segment_project_hint.setText(notice)
+        self.segment_project_hint.setVisible(bool(notice))
         self.status.setText("已切换归档文件，自动归档已关闭")
 
     def choose(self):
@@ -431,6 +456,7 @@ class ArchivePage(QWidget):
         if folder:
             self.lock()
             self.path.setText(folder)
+            self.pin_points()
 
     def disarm(self):
         self.generation += 1
@@ -442,6 +468,7 @@ class ArchivePage(QWidget):
         self.disarm()
         self.secret.clear()
         self.status.setText("已清除口令，自动归档已关闭")
+        self.point_clear()
 
     def toggle(self, enabled):
         if enabled:
@@ -466,11 +493,15 @@ class ArchivePage(QWidget):
             self.status.setText("写入或恢复演练失败，自动归档已关闭。请检查移动盘、空间、口令、归档完整性和来源设备。")
             return
         if job.check_only:
-            self.status.setText(f"{datetime.now():%H:%M:%S}   只读恢复演练通过，校验 {job.result[0]} 行。本机库未改动。")
+            notice=segment_project_notice(self.media.isChecked(),self.memory_options())
+            self.status.setText(f"{datetime.now():%H:%M:%S}   只读恢复演练通过，校验 {job.result[0]} 行。本机库未改动。"
+                                +("\n"+notice if notice else ""))
             return
         count,self.identity = job.result
         self.last_changes = job.changes
-        self.status.setText(f"{datetime.now():%H:%M:%S}   已归档，变更 {count} 条。恢复演练通过。")
+        notice=segment_project_notice(self.media.isChecked(),self.memory_options())
+        self.status.setText(f"{datetime.now():%H:%M:%S}   已归档，变更 {count} 条。恢复演练通过。"
+                            +("\n"+notice if notice else ""))
 
     def restore(self):
         if self.busy():
@@ -494,6 +525,16 @@ class ArchivePage(QWidget):
             return
         try:
             if not restore:
+                notice=segment_project_notice(self.media.isChecked(),self.memory_options())
+                if ("无法恢复" in notice and not check_only and self.identity is None):
+                    generation=self.generation
+                    if QMessageBox.question(self,"确认部分归档",notice+"\n仍按当前范围写入？",
+                            QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                        self.disarm()
+                        self.status.setText("已取消部分归档，未写入。")
+                        return
+                    if generation!=self.generation:
+                        return
                 self.status.setText("正在只读恢复演练，本机库不会改变。" if check_only else
                                     "正在写入并进行恢复演练，请勿拔出设备。")
                 self.worker = Writer(self,check_only)
@@ -517,7 +558,8 @@ class ArchivePage(QWidget):
             impact="\n继续将暂停采集，只合并按本机期限保留的归档内容。" if options else "\n继续将暂停采集，按本机期限清理并合并。"
             if options:
                 impact+="将停止接收、撤销本机设备配对和本地 MCP 会话，完成后须重新配对和授权。"
-            if QMessageBox.question(self,"合并恢复预览",plan.summary()+impact+"是否继续？",
+            notice=segment_project_notice(media,options)
+            if QMessageBox.question(self,"合并恢复预览",plan.summary()+("\n"+notice if notice else "")+impact+"是否继续？",
                         QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
                 self.status.setText("已取消合并，本机记录未改动。")
                 return

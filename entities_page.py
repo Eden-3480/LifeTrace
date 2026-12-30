@@ -562,7 +562,11 @@ class ScopedRelations(QDialog):
     def projects(self):
         with QSignalBlocker(self.project):
             self.project.clear()
-            for key,name in sorted({(e.entity_id,e.name) for e in self.links if e.kind=='项目'}):self.project.addItem(f'{name} [{key[:6]}]',key)
+            from project_review import projects
+            ordinary={(e.entity_id,e.name) for e in self.links if e.kind=='项目'}
+            known={k:n for k,n in ordinary}
+            if (self.scope.last-self.scope.first).days<90:known.update(projects(self.db(),self.scope))
+            for key,name in sorted(known.items()):self.project.addItem(f'{name} [{key[:6]}]',key)
         self.project_changed()
 
     def render_trends(self,*_):

@@ -86,6 +86,38 @@ final class MediaUpload {
         return pos;
     }
 
+    record Receipt(String state,int offset) {}
+    static boolean receiptSupported(String status) {
+        return Pattern.compile("\\\"media_receipt\\\":1(?:,|})").matcher(status).find();
+    }
+    /** No upload or queue acknowledgement. The optional capability is checked before POST. */
+    static Receipt receipt(Transport server,String token,String status,String digest,int size,String title,String stamp,boolean awaiting,
+                           Transport.Guard guard) throws Exception {
+        if (!receiptSupported(status)) return new Receipt("unknown",-1);
+        guard.check();
+        String quotedTitle="\""+title.replace("\\","\\\\").replace("\"","\\\"")+"\"";
+        String body="{\"v\":1,\"sha256\":\""+digest+"\",\"size\":"+size+
+            ",\"title\":"+quotedTitle+",\"start\":\""+stamp+"\",\"awaiting\":"+awaiting+"}";
+        String response;
+        try { response=server.post("media/receipt",token,body); }
+        catch (Transport.Failure e) {
+            if (e.status==401) throw e;
+            return new Receipt("unknown",-1);
+        }
+        guard.check();
+        Matcher match=Pattern.compile("\\{(?:\\\"offset\\\":([0-9]{1,9}),)?\\\"ok\\\":true,\\\"state\\\":\\\"(missing|partial|received|conflict|unknown)\\\"\\}").matcher(response);
+        if (!match.matches()) return new Receipt("unknown",-1);
+        String state=match.group(2);
+        int offset=match.group(1)==null ? -1 : Integer.parseInt(match.group(1));
+        boolean valid=switch(state) {
+            case "missing" -> offset==0;
+            case "partial" -> offset>0 && offset<=size && (offset==size || offset%BLOCK==0);
+            case "received" -> offset==size;
+            default -> offset==-1;
+        };
+        return valid ? new Receipt(state,offset) : new Receipt("unknown",-1);
+    }
+
     void send(Transport server,String token,String quotedTitle,String start,Progress progress) throws Exception {
         send(server,token,quotedTitle,start,progress,()->{});
     }

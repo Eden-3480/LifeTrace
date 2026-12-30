@@ -6,6 +6,15 @@ import hub
 
 CHECK_AGE = 600
 MAX_COUNT = 10000
+RECEIPT_ROUTE = "/api/v1/media/receipt"
+RECEIPT_LIMIT = 20
+RECORDING_STATES = {
+    "missing": ("缺少分片", "设备继续待传；请保留原件和开始时间"),
+    "partial": ("已收到部分分片 / 待最终校验", "设备继续待传；按电脑确认偏移续传"),
+    "received": ("已完整接收并校验", "设备继续待传以核对最终确认，不要另改时间"),
+    "conflict": ("录音标识或元数据冲突", "保留本机原件；核对大小、开始时间及配对后处理，不强行覆盖"),
+    "unknown": ("无法核验", "检查电脑接收、存储、保留期和版本后重新核对"),
+}
 CHECK_ROUTE = "/api/v1/sync/self-check"
 SOURCES = {"usage": "应用使用", "steps": "步数", "calories": "活动热量", "sleep": "睡眠",
            "exercise": "运动", "heart_rate": "心率", "spo2": "血氧", "recording": "录音原件"}

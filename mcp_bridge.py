@@ -21,6 +21,7 @@ tool("get_timeline","Read authorized timeline with clipped non-overlapping total
 tool("get_source","Recheck a session reference and return a bounded excerpt.",{"ref":{"type":"string"}},["ref"])]
 PROJECT_TOOL=tool("get_project_review","Read the explicitly granted project's verified evidence and history. The project is fixed by the desktop grant.",
                   base,["first","last","sources"])
+COMPARISON_TOOL=tool("get_project_comparison","Read two complete consecutive Monday-to-Sunday weeks for the separately granted project.",base,["first","last","sources"])
 
 def emit(value):
     sys.stdout.buffer.write(json.dumps(value,ensure_ascii=False,separators=(",",":")).encode("utf-8")+b"\n")
@@ -55,7 +56,7 @@ def serve(client):
             elif ready and method=="tools/list":
                 try:
                     profile=client.call("_tool_profile",{})
-                    response["result"]={"tools":[*TOOLS,PROJECT_TOOL] if profile.get("project_review") is True else TOOLS}
+                    response["result"]={"tools":[*TOOLS]+([PROJECT_TOOL] if profile.get("project_review") is True else [])+([COMPARISON_TOOL] if profile.get("project_comparison") is True else [])}
                 except ValueError as exc:
                     # An authorized older broker has no profile command. It
                     # supports only the original three tools; never infer an
@@ -70,7 +71,7 @@ def serve(client):
                 params=req.get("params",{})
                 try:
                     name=params["name"]
-                    if name not in {x["name"] for x in (*TOOLS,PROJECT_TOOL)}:raise ValueError("UNKNOWN_TOOL")
+                    if name not in {x["name"] for x in (*TOOLS,PROJECT_TOOL,COMPARISON_TOOL)}:raise ValueError("UNKNOWN_TOOL")
                     value=client.call(name,params.get("arguments",{}))
                     response["result"]={"content":[{"type":"text","text":json.dumps(value,ensure_ascii=False)}],
                                         "structuredContent":value}

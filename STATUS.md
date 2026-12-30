@@ -2,11 +2,18 @@
 
 开工入口为 [AGENTS.md](AGENTS.md)。以下记录主线已合并的功能和验收缺口。进行中的任务以 [Issues](https://github.com/Eden-3480/LifeTrace/issues) 和 [PR](https://github.com/Eden-3480/LifeTrace/pulls) 最新记录为准。
 
-## 2.2.0 · 开发与候选验收
+## 2.3.0 · 开发与候选验收
 
-- [PR #23](https://github.com/Eden-3480/LifeTrace/pull/23) 首轮独立验收发现三项缺陷、四条失败复现，原分支补充修复与自动化回归；保持等待 Codex 独立复验和维护者审查，CI 结果以最终 PR head 为准。
+- [任务 #24](https://github.com/Eden-3480/LifeTrace/issues/24) 从最新 main 0b3060e5c3f764ab78dc98bc3d8f2917c1b18be3 开始，四条独立工作线与 dot/lifetrace-v2.3 集成分支。逐条收件、波形校对与项目关联、双周对比、独立历史备份点和隔离演练。保留全部 v2.2 回归，四线实现与共享真实合成跨周联调已完成；本候选须以最终 SHA 的双 CI、完整测试报告、独立验收与维护者审查为准，不自行合并、打标签或发布。
 
-- 从 [main fa80d1b](https://github.com/Eden-3480/LifeTrace/commit/fa80d1be8a33e640a67a9c7c1b74e0d21ae5f625)（[主线 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52493239691) 成功）认领 [#22](https://github.com/Eden-3480/LifeTrace/issues/22)，四线独立工作树，独立集成分支 dot/lifetrace-v2.2。待实际验收与维护者审查；未合并、未发布。
+- PR #25 首轮 Codex 独立验收发现一项 P1（同一录音不同片段的待办跨项目泄漏）。已修复准确的片段来源、去重及历史恢复边界，原复现已通过；以最终 SHA、独立复验报告为准，不自行合并、打标签或发布。
+
+- 第二轮独立验收：原三条隔离回归通过，另发现旧历史点重放已撤销关系。已增加持久退休 ID 和认证归档处理、目标侧旧库孤立来源保护及重放回归；97a18ee 同 SHA 双 CI 已通过，Codex 第三轮完整 482/482 与原 5 条均通过，但发现旧关联 A 撤销并在同一片段重新确认为 B 后，新归档向未修改的目标库导入发生 P2 误冲突。当前修复保留独立本地冲突与权限保护，待最终 SHA 全量、双 CI 与第四轮独立复验。
+
+## 2.2.0 · 已发布 / 已合入
+
+- [PR #23](https://github.com/Eden-3480/LifeTrace/pull/23) 已合入 main 0b3060e，与 [v2.2.0 正式发布](https://github.com/Eden-3480/LifeTrace/releases/tag/v2.2.0) 同 SHA，文件树与独立验收 4aa6227 完全一致。[主线 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52511410118)、[标签 CI](https://github.com/Eden-3480/LifeTrace/actions/runs/52513300665) 双端成功。
+- 首轮三项缺陷修复后原 4/4，独立完整回归 419/419（含可选离线合成 Whisper）；Windows 正式附件与校验通过。现场真机、实际网络、安装、物理硬盘及跨账户等仍单列，不将合成测试称为实机验收。
 
 ## 2.1.0 · 已发布 / 已合入
 

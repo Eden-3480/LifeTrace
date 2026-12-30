@@ -105,7 +105,7 @@ def metrics(items,lo,hi):
 
 class Session:
     def __init__(self,db,first,last,sources,*,zone=None,unlocked=lambda:False,
-                 project=None,history=False,text=False):
+                 project=None,history=False,text=False,comparison=False):
         self.db=db
         self.first,self.last=range_days(first,last)
         self.sources=kinds(sources)
@@ -115,6 +115,9 @@ class Session:
         self.refs={}
         self.cursors={}
         self.project=project
+        self.comparison=comparison is True
+        if self.comparison and (project is None or self.first.weekday()!=0 or (self.last-self.first).days!=13):
+            raise Denied("COMPARISON_NOT_GRANTED")
         self.history=history is True and "notes" in self.sources
         self.text=text is True and "audio" in self.sources
         if project is not None:
@@ -148,12 +151,14 @@ class Session:
             self.refs.pop(next(iter(self.refs)))
         return key
 
-    def _project_review(self,args):
+    def _project_review(self,args,comparison=False):
         if self.project is None:
             raise Denied("UNKNOWN_TOOL")
         if set(args)-{"first","last","sources","limit","cursor"}:
             raise Denied("INVALID_ARGUMENTS")
         first,last,sources=self.scope(args)
+        if comparison and (not self.comparison or first!=self.first or last!=self.last):
+            raise Denied("COMPARISON_NOT_GRANTED")
         limit=args.get("limit",10)
         cursor=args.get("cursor")
         if type(limit)!=int or not 1<=limit<=20:
@@ -166,14 +171,15 @@ class Session:
         history=self.history and "notes" in sources
         text=self.text and "audio" in sources
         try:
-            result=project_review.build(self.db,scope,self.project,history=history,text=text)
+            query=project_review.compare if comparison else project_review.build
+            result=query(self.db,scope,self.project,history=history,text=text)
         except ValueError as exc:
             if cursor:
                 self.cursors.pop(cursor,None)
                 raise Denied("CURSOR_EXPIRED") from exc
             # Public codes only; details can contain private text from parsing.
             raise Denied("PROJECT_NO_EVIDENCE_OR_BUDGET") from exc
-        key=("get_project_review",scope,history,text,limit)
+        key=("get_project_comparison" if comparison else "get_project_review",scope,history,text,limit)
         version=result.version
         offset=0
         if cursor is not None:
@@ -183,7 +189,7 @@ class Session:
             offset=prior[2]
         records=[]
         for row in result.rows[offset:offset+limit]:
-            ref=self._ref(("project",scope,history,text,row))
+            ref=self._ref(("comparison",scope,history,text,row,version,self.project) if comparison else ("project",scope,history,text,row))
             records.append(dict(row.public(),ref=ref))
         next_=None
         if offset+limit<len(result.rows):
@@ -192,8 +198,10 @@ class Session:
             if len(self.cursors)>32:
                 self.cursors.pop(next(iter(self.cursors)))
         self.check()
-        return dict(project=project_review.public_text(result.label),history=result.history_status,source_count=result.source_count,
+        payload=dict(project=project_review.public_text(result.label),history=result.history_status,source_count=result.source_count,
                     count=len(result.rows),records=records,next_cursor=next_,totals=result.totals,days=result.days)
+        if comparison:payload.update(weeks=result.weeks,metric_status=result.metric_status,day_metric_status=result.day_metric_status)
+        return payload
 
     def _project_source(self,state):
         _,scope,history,text,row=state
@@ -212,6 +220,22 @@ class Session:
                                  for item in originals[:12]]
             view["source_refs_truncated"]=len(originals)>12
         return view
+
+    def _comparison_source(self,state):
+        _,scope,history,text,row,version,project=state
+        if not self.comparison or project!=self.project or not scope.sources<=self.sources:
+            raise Denied("OUT_OF_SCOPE")
+        import project_review
+        try:
+            hit,originals=project_review.comparison_recheck(self.db,scope,project,row,history=history,text=text,expected=version,with_sources=True)
+        except ValueError as exc:
+            self.refs.clear();self.cursors.clear()
+            raise Denied("STALE_SOURCE") from exc
+        self.check()
+        result=hit.public()
+        result["source_refs"]=[{"source":item.source,"ref":self._ref(("comparison",scope,history,text,item,version,project))} for item in originals[:12]]
+        result["source_refs_truncated"]=len(originals)>12
+        return result
 
     def item_view(self,item,lo,hi):
         # A source crossing the requested range exposes timing only.
@@ -234,14 +258,18 @@ class Session:
         if name=="_tool_profile":
             if args:
                 raise Denied("INVALID_ARGUMENTS")
-            return {"project_review":self.project is not None}
+            return {"project_review":self.project is not None,"project_comparison":self.comparison}
         if name=="get_project_review":
             return self._project_review(args)
+        if name=="get_project_comparison":
+            return self._project_review(args,True)
         if name=="get_source":
             if set(args)!={"ref"} or not isinstance(args["ref"],str):
                 raise Denied("INVALID_ARGUMENTS")
             state=self.refs.get(args["ref"])
             if not state: raise Denied("REFERENCE_EXPIRED")
+            if len(state)==7 and state[0]=="comparison":
+                return self._comparison_source(state)
             if len(state)==5 and state[0]=="project":
                 return self._project_source(state)
             old,lo,hi=state

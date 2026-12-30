@@ -1,9 +1,11 @@
 """Desktop presentation for the same bounded read-only project service as MCP."""
 import sqlite3
+import queue
+import threading
 
 from PySide6.QtCore import Qt, QSignalBlocker, QTimer
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
+    QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget, QMessageBox, QDialogButtonBox, QInputDialog)
 
 import cross_review
 import project_review as service
@@ -30,6 +32,8 @@ class ProjectReviewDialog(QDialog):
         self.node=node
         self.allowed=allowed
         self.result=None
+        self.job=None
+        self.preview_dialog=None
         self.page=0
         self.selected=None
         self.setWindowTitle("项目回顾")
@@ -54,6 +58,10 @@ class ProjectReviewDialog(QDialog):
         for widget in (self.history,self.text,refresh):
             options.addWidget(widget)
         layout.addLayout(options)
+        self.comparison=QCheckBox("比较连续两个完整周（周一至周日）")
+        self.comparison.setEnabled(scope.first.weekday()==0 and (scope.last-scope.first).days==13)
+        self.comparison.toggled.connect(self.clear)
+        layout.addWidget(self.comparison)
         self.status=QLabel("勾选所需的单独权限，再生成回顾。")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -92,6 +100,13 @@ class ProjectReviewDialog(QDialog):
         self.current_button.clicked.connect(self.open_current)
         revisions.addWidget(self.version_button);revisions.addWidget(self.current_button)
         layout.addLayout(revisions)
+        actions=QHBoxLayout()
+        self.confirm_task=QPushButton("确认选中待办候选")
+        self.confirm_task.clicked.connect(self.confirm_candidate)
+        self.model_button=QPushButton("本地模型排序预览…")
+        self.model_button.clicked.connect(self.model_preview)
+        actions.addWidget(self.confirm_task);actions.addWidget(self.model_button)
+        layout.addLayout(actions)
         self.detail=QPlainTextEdit()
         self.detail.setReadOnly(True)
         self.detail.setMinimumHeight(80)
@@ -111,7 +126,10 @@ class ProjectReviewDialog(QDialog):
 
     def check(self):
         if not self.valid():
+            if self.preview_dialog:self.preview_dialog.reject()
             self.reject()
+            return
+        if self.job:self.poll_model()
 
     def close_content(self,*_):
         self.timer.stop()
@@ -119,6 +137,8 @@ class ProjectReviewDialog(QDialog):
 
     def clear(self,*_):
         self.result=None
+        self.job=None
+        if self.preview_dialog:self.preview_dialog.reject()
         self.selected=None
         self.page=0
         with QSignalBlocker(self.items):
@@ -127,6 +147,8 @@ class ProjectReviewDialog(QDialog):
         self.open.setEnabled(False)
         self.version_button.setEnabled(False)
         self.current_button.setEnabled(False)
+        self.confirm_task.setEnabled(False)
+        self.model_button.setEnabled(False)
         self.previous.setEnabled(False)
         self.next.setEnabled(False)
         for widget in (self.summary,self.detail):
@@ -139,16 +161,26 @@ class ProjectReviewDialog(QDialog):
             self.reject()
             return
         try:
-            self.result=service.build(self.store.db,self.scope,self.node,
+            query=service.compare if self.comparison.isChecked() else service.build
+            self.result=query(self.store.db,self.scope,self.node,
                                       history=self.history.isChecked(),text=self.text.isChecked())
             if not self.valid():
                 self.reject()
                 return
             r=self.result
             history=STATE.get(r.history_status,r.history_status)
-            totals=" · ".join(f"{METRIC[k]} {n/60:g} 分" for k,n in r.totals.items())
-            days="\n".join(f"{d} 前台并集 {x['combined_seconds']/60:g} 分" for d,x in r.days.items())
+            totals=" · ".join(f"{METRIC[k]} {n/60:g} 分" if n is not None else f"{METRIC[k]} 未知" for k,n in r.totals.items())
+            days="\n".join(f"{d} 前台并集 {x['combined_seconds']/60:g} 分" if x["combined_seconds"] is not None else f"{d} 前台并集 未知" for d,x in r.days.items())
             self.summary.setPlainText(f"{r.label} · {r.source_count} 个独立原件 · 任务历史：{history}\n{totals}\n{days}")
+            if isinstance(r,service.Comparison):
+                counts={"new":"新增","completed":"曾完成","final_completed":"最终完成","reopened":"重开","still_open":"仍未完成","decisions_new":"新增决定","decisions_superseded":"被取代","decision_changes":"决定变更"}
+                lines=[]
+                for w in r.weeks:
+                    m=" · ".join(f"{METRIC[k]} {n/60:g} 分" if n is not None else f"{METRIC[k]} {'未授权' if w['metric_status'][k]=='not_granted' else '未知（无证据）'}" for k,n in w["totals"].items())
+                    c=" · ".join(f"{counts[k]} {n if n is not None else '未知'}" for k,n in w["counts"].items())
+                    lines.append(f"{w['first']} — {w['last']} · {STATE.get(w['history'],w['history'])}\n{m}\n{c}")
+                self.summary.setPlainText(r.label+"\n"+"\n".join(lines))
+            self.model_button.setEnabled(True)
             self.populate()
         except (ValueError,sqlite3.Error) as exc:
             self.status.setText(str(exc) if isinstance(exc,ValueError) else "项目资料无法读取，请缩小范围。")
@@ -158,6 +190,12 @@ class ProjectReviewDialog(QDialog):
             self.reject()
             return
         if self.result:
+            try:
+                if isinstance(self.result,service.Comparison):
+                    current=service.compare(self.store.db,self.scope,self.node,history=self.history.isChecked(),text=self.text.isChecked())
+                    if current.version!=self.result.version:raise ValueError()
+            except (ValueError,sqlite3.Error):
+                self.clear();return
             self.page=max(0,min((len(self.result.rows)-1)//self.PAGE,self.page+n))
             self.populate()
 
@@ -170,7 +208,8 @@ class ProjectReviewDialog(QDialog):
             for r in self.result.rows[start:start+self.PAGE]:
                 t=r.start.astimezone(self.scope.zone).strftime("%m-%d %H:%M")
                 title=r.title or cross_review.LABELS[r.source]
-                item=QListWidgetItem(f"{t} · {LABEL[r.category]} · {title[:72]}")
+                week=dict(r.details).get("week")
+                item=QListWidgetItem(f"{t} · "+(f"第{week}周 · " if week else "")+f"{LABEL[r.category]} · {title[:72]}")
                 item.setData(Qt.UserRole,r)
                 self.items.addItem(item)
         self.status.setText(f"核对记录 · 第 {self.page+1} 页 · {len(self.result.rows)} 项")
@@ -181,6 +220,8 @@ class ProjectReviewDialog(QDialog):
     def fresh(self,row):
         if not self.valid():
             raise ValueError("会话、项目或日期授权已失效。")
+        if isinstance(self.result,service.Comparison):
+            return service.comparison_recheck(self.store.db,self.scope,self.node,row,history=self.history.isChecked(),text=self.text.isChecked(),expected=self.result.version)
         return service.recheck(self.store.db,self.scope,self.node,row,
                     history=self.history.isChecked(),text=self.text.isChecked())
 
@@ -190,6 +231,7 @@ class ProjectReviewDialog(QDialog):
         self.open.setEnabled(False)
         self.version_button.setEnabled(False)
         self.current_button.setEnabled(False)
+        self.confirm_task.setEnabled(False)
         self.selected=None
         if index<0 or not self.items.item(index):
             return
@@ -213,6 +255,7 @@ class ProjectReviewDialog(QDialog):
             self.open.setEnabled(bool(r.support))
             self.version_button.setEnabled(r.category in {"task","decision","change"} and "historical_version" in stat)
             self.current_button.setEnabled("current_state" in stat)
+            self.confirm_task.setEnabled(r.category=="suggestion" and r.title=="待办候选")
         except (ValueError,sqlite3.Error):
             self.clear()
             self.status.setText("原件、项目或授权已变化。请重新生成项目回顾。")
@@ -222,8 +265,9 @@ class ProjectReviewDialog(QDialog):
             return
         try:
             row=self.fresh(self.selected)
-            history=service.task_version(self.store.db,self.scope,self.node,row,
-                          history=self.history.isChecked(),text=self.text.isChecked())
+            query=service.comparison_task_version if isinstance(self.result,service.Comparison) else service.task_version
+            kwargs={"expected":self.result.version} if isinstance(self.result,service.Comparison) else {}
+            history=query(self.store.db,self.scope,self.node,row,history=self.history.isChecked(),text=self.text.isChecked(),**kwargs)
             if not self.valid():
                 self.reject()
                 return
@@ -255,15 +299,19 @@ class ProjectReviewDialog(QDialog):
         try:
             row=self.selected
             self.fresh(row)
-            original=next((x for x in self.result.rows if x.key==("source",*key)),None)
+            if row.segment_origin is not None:
+                original=next((x for x in self.result.rows if x.key[0]=="linked" and x.segment_origin==row.segment_origin),None)
+            else:original=next((x for x in self.result.rows if x.key==("source",*key)),None)
             if original is None:
                 raise ValueError("原件不在当前项目授权内。")
             self.fresh(original)
             if key[0]=="audio":
                 from segment_page import open_scoped
                 lo,hi=self.scope.bounds()
-                if row.category=="segment":
+                if row.segment_origin is not None:lo,hi=original.start,original.end
+                elif row.category=="segment" or row.key[0]=="suggestion" and row.source=="audio":
                     lo,hi=row.start,row.end
+                elif original.key[0]=="linked":lo,hi=original.start,original.end
                 if lo>=hi:
                     raise ValueError("录音时长不足以定位。")
                 def allowed():
@@ -282,3 +330,57 @@ class ProjectReviewDialog(QDialog):
         except (ValueError,sqlite3.Error,ImportError) as exc:
             self.detail.clear()
             self.status.setText(str(exc) if isinstance(exc,ValueError) else "原件无法读取或录音片段入口尚不可用。")
+
+    def confirm_candidate(self,*_):
+        if not self.selected or not self.valid():return
+        row=self.selected
+        if QMessageBox.question(self,"确认待办候选","只确认该条待办？已有相同原件与建议时复用。")!=QMessageBox.Yes:return
+        try:
+            result=self.fresh(row)
+            _,created=service.confirm_suggestion(self.store,self.scope,self.node,result,history=self.history.isChecked(),text=self.text.isChecked(),comparison=isinstance(self.result,service.Comparison),expected=self.result.version)
+            self.refresh();self.status.setText("已确认待办。" if created else "已存在同一确认待办，没有重复创建。")
+        except (ValueError,sqlite3.Error) as exc:self.status.setText(str(exc))
+
+    def model_preview(self,*_):
+        if not self.result or not self.valid() or self.job:return
+        import assistant_page as ai
+        import evidence_report as er
+        url,default=ai.MODES["Ollama 问答"]
+        model,ok=QInputDialog.getText(self,"本地模型","已安装的本机模型名称：",text=default)
+        if not ok:return
+        result=self.result
+        try:
+            query=service.compare if isinstance(result,service.Comparison) else service.build
+            if query(self.store.db,self.scope,self.node,history=self.history.isChecked(),text=self.text.isChecked()).version!=result.version:raise ValueError("证据已变化，请重新生成。")
+            report,rows=service.model_report(result)
+            raw=er.proposal(report,url,model)
+        except ValueError as exc:self.status.setText(str(exc));return
+        dialog=self.preview_dialog=QDialog(self);dialog.setWindowTitle("精确请求预览（仅本机模型）");dialog.resize(650,430)
+        layout=QVBoxLayout(dialog);layout.addWidget(QLabel(url+" · 确认后仅发送下列已预览内容。"))
+        body=QPlainTextEdit(raw.decode("utf-8"));body.setReadOnly(True);layout.addWidget(body)
+        buttons=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel);buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+        accepted=dialog.exec()==QDialog.Accepted;body.clear();self.preview_dialog=None;dialog.deleteLater()
+        if not accepted or not self.valid() or self.result is not result:return
+        try:
+            if query(self.store.db,self.scope,self.node,history=self.history.isChecked(),text=self.text.isChecked()).version!=result.version:raise ValueError()
+        except ValueError:self.clear();return
+        output=queue.Queue()
+        def work():
+            try:output.put(er.validate_response(report,url,ai.request_model(url,raw,"",timeout=45)))
+            except Exception:output.put(None)
+        self.job=(output,result,rows);self.model_button.setEnabled(False);threading.Thread(target=work,daemon=True).start()
+
+    def poll_model(self):
+        output,result,rows=self.job
+        try:order=output.get_nowait()
+        except queue.Empty:return
+        self.job=None
+        if not self.valid() or self.result is not result:return
+        self.model_button.setEnabled(True)
+        try:
+            query=service.compare if isinstance(result,service.Comparison) else service.build
+            if query(self.store.db,self.scope,self.node,history=self.history.isChecked(),text=self.text.isChecked()).version!=result.version:raise ValueError()
+        except ValueError:self.clear();return
+        if order is None:self.status.setText("模型请求或引用验证失败，本地事实不变。");return
+        self.detail.setPlainText("模型仅排序原有证据：\n"+"\n".join(rows[i-1].title+" · "+rows[i-1].excerpt for i in order))
+        self.status.setText("模型逐字依据通过核验，统计与原始记录不变。")

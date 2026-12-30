@@ -176,6 +176,7 @@ class MemoryPage(QWidget):
         self.current = self.active = self.process = self.tools = self.dialog = None
         self.generation = 0
         self.segment_dialog = None
+        self.review_board = None
         self.scan = QTimer(self)
         self.scan.timeout.connect(self.tick)
         self.setStyleSheet("""
@@ -227,8 +228,11 @@ class MemoryPage(QWidget):
         layout = QVBoxLayout(audio)
         self.toggle = button("开启本次自动转写", self.toggle_queue, True)
         self.progress = hint()
-        self.progress.setWordWrap(False)
-        layout.addLayout(row(self.toggle, button("刷新", self.reload), self.progress, None))
+        self.review_button = button("待校对列表…",self.open_review_board)
+        # Keep the dynamic status on its own wrapping row: a large queue count
+        # or wide system font must not push the actual commands off screen.
+        layout.addLayout(row(self.toggle, button("刷新", self.reload), self.review_button, None))
+        layout.addWidget(self.progress)
         layout.addWidget(hint("仅处理已接收的加密原件，单段最长 30 分钟。草稿只在内存中保留，锁屏、睡眠或退出会清空。"))
         self.files = QListWidget()
         self.files.setMinimumWidth(220)
@@ -524,6 +528,28 @@ class MemoryPage(QWidget):
         else:
             self.message.setText("暂无已接收录音。在「设备同步」中允许并接收原件后刷新。")
 
+    def open_review_board(self):
+        if self.review_board is not None or not windows.unlocked() or getattr(self.host,"blocked",False):
+            return
+        from audio_review_page import ReviewBoard
+        generation=self.generation
+        self.reload()
+        d=self.review_board=ReviewBoard(self,self.host,lambda:{c.uid:c for c in self.clips.values()
+                              if c.state=="待校对"},lambda:self.generation==generation,lambda:bool(self.tools))
+        try:
+            d.exec()
+        finally:
+            self.review_board=None
+            d.deleteLater()
+        if self.generation==generation:
+            self.scanned=-1
+            self.reload()
+            for clip in self.clips.values():
+                src=audio_segments.source(self.host.store.db,(clip.uid,))
+                if src and audio_segments.version(self.host.store.db,src):
+                    clip.state,clip.reason="已保存片段","已保存分段版本；普通转写笔记独立保留。"
+            self.draw()
+
     def open_segments(self):
         clip=self.current
         if not clip or self.active is clip or not windows.unlocked():
@@ -536,6 +562,14 @@ class MemoryPage(QWidget):
             self.message.setText("本机加密原件不可用；请重新接收后重试。")
             return
         generation=self.generation
+        if not self.host.confirm("本次录音校对授权","读取已保存片段文字与原件？关闭或撤权时清空。") or (
+                generation!=self.generation or self.current is not clip or not windows.unlocked()):
+            return
+        try:
+            segment_page._original(self.media,src)
+        except (OSError,ValueError):
+            self.message.setText("原件校验失败，请重新接收。")
+            return
         dialog=self.segment_dialog=segment_page.SegmentEditor(
             self,self.host,src,clip.segments,lambda:self.generation==generation and self.current is clip)
         try:
@@ -682,6 +716,8 @@ class MemoryPage(QWidget):
                 or self.evidence_report.busy())
 
     def stop(self):
+        if self.review_board is not None:
+            self.review_board.reject()
         if self.segment_dialog is not None:
             self.segment_dialog.reject()
         segment_page.close_scoped(self.host)

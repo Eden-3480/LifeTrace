@@ -111,6 +111,8 @@ class SyncCore:
         self.self_checks = {}  # Per-pair, never serialized.
         self.expired_checks = {}  # Only the fixed source codes after expiration.
         self.source_receipts = {}  # Current receiving session, separate from device claims.
+        self.recording_checks = {}  # Explicit authenticated recording checks, local memory only.
+        self.recording_generation = self.media.generation
 
     def issue(self, watch=False):
         self.watch = watch
@@ -203,6 +205,7 @@ class SyncCore:
         self.self_checks.clear()
         self.expired_checks.clear()
         self.source_receipts.clear()
+        self.recording_checks.clear()
         self.version += 1
 
     def source_status(self, key):
@@ -220,8 +223,41 @@ class SyncCore:
                        "windows": dict(received[name]) if name in received else None}
                 for name in names}
 
+    def recording_status(self, key):
+        self.expire_checks(key)
+        if not self.media.enabled or key not in self.devices:
+            return ()
+        return tuple(dict(row) for _,row in self.recording_checks.get(key, {}).values())
+
+    def _recording_check(self, device, data, answer):
+        key = device["device"]
+        self.expire_checks(key)
+        rows = self.recording_checks.setdefault(key, {})
+        digest = data["sha256"]
+        rows.pop(digest, None)
+        rows[digest] = (time.monotonic(), dict(title=data["title"], fingerprint=digest[:12], size=data["size"], awaiting=data["awaiting"],
+                                               state=answer["state"], offset=answer.get("offset")))
+        while len(rows)>diagnostics.RECEIPT_LIMIT:
+            rows.pop(next(iter(rows)))
+        self.version += 1
+
+    def clear_recording_checks(self):
+        self.recording_generation = self.media.generation
+        self.recording_checks.clear()
+        self.version += 1
+
     def expire_checks(self, key=None):
+        if self.recording_generation != self.media.generation:
+            self.clear_recording_checks()
         now = time.monotonic()
+        for target in (tuple(self.recording_checks) if key is None else (key,)):
+            rows = self.recording_checks.get(target, {})
+            for digest,(at,_) in tuple(rows.items()):
+                if not 0 <= now-at < diagnostics.CHECK_AGE:
+                    rows.pop(digest)
+                    self.version += 1
+            if not rows:
+                self.recording_checks.pop(target, None)
         for target in (tuple(self.self_checks) if key is None else (key,)):
             sample = self.self_checks.get(target)
             if sample and not 0 <= now-sample[0] < diagnostics.CHECK_AGE:
@@ -247,6 +283,7 @@ class SyncCore:
         self.self_checks.pop(device,None)
         self.expired_checks.pop(device,None)
         self.source_receipts.pop(device,None)
+        self.recording_checks.pop(device,None)
         with self.store.db as db:
             db.execute("DELETE FROM sync_receipts WHERE owner=?", (entry["owner"],))
         self.save()
@@ -288,7 +325,7 @@ class SyncCore:
             result = error(400, "invalid_request")
         except (OSError, sqlite3.Error):
             result = error(503, "storage_error")
-        if method == "POST" and path.startswith("/api/v1/media/"):
+        if method == "POST" and path.startswith("/api/v1/media/") and path != diagnostics.RECEIPT_ROUTE:
             device = self._authorized(auth)
             if device:
                 status, answer = result
@@ -345,7 +382,7 @@ class SyncCore:
 
     def _trace(self,method,path,auth,data,status,answer):
         """Bounded, in-memory history. Never keep raw input, endpoint or credential."""
-        channel = ("录音" if path.startswith("/api/v1/media/") else
+        channel = ("录音" if path.startswith("/api/v1/media/") and path != diagnostics.RECEIPT_ROUTE else
                    "配对" if path=="/api/v1/devices/pair" else
                    "数据" if path[8:] in ROUTES else "状态")
         if method=="POST" and channel in ("数据","录音") and (status>=400 or self.feedback):
@@ -418,7 +455,9 @@ class SyncCore:
             return error(401, "unauthorized")
         if method == "POST" and route.startswith("media/"):
             status, answer = self.media.request(route[6:], d, data)
-            if status == 200 and answer.get("done"):
+            if status == 200 and path == diagnostics.RECEIPT_ROUTE:
+                self._recording_check(d, data, answer)
+            elif status == 200 and answer.get("done"):
                 self._confirm(d, "media")
             return status, answer
         if method == "POST" and route == "sync/self-check":
@@ -428,7 +467,7 @@ class SyncCore:
         if method == "GET" and route == "sync/status":
             result = {k: d[k] for k in ("device", "name", "last", "inserted", "duplicates", "expired")}
             result.update(media_enabled=self.media.enabled, retention_days=self.store.get("days", 30),
-                          server_time=int(time.time()), clock_probe=1, self_check=1)
+                          server_time=int(time.time()), clock_probe=1, self_check=1, media_receipt=1)
             # Optional fields are understood by Alpha2 clients only.
             result.update(last_data=d.get("last_data", ""), last_media=d.get("last_media", ""))
             return 200, result
@@ -494,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(lengths) != 1 or not re.fullmatch("[0-9]{1,10}", lengths[0]):
                 return error(400, "invalid_length")
             n = int(lengths[0])
-            if n > (4096 if self.path == diagnostics.CHECK_ROUTE else MAX_BYTES):
+            if n > (4096 if self.path in (diagnostics.CHECK_ROUTE, diagnostics.RECEIPT_ROUTE) else MAX_BYTES):
                 return error(413, "batch_too_large")
             try:
                 data = json.loads(self.rfile.read(n).decode("utf-8"))

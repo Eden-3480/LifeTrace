@@ -3,7 +3,7 @@ from datetime import date,timedelta
 import sqlite3
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,
-    QLineEdit,QCheckBox,QPushButton,QPlainTextEdit,QComboBox)
+    QLineEdit,QCheckBox,QPushButton,QPlainTextEdit,QComboBox,QScrollArea)
 import windows
 import mcp_memory
 from mcp_broker import Broker
@@ -13,7 +13,16 @@ class AccessPage(QWidget):
         super().__init__(window)
         self.window=window
         self.broker=None
-        layout=QVBoxLayout(self)
+        shell=QVBoxLayout(self)
+        shell.setContentsMargins(0,0,0,0)
+        # Keep the privacy controls visible even if the form needs scrolling at
+        # a narrow window, larger system font or per-monitor DPI.
+        self.scroll=QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        shell.addWidget(self.scroll,1)
+        panel=QWidget()
+        self.scroll.setWidget(panel)
+        layout=QVBoxLayout(panel)
         intro=QLabel("本地只读 MCP 默认关闭。仅授权本次连接；锁屏、关闭或撤销后断开。"
                      "只把一次性令牌交给受信任的客户端；客户端可能向其模型发送结果。")
         intro.setWordWrap(True)
@@ -44,18 +53,21 @@ class AccessPage(QWidget):
             project_row.addWidget(field)
         layout.addLayout(project_row)
         self.project_history=QCheckBox("允许读取已确认任务历史")
+        self.project_comparison=QCheckBox("另行授权完整双周对比")
         self.project_text=QCheckBox("允许读取已校对片段文字")
         extra=QHBoxLayout()
         extra.addWidget(self.project_history);extra.addWidget(self.project_text)
         layout.addLayout(extra)
+        layout.addWidget(self.project_comparison)
         self.project_enabled.toggled.connect(self._project_toggled)
         self.project_load.clicked.connect(self.load_projects)
         for control,signal in ((self.project,self.project.currentIndexChanged),
                                (self.project_history,self.project_history.toggled),
-                               (self.project_text,self.project_text.toggled)):
+                               (self.project_text,self.project_text.toggled),
+                               (self.project_comparison,self.project_comparison.toggled)):
             signal.connect(lambda *_:self.stop(keep_project=True))
         self.consent=QCheckBox("我确认以上日期和来源，并信任将接收结果的本机客户端。")
-        layout.addWidget(self.consent)
+        shell.addWidget(self.consent)
         self.start_button=QPushButton("生成一次性客户端授权")
         self.stop_button=QPushButton("撤销授权")
         self.start_button.clicked.connect(self.start)
@@ -63,14 +75,14 @@ class AccessPage(QWidget):
         buttons=QHBoxLayout()
         buttons.addWidget(self.start_button)
         buttons.addWidget(self.stop_button)
-        layout.addLayout(buttons)
+        shell.addLayout(buttons)
         self.output=QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setUndoRedoEnabled(False)
         self.output.setMaximumBlockCount(8)
         layout.addWidget(self.output,1)
         self.status=QLabel("未授权")
-        layout.addWidget(self.status)
+        shell.addWidget(self.status)
         self.timer=QTimer(self)
         self.timer.timeout.connect(self.pump)
         for edit in (self.first,self.last):edit.textChanged.connect(self.stop)
@@ -86,6 +98,7 @@ class AccessPage(QWidget):
         self.project.setEnabled(enabled)
         self.project_history.setEnabled(enabled and self.sources["notes"].isChecked())
         self.project_text.setEnabled(enabled and self.sources["audio"].isChecked())
+        self.project_comparison.setEnabled(enabled)
 
     def _project_toggled(self,*_):
         self.stop()
@@ -140,7 +153,7 @@ class AccessPage(QWidget):
                 return
             session=mcp_memory.Session(self.store.db,self.first.text(),self.last.text(),selected,
               unlocked=self.allowed,project=project,history=self.project_history.isChecked(),
-              text=self.project_text.isChecked())
+              text=self.project_text.isChecked(),comparison=self.project_comparison.isChecked())
             self.broker=Broker(session)
             self.timer.start(20)
             self.stop_button.setEnabled(True)
@@ -169,8 +182,9 @@ class AccessPage(QWidget):
         self.consent.blockSignals(False)
         if not keep_project:
             from PySide6.QtCore import QSignalBlocker
-            with QSignalBlocker(self.project), QSignalBlocker(self.project_history), QSignalBlocker(self.project_text):
+            with QSignalBlocker(self.project), QSignalBlocker(self.project_history), QSignalBlocker(self.project_text), QSignalBlocker(self.project_comparison):
                 self.project.clear()
                 self.project_history.setChecked(False)
                 self.project_text.setChecked(False)
+                self.project_comparison.setChecked(False)
             self._project_controls()

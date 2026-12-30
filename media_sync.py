@@ -58,10 +58,12 @@ class Media:
         self.store = store
         self.root = store.path.parent/"recordings" if hasattr(store, "path") else None
         self.enabled = False
+        self.generation = 0
         self.sessions = {}
         self.progress = ""
 
     def allow(self, enabled):
+        self.generation += 1
         self.enabled = False
         self.sessions.clear()
         self.progress = ""
@@ -124,6 +126,8 @@ class Media:
         digest = data.get("sha256")
         if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
             return fail(400, "invalid_digest")
+        if action == "receipt":
+            return self.receipt(device, digest, data)
         if action == "cancel":
             self.discard(owner, digest)
             self.progress = "已取消传输"
@@ -148,6 +152,71 @@ class Media:
         if action == "finish":
             return self.finish(device, job)
         return fail(404, "unknown_route")
+
+    def receipt(self, device, digest, data):
+        """Read-only evidence for the authenticated pair; never opens an upload session."""
+        if set(data) != {"v", "sha256", "size", "title", "start", "awaiting"} or type(data["awaiting"]) is not bool:
+            return fail(400, "invalid_receipt_query")
+        if type(data["v"]) is not int or data["v"] != 1:
+            return fail(400, "unsupported_version")
+        size = data["size"]
+        if type(size) is not int or not 0 < size <= MAX_SIZE:
+            return fail(413, "invalid_size")
+        title = hub.text(data["title"], 180)
+        ext = title[-4:].lower()
+        if not title.isprintable() or any(c in title for c in "/\\:") or ext not in (".wav", ".m4a"):
+            return fail(415, "expected_wav_or_m4a")
+        start = hub.instant(data["start"])
+        def answer(state, offset=None):
+            out = dict(ok=True, state=state)
+            if offset is not None:
+                out["offset"] = offset
+            return 200, out
+        if not self.valid_day(start):
+            return answer("unknown")
+        owner = device["owner"]
+        uid = hashlib.sha256(hub.dump(["audio", "watch_audio", device["device"], digest]).encode()).hexdigest()
+        # Query only owned rows, not the globally deduplicated file, a previous pairing or another device.
+        old = self.store.db.execute(
+            "SELECT m.ext,m.digest,e.payload FROM sync_receipts r JOIN hub_events e USING(uid) "
+            "LEFT JOIN media_links m USING(uid) WHERE r.uid=? AND r.owner=?", (uid, owner)).fetchone()
+        if old:
+            if old[1] != digest:
+                return answer("unknown")
+            if old[0] != ext or abs((hub.instant(json.loads(old[2])["start"])-start).total_seconds()) > 1:
+                return answer("conflict")
+            # Do not promote an in-memory insertion after a failed checkpoint to a durable receipt.
+            if getattr(self.store, "checkpoint", self.store.db.total_changes) != self.store.db.total_changes:
+                return answer("unknown")
+            try:
+                actual = self.read(digest)
+                if len(actual) != size:
+                    return answer("conflict")
+                return answer("received", size)
+            except (OSError, ValueError):
+                return answer("unknown")
+        job = self.sessions.get(owner)
+        if job and job["sha256"] == digest and (job["size"] != size or job["ext"] != ext or
+                abs((job["start"]-start).total_seconds()) > 1):
+            return answer("conflict")
+        offset = 0
+        sha = hashlib.sha256()
+        for i,p in enumerate(self.parts(owner, digest)):
+            try:
+                expected = min(size-offset, BLOCK)
+                if (p.name.split(".")[2] != f"{i:03}" or expected <= 0 or p.stat().st_mtime < time.time()-86400 or
+                        p.stat().st_size > BLOCK+65536):
+                    return answer("unknown")
+                raw = protect(p.read_bytes(), True)
+                if len(raw) != expected:
+                    return answer("unknown")
+                sha.update(raw)
+            except (OSError, ValueError):
+                return answer("unknown")
+            offset += expected
+        if offset == size and sha.hexdigest() != digest:
+            return answer("conflict")
+        return answer("partial" if offset else "missing", offset)
 
     def begin(self, device, digest, data):
         if type(data.get("v")) != int or data["v"] != 1:

@@ -49,7 +49,7 @@ class V22Layout(unittest.TestCase):
                             self.assertGreaterEqual(page.height(),page.minimumSizeHint().height())
                             self.assertFalse(page.grab().isNull())
                 # Actual keyboard locator, not a simulated direct function key result.
-                for query,route in (("录音片段","transcribe"),("项目回顾","people"),("完整记忆迁移","archive"),("设备诊断","sync")):
+                for query,route in (("录音片段","transcribe"),("项目回顾","people"),("完整记忆迁移","archive"),("设备诊断","sync"), ("逐条收件","sync"), ("待校对","transcribe"), ("项目双周","people"), ("历史备份点","archive"), ("MCP双周","mcp")):
                     QTest.keyClick(w,Qt.Key_K,Qt.ControlModifier)
                     self.assertIsNotNone(w.navigation.picker)
                     w.navigation.picker.query.setText(query)
