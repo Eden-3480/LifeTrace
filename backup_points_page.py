@@ -175,10 +175,12 @@ class PointControls:
         self.point_compare_dialog=CompareDialog(self)
         self.point_compare_dialog.open()
 
-    def point_select_for_rehearsal(self,directory,p,identity):
+    def point_select_for_rehearsal(self,directory,p,identity,*,guard=None):
         from backup_compare import selected_path
         try:
             self._point_guard()
+            if guard:
+                guard()
             selected_path(directory,p,identity)
             self.secret.setText("")
             if self.path.text()==directory:
@@ -196,6 +198,8 @@ class PointControls:
             if chosen is None or (chosen.name,chosen.stamp)!=(p.name,p.stamp):
                 raise OSError("历史点已变化。")
             selected_path(directory,p,identity)
+            if guard:
+                guard()
         except (OSError,ValueError):
             self.point_clear()
             self.point_status.setText("文件或磁盘已变化，请重新明确选择。")

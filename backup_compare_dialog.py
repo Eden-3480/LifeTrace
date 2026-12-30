@@ -39,6 +39,42 @@ class _CompareJob(QThread):
             self.args = None
 
 
+class _VerifyJob(QThread):
+    """Ciphertext recheck only; no retained password or live store."""
+    def __init__(self,parent,bound,result,generation,action):
+        super().__init__(parent)
+        self.bound=bound
+        self.result=result
+        self.generation=generation
+        self.action=action
+        self.valid=False
+        self.lease=None
+
+    def release(self):
+        lease,self.lease=self.lease,None
+        if lease is not None:
+            lease.close()
+
+    def run(self):
+        def checked():
+            if self.isInterruptionRequested() or not windows.unlocked():
+                raise PermissionError("复核已取消。")
+        try:
+            checked()
+            if self.action is not None:
+                # Keep both read leases until the GUI handoff has selected the
+                # point or rejected this generation. No password or DB held.
+                self.lease=comparison.hold_pair(self.bound)
+            comparison.validate(self.bound,self.result,deep=True,guard=checked)
+            self.valid=True
+        except Exception:
+            self.valid=False
+        finally:
+            self.bound=self.result=None
+            if not self.valid:
+                self.release()
+
+
 class CompareDialog(QDialog):
     def __init__(self, page):
         super().__init__(page)
@@ -129,6 +165,9 @@ class CompareDialog(QDialog):
     def _clear_result(self):
         self.result = self.bound = None
         self.monitor.stop()
+        self._hide_details()
+
+    def _hide_details(self):
         self.table.setRowCount(0)
         for label in (self.scope, self.risk):
             label.clear()
@@ -236,25 +275,74 @@ class CompareDialog(QDialog):
             self._forget()
             self.status.setText("未能核验两个历史点。请重新选择，检查口令、盘符、文件完整性和分项。")
             return
-        if not self.check_result():
+        if not self._quick_result():
             return
         self.show_result()
-        self.monitor.start()
+        self._monitor_result()
 
-    def check_result(self):
+    def _quick_result(self):
         if self.result is None:
             return False
         if not windows.unlocked():
             self.reject()
             return False
         try:
-            for args in self.bound:
-                comparison.selected_path(*args)
+            comparison.validate(self.bound,self.result)
         except (OSError, ValueError):
             self._forget()
             self.status.setText("文件或磁盘已变化，已清除结果。请重新选择和核验。")
             return False
         return True
+
+    def _monitor_result(self):
+        # On ordinary local NTFS/ReFS this is a metadata-only guard. A volume
+        # with no trustworthy change token gets occasional async full-byte
+        # rechecks; avoid continuous synchronous reads or overlapping jobs.
+        self.monitor.setInterval(2500 if self.result.needs_recheck else 750)
+        self.monitor.start()
+
+    def check_result(self):
+        if not self._quick_result():
+            return False
+        if self.result.needs_recheck:
+            if self.worker is None:
+                self._start_recheck(None)
+            return False  # current content cannot be claimed valid yet
+        return True
+
+    def _start_recheck(self, action):
+        self.monitor.stop()
+        self._hide_details()
+        self.status.setText("磁盘缺少可靠变更戳，正在后台复核两个历史文件；结果及演练操作暂停。")
+        self._busy(True)
+        self.worker=_VerifyJob(self,self.bound,self.result,self.generation,action)
+        self.worker.finished.connect(self.finished_recheck)
+        self.worker.start()
+
+    def finished_recheck(self):
+        job,self.worker=self.worker,None
+        self._busy(False)
+        try:
+            if not self.open_for_result or job.generation!=self.generation:
+                return
+            if not windows.unlocked():
+                self.reject()
+                return
+            if not job.valid:
+                self._forget()
+                self.status.setText("文件已变化或无法可靠复核，已清除结果。请重新选择和核验。")
+                return
+            if not self._quick_result():
+                return
+            if job.action is not None:
+                self._handoff(job.action)
+            else:
+                self.show_result()
+                self._monitor_result()
+        finally:
+            job.release()
+            job.deleteLater()
+
 
     def show_result(self):
         result = self.result
@@ -284,13 +372,32 @@ class CompareDialog(QDialog):
             "仅一侧有记录不代表删除；早期点或缺分项不证明未来没有撤销。"
             "空库仅拿到撤销前旧点，无法获知后续撤销。不能拼接两份历史点。")
         self.risk.show()
-        self.status.setText("两个历史点完整核验通过。差异仅基于包内记录，无正文；当前库合并须另行演练。")
+        if result.needs_recheck:
+            self.status.setText("此磁盘缺少可靠变更戳：这里只展示最近一次核验快照。"
+                                "系统将后台复核；进入演练前会再次复核两个文件。")
+        else:
+            self.status.setText("两个历史点完整核验通过。差异仅基于包内记录，无正文；当前库合并须另行演练。")
         for btn in self.use_buttons:
             btn.setEnabled(True)
 
     def use_side(self, i):
-        if not self.check_result():
+        if self.worker is not None or not self._quick_result():
             return
-        args = self.bound[i]
+        if self.result.needs_recheck:
+            self._start_recheck(i)
+        else:
+            self._handoff(i)
+
+    def _handoff(self, i):
+        if not self._quick_result():
+            return
+        bound,result=self.bound,self.result
+        args=bound[i]
+        def guarded():
+            if not windows.unlocked():
+                raise PermissionError("已锁屏。")
+            comparison.validate(bound,result)
         self.accept()
-        self.page.point_select_for_rehearsal(*args)
+        # Recheck the pair's cheap metadata through the directory and point
+        # selection handoff too. Fallback bytes were just rechecked off-thread.
+        self.page.point_select_for_rehearsal(*args,guard=guarded)

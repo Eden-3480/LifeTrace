@@ -114,6 +114,291 @@ class Comparisons(TestCase):
         with self.assertRaises(OSError):
             self.run_pair(l,r)
 
+    def damage_in_place(self, item):
+        path=item[0]/item[1].name
+        saved=path.read_bytes()
+        before=path.stat()
+        with path.open("r+b") as stream:
+            stream.write(b"BAD SYNTHETIC...")
+        os.utime(path,ns=(before.st_atime_ns,before.st_mtime_ns))
+        after=path.stat()
+        self.assertEqual((before.st_ino,before.st_size,before.st_mtime_ns),
+                         (after.st_ino,after.st_size,after.st_mtime_ns))
+        def repair():
+            with path.open("r+b") as stream:
+                stream.write(saved)
+            os.utime(path,ns=(before.st_atime_ns,before.st_mtime_ns))
+        return repair
+
+    def test_original_size_and_mtime_damage_during_compare_both_sides(self):
+        original=archive._inspect_point
+        for index in (0,1):
+            with self.subTest(index=index):
+                l,r,_=self.three()
+                repairs=[]
+                def damaged(*args,**kwargs):
+                    data=original(*args,**kwargs)
+                    if args[0]==r[0]/r[1].name:
+                        repairs.append(self.damage_in_place((l,r)[index]))
+                    return data
+                try:
+                    with patch("archive_page._inspect_point",side_effect=damaged):
+                        with self.assertRaises((OSError,ValueError)):
+                            self.run_pair(l,r)
+                finally:
+                    for repair in repairs:
+                        repair()
+
+    @patch("windows.unlocked",return_value=True)
+    def test_original_size_and_mtime_damage_clears_comparison_and_blocks_handoff(self,_unlocked):
+        app=QApplication.instance() or QApplication([])
+        l,r,_=self.three()
+        host=type("Host",(),{"store":self.source})()
+        page=archive.ArchivePage(host)
+        self.addCleanup(page.close)
+        page.path.setText(str(self.first))
+        for index,action in ((0,False),(1,False),(0,True),(1,True)):
+            with self.subTest(index=index,action=action):
+                page.point_compare()
+                dlg=page.point_compare_dialog
+                self.addCleanup(dlg.reject)
+                dlg.set_directory(1,str(r[0]))
+                for box,secret,(_,p,password,_) in zip(dlg.choices,dlg.passwords,(l,r)):
+                    box.setCurrentIndex(next(j for j in range(box.count()) if box.itemData(j).id==p.id))
+                    secret.setText(password)
+                dlg.start_button.click()
+                until=monotonic()+30
+                while page.point_comparison_busy() and monotonic()<until:
+                    app.processEvents()
+                    sleep(.01)
+                app.processEvents()
+                self.assertIsNotNone(dlg.result,dlg.status.text())
+                self.assertTrue(dlg.check_result())
+                repair=self.damage_in_place((l,r)[index])
+                try:
+                    if action:
+                        # Even choosing the intact side must reject a stale pair.
+                        with patch.object(page,"point_select_for_rehearsal") as select:
+                            dlg.use_side(1-index)
+                            select.assert_not_called()
+                    else:
+                        self.assertFalse(dlg.check_result())
+                    self.assertIsNone(dlg.result)
+                    self.assertEqual(dlg.table.rowCount(),0)
+                    self.assertFalse(any(b.isEnabled() for b in dlg.use_buttons))
+                finally:
+                    repair()
+                    dlg.reject()
+
+    def test_non_ntfs_or_remote_volume_cannot_supply_reliable_change_token(self):
+        from unittest.mock import Mock
+        op,close,get,volume,drive,fs,Basic,FileId=compare._windows_api()
+        opened=Mock(return_value=42)
+        closed=Mock()
+        get=Mock()
+        def volume_name(path,buf,length):
+            buf.value="X:\\"
+            return True
+        def fs_name(handle,_,a,b,c,d,buf,length):
+            buf.value="exFAT"
+            return True
+        for dtype in (4,3):
+            with self.subTest(dtype=dtype),patch("backup_compare._windows_api",return_value=(
+                    opened,closed,get,volume_name,lambda _:dtype,fs_name,Basic,FileId)):
+                self.assertIsNone(compare._change_token(self.first/"synthetic"))
+        # Remote rejected before opening; local exFAT rejected before sampling
+        # a potentially nonzero but unreliable FileBasicInfo.ChangeTime.
+        opened.assert_called_once()
+        closed.assert_called_once_with(42)
+        get.assert_not_called()
+
+    @patch("backup_compare._change_token",return_value=None)
+    def test_hash_fallback_rejects_mid_compare(self,_):
+        self.test_original_size_and_mtime_damage_during_compare_both_sides()
+
+    @patch("backup_compare._change_token",return_value=None)
+    def test_fallback_read_leases_pin_both_points_and_fail_closed(self,_):
+        l,r,_=self.three()
+        fingerprint=compare._fingerprint
+        denied=[]
+        def attempt(args,guard):
+            # While hashing the right file, even the left path is held
+            # without sharing write/delete. This covers the exact sequential
+            # digest race that a final metadata check cannot see.
+            if args[1].id==r[1].id:
+                path=l[0]/l[1].name
+                with self.assertRaises(OSError):
+                    with path.open("r+b") as stream:
+                        stream.write(b"bad synthetic")
+                denied.append(True)
+            return fingerprint(args,guard)
+        before=l[0]/l[1].name
+        intact=before.read_bytes()
+        with patch("backup_compare._fingerprint",side_effect=attempt):
+            result=self.run_pair(l,r)
+        self.assertTrue(result.needs_recheck)
+        self.assertEqual(len(denied),2)
+        self.assertEqual(before.read_bytes(),intact)
+        # A writer holding the file prevents acquiring the read lease.
+        with before.open("r+b"):
+            with self.assertRaises(OSError):
+                self.run_pair(l,r)
+        # All temporary handles were released on both success and refusal.
+        self.damage_in_place(l)()
+        self.assertEqual(before.read_bytes(),intact)
+
+    @patch("windows.unlocked",return_value=True)
+    @patch("backup_compare._change_token",return_value=None)
+    def test_async_hash_fallback_monitor_handoff_and_late_close(self,_,_unlocked):
+        from threading import Event, get_ident
+        app=QApplication.instance() or QApplication([])
+        l,r,_=self.three()
+        page=archive.ArchivePage(type("Host",(),{"store":self.source})())
+        self.addCleanup(page.close)
+        page.path.setText(str(l[0]))
+        main_thread=get_ident()
+
+        def wait():
+            until=monotonic()+30
+            while page.point_comparison_busy() and monotonic()<until:
+                app.processEvents()
+                sleep(.01)
+            app.processEvents()
+            self.assertFalse(page.point_comparison_busy())
+
+        def start():
+            page.point_compare()
+            dlg=page.point_compare_dialog
+            self.addCleanup(dlg.reject)
+            dlg.set_directory(0,str(l[0]))
+            dlg.set_directory(1,str(r[0]))
+            for choice,secret,(_,p,password,_) in zip(dlg.choices,dlg.passwords,(l,r)):
+                choice.setCurrentIndex(next(j for j in range(choice.count()) if choice.itemData(j).id==p.id))
+                secret.setText(password)
+            dlg.start_button.click()
+            wait()
+            self.assertIsNotNone(dlg.result,dlg.status.text())
+            self.assertTrue(dlg.result.needs_recheck)
+            self.assertTrue(all(seal.digest for seal in dlg.result.seals))
+            self.assertIn("最近一次核验快照",dlg.status.text())
+            self.assertTrue(all(button.isEnabled() for button in dlg.use_buttons))
+            return dlg
+
+        def assert_pending(dlg):
+            self.assertTrue(page.point_comparison_busy())
+            self.assertEqual(dlg.table.rowCount(),0)
+            self.assertFalse(any(button.isEnabled() for button in dlg.use_buttons))
+            self.assertNotIn("完整核验通过",dlg.status.text())
+
+        def assert_invalid(dlg):
+            self.assertIsNone(dlg.result)
+            self.assertEqual(dlg.table.rowCount(),0)
+            self.assertFalse(any(button.isEnabled() for button in dlg.use_buttons))
+
+        # Real async monitor starts an off-GUI full-file check and may publish
+        # the same snapshot only after both files pass.
+        dlg=start()
+        fingerprint=compare._fingerprint
+        worker_threads=[]
+        def traced(*args):
+            worker_threads.append(get_ident())
+            return fingerprint(*args)
+        with patch("backup_compare._fingerprint",side_effect=traced):
+            self.assertFalse(dlg.check_result())
+            assert_pending(dlg)
+            wait()
+        self.assertEqual(len(worker_threads),2)
+        self.assertTrue(all(t!=main_thread for t in worker_threads))
+        self.assertIsNotNone(dlg.result)
+        self.assertTrue(all(button.isEnabled() for button in dlg.use_buttons))
+
+        # Same-size/mtime corruption while idle is caught by monitor recheck.
+        repair=self.damage_in_place(r)
+        try:
+            # Exercise the actual Qt timer without manually triggering the
+            # monitor callback. Wait until the stale snapshot is cleared.
+            dlg.monitor.setInterval(30)
+            until=monotonic()+10
+            while dlg.result is not None and monotonic()<until:
+                app.processEvents()
+                sleep(.01)
+            wait()
+            assert_invalid(dlg)
+        finally:
+            repair()
+            dlg.reject()
+
+        # A click cannot select the untouched right file if its left peer is stale.
+        dlg=start()
+        repair=self.damage_in_place(l)
+        try:
+            with patch.object(page,"point_select_for_rehearsal") as select:
+                dlg.use_side(1)
+                assert_pending(dlg)
+                wait()
+                select.assert_not_called()
+            assert_invalid(dlg)
+        finally:
+            repair()
+            dlg.reject()
+
+        # A late successful check must never republish old rows after cancel,
+        # lock or close, even if the worker has already verified the bytes.
+        for action in ("cancel","lock","close"):
+            with self.subTest(action=action):
+                dlg=start()
+                started,release=Event(),Event()
+                validate=compare.validate
+                def late(*args,**kwargs):
+                    validate(*args,**kwargs)
+                    if kwargs.get("deep",False):
+                        started.set()
+                        self.assertTrue(release.wait(10))
+                try:
+                    with patch("backup_compare.validate",side_effect=late):
+                        dlg.use_side(1)
+                        self.assertTrue(started.wait(10))
+                        assert_pending(dlg)
+                        if action=="cancel":
+                            dlg.cancel_comparison()
+                        elif action=="lock":
+                            page.lock()
+                        else:
+                            dlg.reject()
+                        release.set()
+                        wait()
+                    assert_invalid(dlg)
+                    # Late action worker must release both leases after any
+                    # invalidated generation (also when closing or locking).
+                    self.damage_in_place(l)()
+                    self.damage_in_place(r)()
+                finally:
+                    release.set()
+                    dlg.reject()
+
+        # The successful path rechecks both files on the worker at click time,
+        # and enters the existing fresh-password rehearsal (not restore).
+        dlg=start()
+        worker_threads.clear()
+        selected=page.point_select_for_rehearsal
+        held=[]
+        def guarded_select(*args,**kwargs):
+            for item in (l,r):
+                with self.assertRaises(OSError):
+                    with (item[0]/item[1].name).open("r+b") as stream:
+                        stream.write(b"bad synthetic")
+                held.append(True)
+            return selected(*args,**kwargs)
+        with patch("backup_compare._fingerprint",side_effect=traced),patch.object(page,"point_select_for_rehearsal",side_effect=guarded_select):
+            dlg.use_side(1)
+            assert_pending(dlg)
+            wait()
+        self.assertEqual(held,[True,True])
+        self.assertEqual(len(worker_threads),2)
+        self.assertTrue(all(t!=main_thread for t in worker_threads))
+        self.assertEqual(page.points.currentData().id,r[1].id)
+        self.assertFalse(page.secret.text())
+
     def test_cancel_and_directory_identity_change_leave_no_mutation(self):
         l,r,_ = self.three()
         before = {(d/p.name):(d/p.name).read_bytes() for d,p,_,_ in (l,r)}

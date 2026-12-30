@@ -4,9 +4,14 @@ No destination store or plaintext file is used. Only bounded category totals and
 the two authenticated point descriptors leave this module.
 """
 from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from functools import lru_cache
+import ctypes as c
+import hashlib
+import os
 
 import audio_segments as audio
 import backup_points as points
@@ -40,12 +45,23 @@ class SegmentRisk:
     right_missing_dependencies: int | None
 
 
+@dataclass(frozen=True, repr=False)
+class FileSeal:
+    change: tuple | None
+    digest: bytes | None = None
+
+
 @dataclass(frozen=True)
 class Comparison:
     left: points.Point
     right: points.Point
     rows: tuple[Category, ...]
     risk: SegmentRisk
+    seals: tuple[FileSeal, FileSeal]
+
+    @property
+    def needs_recheck(self):
+        return any(seal.digest is not None for seal in self.seals)
 
 
 # Section IDs come only from the supported archive formats, never user text.
@@ -76,6 +92,150 @@ def selected_path(directory, point, expected):
             continue
         raise ValueError("历史点有并发事务文件；请选择独立、已关闭的副本。")
     return path
+
+
+@lru_cache(maxsize=1)
+def _windows_api():
+    from ctypes import wintypes as w
+    kernel=c.WinDLL("kernel32",use_last_error=True)
+    def bind(name,result,*args):
+        fn=getattr(kernel,name)
+        fn.restype,fn.argtypes=result,args
+        return fn
+    class Basic(c.Structure):
+        _fields_=[(name,c.c_longlong) for name in ("created","accessed","written","change")] + [("attrs",w.DWORD)]
+    class FileId(c.Structure):
+        _fields_=[("volume",c.c_ulonglong),("id",c.c_ubyte*16)]
+    return (
+        bind("CreateFileW",w.HANDLE,w.LPCWSTR,w.DWORD,w.DWORD,c.c_void_p,w.DWORD,w.DWORD,w.HANDLE),
+        bind("CloseHandle",w.BOOL,w.HANDLE),
+        bind("GetFileInformationByHandleEx",w.BOOL,w.HANDLE,c.c_int,c.c_void_p,w.DWORD),
+        bind("GetVolumePathNameW",w.BOOL,w.LPCWSTR,w.LPWSTR,w.DWORD),
+        bind("GetDriveTypeW",w.UINT,w.LPCWSTR),
+        bind("GetVolumeInformationByHandleW",w.BOOL,w.HANDLE,w.LPWSTR,w.DWORD,
+             c.c_void_p,c.c_void_p,c.c_void_p,w.LPWSTR,w.DWORD),
+        Basic,FileId,
+    )
+
+
+def _change_token(path, *, classified=False):
+    """Reliable local Windows metadata, not creation time or restored mtime.
+
+    FAT/exFAT and remote volumes may not expose NTFS-style change time. Do
+    not presume that a nonzero timestamp on such a file system is reliable.
+    """
+    if os.name!="nt":
+        return None
+    try:
+        op,close,get,volume,drive,fs,Basic,FileId=_windows_api()
+        if not classified:
+            root=c.create_unicode_buffer(32768)
+            if not volume(str(path),root,len(root)) or drive(root.value) not in (2,3):
+                return None
+        handle=op(str(path),0x80,7,None,3,0x00200000,None)
+        if handle==c.c_void_p(-1).value:
+            return None
+        try:
+            if not classified:
+                name=c.create_unicode_buffer(64)
+                if not fs(handle,None,0,None,None,None,name,len(name)) or name.value.upper() not in ("NTFS","REFS"):
+                    return None
+            info=Basic()
+            identity=FileId()
+            if (not get(handle,0,c.byref(info),c.sizeof(info)) or info.change<=0
+                    or info.attrs & (0x400|0x10)
+                    or not get(handle,18,c.byref(identity),c.sizeof(identity))):
+                return None
+            return identity.volume,bytes(identity.id),info.change
+        finally:
+            close(handle)
+    except (OSError,AttributeError,ValueError):
+        return None
+
+
+@contextmanager
+def _read_lease(args):
+    # Without a reliable change stamp, file fingerprints alone cannot prove
+    # that two sequential reads describe the same simultaneously held pair.
+    # Windows share-mode enforcement blocks ordinary concurrent write/delete
+    # on the authenticated input for the whole pair operation.
+    path=selected_path(*args)
+    if os.name!="nt":
+        raise OSError("无法可靠固定此文件的只读比较。")
+    op,close,get,_,_,_,Basic,_=_windows_api()
+    handle=op(str(path),0x80000000,1,None,3,0x00200000,None)
+    if handle==c.c_void_p(-1).value:
+        raise OSError("无法固定比较文件；可能正在写入或不可访问。")
+    try:
+        info=Basic()
+        if not get(handle,0,c.byref(info),c.sizeof(info)) or info.attrs & (0x400|0x10):
+            raise OSError("无法固定比较文件。")
+        selected_path(*args)
+        yield
+    finally:
+        close(handle)
+
+
+def hold_pair(bound):
+    """Acquire both read-only leases or release everything and fail closed."""
+    stack=ExitStack()
+    try:
+        for args in bound:
+            stack.enter_context(_read_lease(args))
+        return stack
+    except BaseException:
+        stack.close()
+        raise
+
+
+def _fingerprint(args, guard):
+    """Read only encrypted bytes, with bounded buffering and cancellation."""
+    path=selected_path(*args)
+    digest=hashlib.sha256()
+    def stamp(info):
+        return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
+    with path.open("rb") as stream:
+        if stamp(os.fstat(stream.fileno()))!=args[1].stamp:
+            raise OSError("比较文件身份已变化。")
+        while True:
+            guard()
+            block=stream.read(1024*1024)
+            if not block:
+                break
+            digest.update(block)
+        if stamp(os.fstat(stream.fileno()))!=args[1].stamp:
+            raise OSError("比较文件身份已变化。")
+    guard()
+    selected_path(*args)
+    return digest.digest()
+
+
+def _check_seals(bound, seals, *, deep=False, guard=None):
+    def checked():
+        if guard is not None:
+            guard()
+        for args, seal in zip(bound,seals,strict=True):
+            path=selected_path(*args)
+            # The reliable FS classification belongs only to this already
+            # pinned file and verified directory/volume identity. Reopen the
+            # current path and check its native ID and ChangeTime every time.
+            if seal is not None and seal.change is not None and _change_token(path,classified=True)!=seal.change:
+                raise OSError("历史点验证后已变化。")
+    checked()
+    if deep:
+        for args, seal in zip(bound,seals,strict=True):
+            if seal.digest is not None and _fingerprint(args,checked)!=seal.digest:
+                raise OSError("历史点验证后已变化。")
+        checked()
+
+
+def validate(bound, result, *, deep=False, guard=None):
+    """Check both verified files. Full-byte fallback must run off the UI thread."""
+    if deep and result.needs_recheck:
+        with hold_pair(bound):
+            _check_seals(bound,result.seals,deep=True,guard=guard)
+    else:
+        _check_seals(bound,result.seals,deep=deep,guard=guard)
 
 
 def _category(table, row):
@@ -191,12 +351,11 @@ def compare(left_dir, left_point, left_password, right_dir, right_point, right_p
     import archive_page as archive
     left_args = left_dir, left_point, left_expected
     right_args = right_dir, right_point, right_expected
+    bound=(left_args,right_args)
+    seals=[None,None]
 
     def checked():
-        if guard is not None:
-            guard()
-        selected_path(*left_args)
-        selected_path(*right_args)
+        _check_seals(bound,seals,guard=guard)
 
     def read(args, password):
         directory, point, expected = args
@@ -208,9 +367,18 @@ def compare(left_dir, left_point, left_password, right_dir, right_point, right_p
     checked()
     if left_point.id == right_point.id:
         raise ValueError("请选择两个不同的历史备份点，而不是同一点的副本。")
-    left, lrows, lscope = read(left_args, left_password)
-    right, rrows, rscope = read(right_args, right_password)
-    rows = _categories(lrows, rrows, lscope, rscope, checked)
-    risk = _risk(lrows, rrows, lscope, rscope, checked)
-    checked()
-    return Comparison(left, right, rows, risk)
+    # Establish both identities before reading either archive. With no
+    # trustworthy change stamp, hash encrypted bytes before and after auth.
+    changes=tuple(_change_token(selected_path(*args)) for args in bound)
+    with ExitStack() as handles:
+        if None in changes:
+            handles.enter_context(hold_pair(bound))
+        for i,(args,change) in enumerate(zip(bound,changes,strict=True)):
+            seals[i]=FileSeal(change) if change is not None else FileSeal(None,_fingerprint(args,checked))
+        checked()
+        left, lrows, lscope = read(left_args, left_password)
+        right, rrows, rscope = read(right_args, right_password)
+        rows = _categories(lrows, rrows, lscope, rscope, checked)
+        risk = _risk(lrows, rrows, lscope, rscope, checked)
+        _check_seals(bound,seals,deep=True,guard=guard)
+        return Comparison(left, right, rows, risk, tuple(seals))
