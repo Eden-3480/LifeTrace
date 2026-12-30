@@ -246,3 +246,127 @@ class RetirementMigration(unittest.TestCase):
             self.assertTrue(relations.retired(reopened,self.origin[0]))
             self.assertIsNone(relations.native_origin(reopened,self.origin))
             self.assertEqual(tasks.load(reopened,task.uid).task,private)
+
+    def test_replacement_is_atomic_and_does_not_rebind_target_private_task(self):
+        from unittest.mock import patch
+        first=self.point()
+        target=self.vault("replacement")
+        self.apply(target,first)
+        old=tuple(target.db.execute("SELECT * FROM project_segment_relations").fetchone())
+        task,created=tasks.create_report_task(target,fixtures.reference(target,self.f.uid,"audio"),
+                                              "已校对的合成句",segment_origin=old)
+        self.assertTrue(created)
+        private=tasks.revise(target,task.uid,task.revision,
+                             tasks.Draft("private target update",refs=task.draft.refs))
+        history=tasks.history(target.db,task.uid)
+        self.assertTrue(relations.disassociate(self.f.a,self.pid,self.ref))
+        self.assertTrue(relations.associate(self.f.a,self.pid,self.ref))
+        replacement=self.f.a.db.execute("SELECT id FROM project_segment_relations").fetchone()[0]
+        self.assertNotEqual(replacement,old[0])
+        latest=self.point()
+        plan=self.plan(target,latest)
+        self.assertTrue(plan.ready)
+        self.assertEqual(plan.conflicts,0)
+        self.assertEqual(dict(plan.memory_counts)[migration.LABELS[migration.RETIRE_ACTIVE]],1)
+        before=target.db.serialize()
+        cipher=target.path.read_bytes()
+        with patch.object(target,"flush",side_effect=OSError("synthetic replacement write failure")):
+            with self.assertRaisesRegex(OSError,"synthetic replacement write failure"):
+                points.restore(target,self.disk,latest,PASSWORD,expected=self.identity,confirmed=plan)
+        self.assertEqual(target.db.serialize(),before)
+        self.assertEqual(target.path.read_bytes(),cipher)
+        self.assertFalse(relations.retired(target.db,old[0]))
+        self.assertIsNotNone(relations.read_origin(target.db,old))
+        self.assertGreater(self.apply(target,latest)[0],0)
+        self.assertEqual(self.apply(target,latest)[0],0)
+        self.assertEqual(self.apply(target,first)[0],0)
+        with closing(Vault(target.path.parent).db) as db:
+            self.assertTrue(relations.retired(db,old[0]))
+            self.assertIsNone(relations.read_origin(db,old))
+            new=tuple(db.execute("SELECT * FROM project_segment_relations").fetchone())
+            self.assertEqual(new,(replacement,*old[1:]))
+            self.assertIsNotNone(relations.read_origin(db,new))
+            self.assertEqual(tasks.load(db,task.uid).task,private)
+            self.assertEqual(tasks.history(db,task.uid),history)
+        self.assertEqual(Media(target).read(self.f.digest),self.f.raw)
+
+    def test_replacement_does_not_ignore_conflicting_same_id(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        target=self.vault("same-id-conflict")
+        self.apply(target,self.point())
+        second_project=next(id for id,_ in relations.choices(target.db) if id!=self.pid)
+        self.assertTrue(relations.associate(target,second_project,self.active_ref(target.db)))
+        collision=target.db.execute("SELECT id FROM project_segment_relations WHERE project=?",
+                                    (second_project,)).fetchone()[0]
+        self.assertTrue(relations.disassociate(self.f.a,self.pid,self.ref))
+        with patch.object(relations,"uuid",SimpleNamespace(uuid4=lambda:SimpleNamespace(hex=collision))):
+            self.assertTrue(relations.associate(self.f.a,self.pid,self.ref))
+        latest=self.point()
+        before=target.db.serialize()
+        cipher=target.path.read_bytes()
+        preview=self.plan(target,latest)
+        self.assertFalse(preview.ready)
+        self.assertEqual(preview.conflicts,1)
+        with self.assertRaises(ValueError):
+            points.restore(target,self.disk,latest,PASSWORD,expected=self.identity,confirmed=preview)
+        self.assertEqual(target.db.serialize(),before)
+        self.assertEqual(target.path.read_bytes(),cipher)
+        self.assertFalse(relations.retired(target.db,self.origin[0]))
+        self.assertEqual({r[0] for r in target.db.execute("SELECT id FROM project_segment_relations")},
+                         {self.origin[0],collision})
+
+    def test_incremental_replacement_requires_selected_unchanged_dependencies(self):
+        options=ALL-{"tasks"}
+        without_segments=options-{"segments"}
+        source=self.f.a
+        archive.backup(source,self.disk,PASSWORD,include_audio=True,memory_options=options)
+        partial=self.vault("partial-replacement")
+        changed=self.vault("changed-transcript")
+        full=self.vault("incremental-replacement")
+        for target in (partial,changed,full):
+            archive.backup(target,self.disk,PASSWORD,restore=True,include_audio=True,memory_options=options)
+        changed_src=audio.source(changed.db,(self.f.uid,))
+        doc=audio.get(changed.db,changed_src)
+        audio.save(changed,changed_src,(audio.Segment(0,1000,"different reviewed text",True),),
+                   expected=doc.revision)
+        self.assertTrue(relations.disassociate(source,self.pid,self.ref))
+        self.assertTrue(relations.associate(source,self.pid,self.ref))
+        replacement=source.db.execute("SELECT id FROM project_segment_relations").fetchone()[0]
+        archive.backup(source,self.disk,PASSWORD,include_audio=True,memory_options=options)
+        confirmed=archive.preview(full,self.disk,PASSWORD,True,memory_options=options)
+        self.assertTrue(confirmed.ready)
+        self.assertEqual(dict(confirmed.memory_counts)[migration.LABELS[migration.RETIRE_ACTIVE]],1)
+        archive.backup(full,self.disk,PASSWORD,restore=True,include_audio=True,
+                       memory_options=options,confirmed=confirmed)
+        self.assertTrue(relations.retired(full.db,self.origin[0]))
+        self.assertEqual(full.db.execute("SELECT id FROM project_segment_relations").fetchone()[0],
+                         replacement)
+        before=changed.db.serialize()
+        cipher=changed.path.read_bytes()
+        mismatch=archive.preview(changed,self.disk,PASSWORD,True,memory_options=options)
+        self.assertFalse(mismatch.ready)
+        self.assertGreater(mismatch.conflicts,0)
+        with self.assertRaises(ValueError):
+            archive.backup(changed,self.disk,PASSWORD,restore=True,include_audio=True,
+                           memory_options=options,confirmed=mismatch)
+        self.assertEqual(changed.db.serialize(),before)
+        self.assertEqual(changed.path.read_bytes(),cipher)
+        self.assertIsNone(changed.db.execute("SELECT id FROM project_segment_relations WHERE id=?",
+                                            (replacement,)).fetchone())
+        before=partial.db.serialize()
+        preview=archive.preview(partial,self.disk,PASSWORD,True,memory_options=without_segments)
+        self.assertEqual(partial.db.serialize(),before)
+        self.assertTrue(preview.ready)
+        self.assertGreaterEqual(preview.memory_unavailable,1)
+        self.assertEqual(dict(preview.memory_counts)[migration.LABELS[migration.RETIRE_ACTIVE]],1)
+        archive.backup(partial,self.disk,PASSWORD,restore=True,include_audio=True,
+                       memory_options=without_segments,confirmed=preview)
+        self.assertTrue(relations.retired(partial.db,self.origin[0]))
+        self.assertEqual(partial.db.execute("SELECT id FROM project_segment_relations").fetchall(),[])
+        preview=archive.preview(partial,self.disk,PASSWORD,True,memory_options=options)
+        self.assertTrue(preview.ready)
+        archive.backup(partial,self.disk,PASSWORD,restore=True,include_audio=True,
+                       memory_options=options,confirmed=preview)
+        self.assertEqual(partial.db.execute("SELECT id FROM project_segment_relations").fetchone()[0],
+                         replacement)

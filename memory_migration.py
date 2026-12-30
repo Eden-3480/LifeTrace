@@ -368,6 +368,7 @@ def stage(db,current,previous,retained,options,merge):
     counts=Counter()
     archive_projects=_project_ids(previous)
     restored_projects=None
+    retiring_ids=set()
     with closing(sqlite3.connect(":memory:")) as shadow:
         shadow.row_factory=sqlite3.Row
         shadow.deserialize(db.serialize())
@@ -390,6 +391,9 @@ def stage(db,current,previous,retained,options,merge):
                     counts[RETIRE_ACTIVE]+=1
                 if current.get(key)!=row:
                     install(shadow,table,row)
+                # Only authenticated, explicitly selected archive markers count.
+                # A removal caused by ordinary merge is not equivalent.
+                retiring_ids.add(uid)
                 output[key]=row
                 continue
             parent=_parent(table,row)
@@ -492,7 +496,9 @@ def stage(db,current,previous,retained,options,merge):
                         or not any(k[0]==PROJECTS and r[8]==row[6] for k,r in output.items())):
                     unavailable+=1
                     continue
-                original=classify_row(db,row)
+                # Keep original same-ID and unrelated tuple conflicts; the
+                # shadow must still accept the new row after explicit retirement.
+                original=classify_row(db,row,retiring_ids=retiring_ids)
                 state=classify_row(shadow,row)
                 if "retired" in (original,state):
                     counts[RETIRED_SKIP]+=1

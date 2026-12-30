@@ -191,7 +191,8 @@ def _native_row(db,row):
     return native if _valid(db,_ref(native)) else None
 
 
-def classify_row(db,row):
+def classify_row(db,row,*,retiring_ids=()):
+    """Classify against local rows; only a planned retirement can clear a tuple collision."""
     row=validate_row(row)
     if retired(db,row[0]):return 'retired'
     row=_native_row(db,row)
@@ -199,7 +200,8 @@ def classify_row(db,row):
     if _exists(db):
         same_id=db.execute(f'SELECT * FROM {TABLE} WHERE id=?',(row[0],)).fetchone()
         if same_id:return 'same' if tuple(same_id)==row else 'conflict'
-    return 'conflict' if _logical(db,row) else 'new'
+    other=_logical(db,row)
+    return 'conflict' if other is not None and other[0] not in retiring_ids else 'new'
 
 
 def restore_row(db,row):
